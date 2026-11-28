@@ -29,14 +29,20 @@ skip_agent_build=false
 arg_source='' arg_git_base='' arg_server_repo='' arg_web_repo='' arg_agent_repo=''
 arg_branch='' arg_web_branch='' arg_agent_branch='' arg_git_user='' arg_token=''
 arg_token_file='' arg_scripts_git_url=''
-backenddomain='' frontenddomain='' meshdomain='' rootdomain='' letsemail=''
+# lower-case: nginx, MeshCentral and the cookie domain get them as typed
+declare -l backenddomain='' frontenddomain='' meshdomain='' rootdomain=''
+letsemail=''
 insecure=false use_own_cert=false own_cert='' own_key=''
+server_ip=''
 djangousername='' admin_password_file='' rustdesk_host=''
 
 # shellcheck source=riddix/scripts/install_lib.sh
 . "${SELF_DIR}/riddix/scripts/install_lib.sh"
 
 export DEBIAN_FRONTEND=noninteractive
+# Ctrl+C ends the install also when the foreground command (certbot) catches it
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 usage() {
   cat <<'EOF'
@@ -58,6 +64,9 @@ usage: bash install.sh [options]
   --frontend-domain NAME        dashboard name, e.g. rmm.example.com
   --mesh-domain NAME            MeshCentral name, e.g. mesh.example.com
   --root-domain NAME            e.g. example.com
+  --ip ADDRESS                  IP mode instead of the names: an IPv4 address of this server,
+                                API https://IP, dashboard https://IP:8443, MeshCentral
+                                https://IP:4443, self-signed certificate
   --email ADDRESS               for Django, MeshCentral and Let's Encrypt
   --insecure                    self-signed certificate
   --use-own-cert                your own certificate (with --cert and --key)
@@ -99,7 +108,7 @@ while [ $# -gt 0 ]; do
   --non-interactive) non_interactive=true ;;
   --source | --git-base | --server-repo | --web-repo | --agent-repo | --branch | --web-branch | \
     --agent-branch | --git-user | --token | --token-file | --scripts-git-url | --backend-domain | \
-    --frontend-domain | --mesh-domain | --root-domain | --email | --cert | --key | --admin-user | \
+    --frontend-domain | --mesh-domain | --root-domain | --ip | --email | --cert | --key | --admin-user | \
     --admin-password-file | --rustdesk)
     need_value "$1" $#
     case "$1" in
@@ -119,6 +128,7 @@ while [ $# -gt 0 ]; do
     --frontend-domain) frontenddomain=$2 ;;
     --mesh-domain) meshdomain=$2 ;;
     --root-domain) rootdomain=$2 ;;
+    --ip) server_ip=$2 ;;
     --email) letsemail=$2 ;;
     --cert) own_cert=$2 use_own_cert=true ;;
     --key) own_key=$2 use_own_cert=true ;;
@@ -138,8 +148,49 @@ done
 
 # names end up in nginx configs, /etc/hosts and local_settings.py
 valid_name() { [[ $1 =~ ^[A-Za-z0-9.-]+$ ]]; }
-sub_domain_ok() { valid_name "$1" && [[ $1 == *.*.* ]]; }
-root_domain_ok() { valid_name "$1" && [[ $1 == *.* ]]; }
+name_ok() {
+  if [[ $1 =~ ^[0-9.]+$ || $1 == *:* ]]; then
+    lib_warn "'$1' is an IP address. install.sh needs three host names under one root domain, not IP addresses."
+    lib_warn "For a test VM without DNS pick names such as api.rmm.lan, rmm.rmm.lan and mesh.rmm.lan, choose the"
+    lib_warn "self-signed certificate (--insecure) and make the names resolve to this server's IP on every admin PC"
+    lib_warn "and agent machine (hosts file or local DNS)."
+    return 1
+  fi
+  host_name_ok "$1"
+}
+# the first name prompt also takes this server's IP address: IP mode
+# shellcheck disable=SC2317 # prompt_until calls it
+backend_ok() {
+  local yn
+  if [ "$non_interactive" != true ] && [ "$use_own_cert" != true ] && [ -z "${frontenddomain}${meshdomain}${rootdomain}" ] && ip_ok "$1"; then
+    printf >&2 '%b%s%b' "$YELLOW" "Use IP mode instead? (web https://${1}:${IP_WEB_PORT}, API https://${1}, MeshCentral https://${1}:${IP_MESH_PORT}, self-signed certificate) [y/N] " "$NC"
+    read -r yn || lib_die "no input; use --non-interactive with all options"
+    if [[ $yn == [yY]* ]]; then
+      server_ip=$1
+      return 0
+    fi
+  fi
+  name_ok "$1"
+}
+# $1 root domain, $2 true when the installer makes the *.root certificate,
+# $3-$5 the three names. Prints why they do not fit, nothing when they do.
+names_fit() {
+  local root=$1 wildcard=$2 n
+  shift 2
+  for n in "$@"; do
+    if [[ $n != *."$root" ]]; then
+      echo "${n} is not a name under the root domain ${root}."
+      return
+    elif [ "$wildcard" = true ] && [[ ${n%."$root"} == *.* ]]; then
+      echo "${n} is more than one label under ${root}, the certificate for *.${root} does not cover it."
+      return
+    fi
+  done
+  [ "$1" != "$2" ] && [ "$1" != "$3" ] && [ "$2" != "$3" ] ||
+    echo "the backend, frontend and MeshCentral names have to differ."
+}
+# shellcheck disable=SC2317 # prompt_until calls it
+cert_mode_ok() { [[ $1 == [123] ]]; }
 email_ok() { [[ $1 == *@*.* ]] && ! unsafe_value "$1"; }
 admin_user_ok() { [[ $1 =~ ^[A-Za-z0-9@.+_-]{1,150}$ ]]; }
 
@@ -150,23 +201,32 @@ if [ -n "$djangousername" ] && ! admin_user_ok "$djangousername"; then
   lib_die "--admin-user may only contain letters, digits and @ . + - _ (at most 150)."
 fi
 for v in backenddomain frontenddomain meshdomain; do
-  if [ -n "${!v}" ] && ! sub_domain_ok "${!v}"; then
-    lib_die "'${!v}' is not a subdomain like api.example.com."
+  if [ -n "${!v}" ] && ! name_ok "${!v}"; then
+    lib_die "'${!v}' is not a host name like api.example.com."
   fi
 done
-if [ -n "$rootdomain" ] && ! root_domain_ok "$rootdomain"; then
+if [ -n "$rootdomain" ] && ! name_ok "$rootdomain"; then
   lib_die "'${rootdomain}' is not a domain like example.com."
 fi
 if [ -n "$letsemail" ] && ! email_ok "$letsemail"; then
   lib_die "'${letsemail}' is not an e-mail address."
 fi
+if [ -n "$server_ip" ]; then
+  ip_ok "$server_ip" || lib_die "--ip '${server_ip}' is not an IPv4 address clients can reach (not 0.x, 127.x, 169.254.x, multicast or reserved)."
+  if [ -n "${backenddomain}${frontenddomain}${meshdomain}${rootdomain}" ] || [ "$use_own_cert" = true ]; then
+    lib_die "--ip takes no --backend-domain, --frontend-domain, --mesh-domain, --root-domain, --use-own-cert, --cert or --key."
+  fi
+  insecure=true
+fi
 
 if [ "$non_interactive" = true ]; then
   missing=()
-  sub_domain_ok "$backenddomain" || missing+=(--backend-domain)
-  sub_domain_ok "$frontenddomain" || missing+=(--frontend-domain)
-  sub_domain_ok "$meshdomain" || missing+=(--mesh-domain)
-  root_domain_ok "$rootdomain" || missing+=(--root-domain)
+  if [ -z "$server_ip" ]; then
+    name_ok "$backenddomain" || missing+=("--backend-domain (or --ip)")
+    name_ok "$frontenddomain" || missing+=(--frontend-domain)
+    name_ok "$meshdomain" || missing+=(--mesh-domain)
+    name_ok "$rootdomain" || missing+=(--root-domain)
+  fi
   email_ok "$letsemail" || missing+=(--email)
   admin_user_ok "$djangousername" || missing+=(--admin-user)
   [ -n "$admin_password_file" ] && [ -r "$admin_password_file" ] || missing+=(--admin-password-file)
@@ -183,20 +243,15 @@ if [ "$non_interactive" = true ]; then
   fi
 fi
 
-lib_info "Installing the base packages"
-sudo apt update
-sudo apt install -y curl wget jq dirmngr gnupg lsb-release ca-certificates git openssl ||
-  lib_die "apt install of the base packages failed."
-ensure_age || lib_die "apt install age failed."
-# gone from Debian 13, nothing here needs it
-if apt-cache show software-properties-common >/dev/null 2>&1; then
-  sudo apt install -y software-properties-common
-fi
+# host checks and questions, before anything on the host changes
 
-# host checks
-
+[ "$EUID" -ne 0 ] || lib_die "Do NOT run this script as root."
+case "${LANG:-}" in
+*.UTF-8) ;;
+*) lib_die "the locale is '${LANG:-}', not UTF-8. Run sudo dpkg-reconfigure locales, choose an .UTF-8 one, log in again." ;;
+esac
 [ "$(systemd-detect-virt 2>/dev/null)" != lxc ] || lib_die "LXC is not supported, use a VM instead."
-[ ! -d /rmm/api ] || lib_die "Existing UniversalLocal RMM installation found. install.sh runs on a fresh server only."
+[ ! -d /rmm/api ] || lib_die "/rmm/api exists: UniversalLocal RMM is installed here, or an earlier install.sh run stopped part-way. install.sh needs a fresh server: restore a VM snapshot or reinstall the OS."
 arch=$(uname -m)
 case "$arch" in
 x86_64 | aarch64) ;;
@@ -218,11 +273,89 @@ fi
 if pgrep -f webmin >/dev/null; then
   lib_die "Webmin is running on this host, it is not supported."
 fi
-[ "$EUID" -ne 0 ] || lib_die "Do NOT run this script as root."
-case "${LANG:-}" in
-*.UTF-8) ;;
-*) lib_die "the locale is '${LANG:-}', not UTF-8. Run sudo dpkg-reconfigure locales, choose an .UTF-8 one, log in again." ;;
-esac
+
+prompt_until() { # variable, prompt, check function
+  local v
+  while ! "$3" "${!1}"; do
+    printf >&2 '%b%s%b: ' "$YELLOW" "$2" "$NC"
+    read -r v || lib_die "no input; use --non-interactive with all options"
+    printf -v "$1" '%s' "$v"
+  done
+}
+ask_names() {
+  prompt_until backenddomain "Backend subdomain (e.g. api.example.com)" backend_ok
+  [ -z "$server_ip" ] || return 0
+  prompt_until frontenddomain "Frontend subdomain (e.g. rmm.example.com)" name_ok
+  prompt_until meshdomain "MeshCentral subdomain (e.g. mesh.example.com)" name_ok
+  prompt_until rootdomain "Root domain (e.g. example.com)" name_ok
+}
+[ -n "$server_ip" ] || ask_names
+if [ "$non_interactive" != true ] && [ -z "$server_ip" ] && [ "$insecure" != true ] && [ "$use_own_cert" != true ]; then
+  cat >&2 <<'EOF'
+Certificate:
+  1) Let's Encrypt wildcard (needs a public DNS zone where you can add a TXT record)
+  2) self-signed (test/LAN, same as --insecure)
+  3) own certificate (same as --use-own-cert)
+EOF
+  cert_mode=''
+  prompt_until cert_mode "Certificate (1, 2 or 3)" cert_mode_ok
+  case $cert_mode in
+  2) insecure=true ;;
+  3) use_own_cert=true ;;
+  esac
+fi
+wildcard=true
+[ "$insecure" = true ] || [ "$use_own_cert" != true ] || wildcard=false
+while [ -z "$server_ip" ] && misfit=$(names_fit "$rootdomain" "$wildcard" "$backenddomain" "$frontenddomain" "$meshdomain") && [ -n "$misfit" ]; do
+  [ "$non_interactive" != true ] || lib_die "$misfit"
+  lib_warn "$misfit"
+  backenddomain='' frontenddomain='' meshdomain='' rootdomain=''
+  ask_names
+done
+if [ -n "$server_ip" ]; then
+  host_ips | grep -qxF "$server_ip" ||
+    lib_die "${server_ip} is not an address of this server. Its IPv4 addresses: $(host_ips | tr '\n' ' ')"
+  insecure=true
+  backenddomain=$server_ip frontenddomain="${server_ip}:${IP_WEB_PORT}" meshdomain="${server_ip}:${IP_MESH_PORT}"
+fi
+mesh_host=${meshdomain%:*}
+mesh_port=443
+[ -z "$server_ip" ] || mesh_port=$IP_MESH_PORT
+prompt_until letsemail "E-mail address" email_ok
+
+if [ "$non_interactive" != true ] && [ -z "$rustdesk_host" ]; then
+  while :; do
+    rustdesk_host=$(ask "RustDesk server host (blank: no RustDesk server)" "")
+    [ -z "$rustdesk_host" ] || valid_name "$rustdesk_host" && break
+    lib_warn "'${rustdesk_host}' is not a host name or IP address."
+  done
+fi
+
+if [ "$use_own_cert" = true ]; then
+  while [ ! -f "$own_cert" ]; do
+    [ "$non_interactive" != true ] || lib_die "--cert ${own_cert} does not exist."
+    read -rp "Path to the certificate (fullchain.pem): " own_cert || lib_die "no input; use --non-interactive with all options"
+  done
+  while [ ! -f "$own_key" ]; do
+    [ "$non_interactive" != true ] || lib_die "--key ${own_key} does not exist."
+    read -rp "Path to the private key (privkey.pem): " own_key || lib_die "no input; use --non-interactive with all options"
+  done
+fi
+
+lib_info "Installing the base packages"
+sudo apt update
+sudo apt install -y curl wget jq dirmngr gnupg lsb-release ca-certificates git openssl ||
+  lib_die "apt install of the base packages failed."
+ensure_age || lib_die "apt install age failed."
+# gone from Debian 13, nothing here needs it
+if apt-cache show software-properties-common >/dev/null 2>&1; then
+  sudo apt install -y software-properties-common
+fi
+
+# openssl comes with the base packages
+if [ "$use_own_cert" = true ]; then
+  openssl x509 -noout -in "$own_cert" 2>/dev/null || lib_die "${own_cert} is not a PEM certificate."
+fi
 
 deb_arch=$(dpkg --print-architecture)
 pgdg_line="deb [arch=${deb_arch} signed-by=/etc/apt/keyrings/postgresql-archive-keyring.gpg] https://apt.postgresql.org/pub/repos/apt/ ${codename}-pgdg main"
@@ -252,42 +385,6 @@ lib_info "UniversalLocal RMM install (install.sh ${SCRIPT_VERSION})"
 resolve_repos
 repo_preflight install.sh riddix/scripts/install_lib.sh riddix/scripts/go_toolchain.sh go.mod go.sum
 natsapi_prefetch "$SELF_DIR"
-
-# questions
-
-prompt_until() { # variable, prompt, check function
-  local v
-  while ! "$3" "${!1}"; do
-    printf >&2 '%b%s%b: ' "$YELLOW" "$2" "$NC"
-    read -r v
-    printf -v "$1" '%s' "$v"
-  done
-}
-prompt_until backenddomain "Backend subdomain (e.g. api.example.com)" sub_domain_ok
-prompt_until frontenddomain "Frontend subdomain (e.g. rmm.example.com)" sub_domain_ok
-prompt_until meshdomain "MeshCentral subdomain (e.g. mesh.example.com)" sub_domain_ok
-prompt_until rootdomain "Root domain (e.g. example.com)" root_domain_ok
-prompt_until letsemail "E-mail address" email_ok
-
-if [ "$non_interactive" != true ] && [ -z "$rustdesk_host" ]; then
-  while :; do
-    rustdesk_host=$(ask "RustDesk server host (blank: no RustDesk server)" "")
-    [ -z "$rustdesk_host" ] || valid_name "$rustdesk_host" && break
-    lib_warn "'${rustdesk_host}' is not a host name or IP address."
-  done
-fi
-
-if [ "$use_own_cert" = true ]; then
-  while [ ! -f "$own_cert" ]; do
-    [ "$non_interactive" != true ] || lib_die "--cert ${own_cert} does not exist."
-    read -rp "Path to the certificate (fullchain.pem): " own_cert
-  done
-  while [ ! -f "$own_key" ]; do
-    [ "$non_interactive" != true ] || lib_die "--key ${own_key} does not exist."
-    read -rp "Path to the private key (privkey.pem): " own_key
-  done
-  openssl x509 -noout -in "$own_cert" 2>/dev/null || lib_die "${own_cert} is not a PEM certificate."
-fi
 
 # host
 
@@ -319,7 +416,8 @@ add_hosts() {
 }
 
 fix_cloud_init
-add_hosts "$backenddomain" "$frontenddomain" "$meshdomain"
+# IP mode: nothing to resolve
+[ -n "$server_ip" ] || add_hosts "$backenddomain" "$frontenddomain" "$meshdomain"
 
 BEHIND_NAT=false
 first_ip=$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4, a, "/"); print a[1]; exit}')
@@ -335,10 +433,12 @@ if [ "$insecure" = true ]; then
   sudo mkdir -p /etc/ssl/ulrmm
   sudo chown "$ME" /etc/ssl/ulrmm
   sudo chmod 770 /etc/ssl/ulrmm
-  openssl req -x509 -newkey rsa:4096 -sha256 -days 3650 -nodes \
-    -keyout "$CERT_PRIV_KEY" -out "$CERT_PUB_KEY" -subj "/CN=${rootdomain}" \
-    -addext "subjectAltName=DNS:${rootdomain},DNS:*.${rootdomain}" ||
-    lib_die "could not create the self-signed certificate."
+  if [ -n "$server_ip" ]; then
+    ip_cert "$server_ip" "$CERT_PUB_KEY" "$CERT_PRIV_KEY"
+  else
+    self_cert -newkey rsa:4096 -nodes -keyout "$CERT_PRIV_KEY" -out "$CERT_PUB_KEY" \
+      -subj "/CN=${rootdomain}" -addext "subjectAltName=DNS:${rootdomain},DNS:*.${rootdomain}"
+  fi || lib_die "could not create the self-signed certificate."
 elif [ "$use_own_cert" = true ]; then
   CERT_PRIV_KEY=$own_key
   CERT_PUB_KEY=$own_cert
@@ -346,10 +446,7 @@ elif [ "$use_own_cert" = true ]; then
 else
   sudo apt install -y certbot || lib_die "apt install certbot failed."
   lib_info "Let's Encrypt asks for a DNS TXT record for *.${rootdomain} now."
-  until sudo certbot certonly --manual -d "*.${rootdomain}" --agree-tos --no-bootstrap \
-    --preferred-challenges dns -m "$letsemail" --no-eff-email; do
-    lib_warn "certbot failed, trying again."
-  done
+  letsencrypt_wildcard "$rootdomain" "$letsemail"
   CERT_PRIV_KEY="/etc/letsencrypt/live/${rootdomain}/privkey.pem"
   CERT_PUB_KEY="/etc/letsencrypt/live/${rootdomain}/fullchain.pem"
 fi
@@ -378,7 +475,7 @@ sudo apt update
 sudo apt install -y gcc g++ make || lib_die "apt install gcc g++ make failed."
 sudo apt install -y nodejs || lib_die "apt install nodejs failed."
 
-install_python
+install_python || lib_die "Python ${PYTHON_VER} was not installed."
 sudo apt install -y redis git || lib_die "apt install redis failed."
 start_redis
 
@@ -415,9 +512,9 @@ mesh_package_json() {
   printf '{"dependencies": {"archiver": "7.0.1", "meshcentral": "%s", "otplib": "13.4.1", "pg": "8.16.3"}}\n' "$1"
 }
 mesh_package_json "$MESH_VER" >/meshcentral/package.json
-jq -n --arg mesh "$meshdomain" --arg user "$MESHPGUSER" --arg pw "$MESHPGPWD" '{
+jq -n --arg mesh "$mesh_host" --argjson port "$mesh_port" --arg user "$MESHPGUSER" --arg pw "$MESHPGPWD" '{
   settings: {
-    cert: $mesh, WANonly: true, minify: 1, port: 4430, portBind: "127.0.0.1", aliasPort: 443,
+    cert: $mesh, WANonly: true, minify: 1, port: 4430, portBind: "127.0.0.1", aliasPort: $port,
     redirPort: 800, redirPortBind: "127.0.0.1", mpsPort: 0, allowLoginToken: true, allowFraming: true,
     agentPing: 35, allowHighQualityDesktop: true, tlsOffload: "127.0.0.1", agentCoreDump: false,
     compression: false, wsCompression: false, agentWsCompression: false,
@@ -427,7 +524,7 @@ jq -n --arg mesh "$meshdomain" --arg user "$MESHPGUSER" --arg pw "$MESHPGPWD" '{
   domains: {
     "": {
       title: "UniversalLocal RMM", title2: "UniversalLocal RMM", newAccounts: false,
-      certUrl: ("https://" + $mesh + ":443/"), geoLocation: false, cookieIpCheck: false, mstsc: true
+      certUrl: ("https://" + $mesh + ":" + ($port | tostring) + "/"), geoLocation: false, cookieIpCheck: false, mstsc: true
     }
   }
 }' >/meshcentral/meshcentral-data/config.json || lib_die "could not write the MeshCentral config."
@@ -508,7 +605,7 @@ set_admin() { sed -i -E "s/^ADMIN_ENABLED = (True|False)\$/ADMIN_ENABLED = $1/" 
 trap 'askpass_cleanup; set_admin False' EXIT
 set_admin True
 manage migrate || lib_die "manage.py migrate failed."
-manage generate_json_schemas
+manage generate_json_schemas || lib_die "manage.py generate_json_schemas failed."
 manage collectstatic --no-input || lib_die "manage.py collectstatic failed."
 set_admin False
 manage create_natsapi_conf || lib_die "manage.py create_natsapi_conf failed."
@@ -530,16 +627,17 @@ else
   manage createsuperuser --username "$djangousername" --email "$letsemail" ||
     lib_die "manage.py createsuperuser failed."
 fi
-manage create_installer_user
+manage create_installer_user || lib_die "manage.py create_installer_user failed."
 RANDBASE=$(manage generate_totp)
-if [ "$non_interactive" = true ]; then
+[ -n "$RANDBASE" ] || lib_die "manage.py generate_totp printed no secret."
+if [ "$non_interactive" = true ] || [ ! -t 0 ]; then
   {
     echo "Two-factor setup for ${djangousername}:"
-    manage generate_barcode "$RANDBASE" "$djangousername" "$frontenddomain"
+    manage generate_barcode "$RANDBASE" "$djangousername" "${frontenddomain%:*}"
   } >>"$cred_file"
 else
   clear
-  manage generate_barcode "$RANDBASE" "$djangousername" "$frontenddomain"
+  manage generate_barcode "$RANDBASE" "$djangousername" "${frontenddomain%:*}"
   echo
   lib_warn "Scan the QR code with your authenticator app now, it is not shown again."
   read -rn 1 -p "Press any key to continue..."
@@ -603,11 +701,11 @@ sudo systemctl stop meshcentral
 (cd /meshcentral && node node_modules/meshcentral --adminaccount "$meshusername")
 sudo systemctl start meshcentral
 wait_for_mesh
-(cd /meshcentral && node node_modules/meshcentral/meshctrl.js --url "wss://${meshdomain}:443" \
+(cd /meshcentral && node node_modules/meshcentral/meshctrl.js --url "wss://${mesh_host}:${mesh_port}" \
   --loginuser "$meshusername" --loginpass "$MESHPASSWD" AddDeviceGroup --name UniversalLocalRMM)
 
 sudo systemctl enable nats.service
-manage initial_db_setup
+manage initial_db_setup || lib_die "manage.py initial_db_setup failed."
 manage reload_nats
 manage sync_mesh_with_rmm
 sudo systemctl start nats.service
@@ -679,7 +777,11 @@ fi
 if [ "$web_ok" != true ]; then
   printf '%b%s%b\n' "$RED" "The dashboard was not built. Fix the cause above, then run: bash /rmm/update.sh --force" "$NC"
 fi
-if [ "$BEHIND_NAT" = true ]; then
+if [ -n "$server_ip" ]; then
+  echo "IP mode: API https://${server_ip}, dashboard https://${frontenddomain}, MeshCentral https://${meshdomain}"
+  echo "Certificate: ${CERT_PUB_KEY}"
+  lib_warn "Import this certificate on admin PCs; agents pin it; changing the IP needs a reinstall of the agents."
+elif [ "$BEHIND_NAT" = true ]; then
   echo
   lib_warn "This server has a private address (${first_ip}). If your router does not do hairpin NAT,"
   lib_warn "${backenddomain}, ${frontenddomain} and ${meshdomain} have to resolve to ${first_ip} on your LAN"

@@ -82,7 +82,7 @@ class TestUpdateOrder(unittest.TestCase):
         main = text[text.index("\nmain() {") :]
         stop = main.index('    sudo systemctl stop "$s"\n')
         for step in (
-            "    install_python\n",
+            "    install_python || die",
             'install_nats_server "$NATS_SERVER_VER"',
             'setup_node || die "could not install NodeJS."',
             'mesh_reinstall "$LATEST_MESH_VER"',

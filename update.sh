@@ -874,14 +874,16 @@ EOF
   # earlier builds lacked liblzma-dev and so the lzma module
   if ! python3.12 --version 2>/dev/null | grep -qF "$PYTHON_VER" ||
     ! python3.12 -c 'import lzma' 2>/dev/null; then
-    install_python
+    install_python || die "Python ${PYTHON_VER} could not be built, see above."
   fi
   if ! nats-server -version 2>/dev/null | grep -qF "$NATS_SERVER_VER"; then
     install_nats_server "$NATS_SERVER_VER"
   fi
 
-  sudo rm -rf ~/.npm ~/.cache
+  # root-owned files from earlier sudo runs; ~/.cache keeps the go build cache
+  sudo rm -rf ~/.npm
   [ -d ~/.config ] && sudo chown -R "$ME" ~/.config
+  [ -d ~/.cache ] && sudo chown -R "$ME" ~/.cache
   if ! command -v npm >/dev/null; then
     sudo apt install -y npm
   fi
@@ -1023,10 +1025,17 @@ EOF
   ensure_agent_ca --reset-certs-if-new || warn "WARNING: manage.py ensure_agent_ca failed, see above. nginx keeps its current rmm site."
   manage clear_redis_celery_locks
   manage post_update_tasks
-  local API FRONTEND MESHDOMAIN
+  local API FRONTEND MESHDOMAIN ip_mode=false
   API=$(manage get_config api)
-  FRONTEND=$(manage get_config webdomain)
-  MESHDOMAIN=$(manage get_config meshdomain)
+  # IP mode: ALLOWED_HOSTS holds the address, the ports are fixed
+  if ipv4_literal "$API"; then
+    ip_mode=true
+    FRONTEND="${API}:${IP_WEB_PORT}"
+    MESHDOMAIN="${API}:${IP_MESH_PORT}"
+  else
+    FRONTEND=$(manage get_config webdomain)
+    MESHDOMAIN=$(manage get_config meshdomain)
+  fi
 
   if grep -q manage_etc_hosts /etc/hosts 2>/dev/null; then
     sudo sed -i '/manage_etc_hosts: true/d' /etc/cloud/cloud.cfg
@@ -1035,7 +1044,7 @@ EOF
     fi
     sudo systemctl restart cloud-init
   fi
-  add_hosts "$API" "$FRONTEND" "$MESHDOMAIN"
+  [ "$ip_mode" = true ] || add_hosts "$API" "$FRONTEND" "$MESHDOMAIN"
 
   deploy_web "$API" || die "could not copy the frontend (disk full?). Keeping the running dashboard."
 

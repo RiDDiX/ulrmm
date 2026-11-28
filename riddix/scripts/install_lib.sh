@@ -127,6 +127,60 @@ unsafe_value() {
   return 1
 }
 
+# lower-case DNS name of two or more labels; the last one starts with a letter,
+# so IP addresses and numeric top-level labels fail
+host_name_ok() {
+  [ ${#1} -le 253 ] && [[ $1 =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]]
+}
+
+# IP mode: one IPv4 address instead of three names. The API stays on 443,
+# the agents dial NATS there; dashboard and MeshCentral get their own port.
+# shellcheck disable=SC2034 # read by install.sh, update.sh, restore.sh and docker/nginx
+IP_WEB_PORT=8443
+IP_MESH_PORT=4443
+
+# dotted quad, each octet 0-255 without leading zeros
+ipv4_literal() {
+  local o='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+  [[ $1 =~ ^$o(\.$o){3}$ ]]
+}
+
+# an address clients can reach: not 0/8, loopback, link-local, multicast,
+# reserved or broadcast
+ip_ok() {
+  ipv4_literal "$1" || return 1
+  case $1 in
+  0.* | 127.* | 169.254.*) return 1 ;;
+  esac
+  [ "${1%%.*}" -lt 224 ]
+}
+
+host_ips() { ip -4 -o addr show 2>/dev/null | awk '{split($4, a, "/"); print a[1]}'; }
+
+# self-signed for 10 years, a server certificate and not a CA: an admin PC that
+# imports it trusts only this server ("$@": key, -out, -subj, subjectAltName)
+self_cert() {
+  openssl req -x509 -sha256 -days 3650 -addext basicConstraints=critical,CA:FALSE \
+    -addext keyUsage=critical,digitalSignature,keyEncipherment -addext extendedKeyUsage=serverAuth "$@"
+}
+
+# $1 address, $2 certificate, $3 key. An existing key is kept, the agents pin it.
+ip_cert() {
+  local key=(-newkey rsa:4096 -nodes -keyout "$3")
+  if [ -s "$3" ]; then
+    key=(-key "$3")
+  fi
+  self_cert "${key[@]}" -out "$2" -subj "/CN=${1}" -addext "subjectAltName=IP:${1}"
+}
+
+# certificate $1 has IP:$2 in its subjectAltName
+cert_has_ip() {
+  local san
+  san=$(openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null) || return 1
+  san=${san//[[:space:]]/}
+  [[ ",${san#*:}," == *",IPAddress:${2},"* ]]
+}
+
 ASKPASS_FILE=''
 askpass_cleanup() {
   if [ -n "$ASKPASS_FILE" ]; then
@@ -637,12 +691,31 @@ nginx_headers() {
   done
 }
 
-# websocket capable proxy_pass to $1, 8 spaces deep
+# websocket capable proxy_pass to $1 with Host $2 (default $host), 8 spaces deep
 nginx_upgrade_proxy() {
   local i='        '
   printf '%sproxy_pass %s;\n%sproxy_http_version 1.1;\n' "$i" "$1" "$i"
   printf '%sproxy_set_header %s;\n' "$i" 'Upgrade $http_upgrade' "$i" 'Connection "upgrade"' \
-    "$i" 'Host $host' "$i" 'X-Forwarded-For $remote_addr'
+    "$i" "Host ${2:-\$host}" "$i" 'X-Forwarded-For $remote_addr'
+}
+
+# the generators take a host name, or in IP mode IPv4[:port] (443 without)
+nginx_ip() { ipv4_literal "${1%:*}"; }
+nginx_port() {
+  case $1 in
+  *:*) printf '%s' "${1##*:}" ;;
+  *) printf 443 ;;
+  esac
+}
+
+# IP mode: the only site on the port of $1 ($2 more flags of the first listen),
+# so the default one; plain http on that port goes to https. Redirects name the
+# address itself, never the Host a client sent.
+nginx_ip_listen() {
+  local port
+  port=$(nginx_port "$1")
+  printf '    listen %s ssl%s default_server;\n    listen [::]:%s ssl default_server;\n' "$port" "${2:-}" "$port"
+  printf "    server_name _;\n    error_page 497 =301 https://%s:%s\$request_uri;\n" "${1%:*}" "$port"
 }
 
 # uwsgi_pass to the API with the agent certificate result, 8 spaces deep
@@ -652,8 +725,14 @@ nginx_uwsgi_api() {
   printf '%suwsgi_param SSL_CLIENT_%s;\n' "$i" 'VERIFY $ssl_client_verify' "$i" 'FINGERPRINT $ssl_client_fingerprint'
 }
 
-# plain http server that only sends $1 to https
+# plain http server that only sends $1 to https; IP mode: port 80 of the
+# address goes to the port of $1
 nginx_to_https() {
+  if nginx_ip "$1"; then
+    printf 'server {\n    listen 80 default_server;\n    listen [::]:80 default_server;\n'
+    printf "    return 301 https://%s:%s\$request_uri;\n}\n" "${1%:*}" "$(nginx_port "$1")"
+    return
+  fi
   printf 'server {\n    server_name %s;\n    listen 80;\n    listen [::]:80;\n' "$1"
   printf '    return 301 https://$server_name$request_uri;\n}\n'
 }
@@ -662,6 +741,25 @@ nginx_to_https() {
 rmm_nginx_conf() {
   local all_headers=(hsts nosniff referrer deny)
   local cors="add_header \"Access-Control-Allow-Origin\" \"https://${2}\";"
+  local to_https listen fwd_host="\$server_name"
+  to_https=$(nginx_to_https "$1")
+  listen="    listen 443 ssl reuseport;
+    listen [::]:443 ssl;
+    server_name ${1};"
+  if nginx_ip "$1"; then
+    # port 80 belongs to the dashboard; a browser on https://<ip>/ goes there
+    # too, tools still get the API's answer
+    to_https='' fwd_host="\$host"
+    listen="$(nginx_ip_listen "$1" " reuseport")
+    location = / {
+        if (\$http_accept ~* \"text/html\") {
+            return 302 https://${2}/;
+        }
+$(nginx_uwsgi_api)
+        uwsgi_ignore_client_abort on;
+        uwsgi_read_timeout 300s;
+    }"
+  fi
   cat <<EOF
 server_tokens off;
 
@@ -679,12 +777,10 @@ map \$http_user_agent \$ignore_ua {
 
 $(log_format_text ulrmm_api)
 
-$(nginx_to_https "$1")
+${to_https}
 
 server {
-    listen 443 ssl reuseport;
-    listen [::]:443 ssl;
-    server_name ${1};
+${listen}
     access_log /rmm/api/ulrmm/ulrmm/private/log/access.log ulrmm_api if=\$ignore_ua;
     error_log /rmm/api/ulrmm/ulrmm/private/log/error.log;
     client_max_body_size 300M;
@@ -771,7 +867,7 @@ $(nginx_headers "        " "${all_headers[@]}")
 $(nginx_upgrade_proxy http://unix:/rmm/daphne.sock)
         proxy_redirect off;
         proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-Host \$server_name;
+        proxy_set_header X-Forwarded-Host ${fwd_host};
     }
 
     location ~ ^/natsws {
@@ -789,13 +885,21 @@ EOF
 
 # $1 mesh domain, $2 certificate, $3 key. HSTS and CSP come from MeshCentral.
 mesh_nginx_conf() {
+  local to_https listen host="\$host"
+  to_https=$(nginx_to_https "$1")
+  listen="    server_name ${1};
+    listen 443 ssl;
+    listen [::]:443 ssl;"
+  if nginx_ip "$1"; then
+    # MeshCentral builds its links from Host, the port has to stay in it
+    to_https='' host="\$http_host"
+    listen=$(nginx_ip_listen "$1")
+  fi
   cat <<EOF
-$(nginx_to_https "$1")
+${to_https}
 
 server {
-    server_name ${1};
-    listen 443 ssl;
-    listen [::]:443 ssl;
+${listen}
     ssl_certificate ${2};
     ssl_certificate_key ${3};
     ssl_session_cache shared:WEBSSL:10m;
@@ -808,7 +912,7 @@ $(nginx_tls_text "    ")
 $(nginx_headers "    " nosniff referrer)
 
     location / {
-$(nginx_upgrade_proxy http://127.0.0.1:4430/)
+$(nginx_upgrade_proxy http://127.0.0.1:4430/ "$host")
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_set_header X-Forwarded-Host \$host:\$server_port;
         proxy_set_header CF-Connecting-IP "";
@@ -822,16 +926,30 @@ frontend_nginx_conf() {
   # form-action https: covers the SSO hop: the login form posts to the API,
   # which redirects to whatever identity provider is configured
   local csp="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://${2} wss://${2}; frame-src 'self' https://${3} https://${2} blob:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self' https://${2} https:"
-  local outer
+  local outer listen plain
   outer="$(nginx_headers "    " hsts nosniff referrer deny)
     add_header ${FRONTEND_CSP_HEADER} \"${csp}\" always;"
+  listen="    server_name ${1};
+    listen 443 ssl;
+    listen [::]:443 ssl;"
+  plain="server {
+    server_name ${1};
+    listen 80;
+    listen [::]:80;
+    if (\$host = ${1}) {
+        return 301 https://\$host\$request_uri;
+    }
+    return 404;
+}"
+  if nginx_ip "$1"; then
+    listen=$(nginx_ip_listen "$1")
+    plain=$(nginx_to_https "$1")
+  fi
   cat <<EOF
 $(log_format_text ulrmm_web)
 
 server {
-    server_name ${1};
-    listen 443 ssl;
-    listen [::]:443 ssl;
+${listen}
     ssl_certificate ${4};
     ssl_certificate_key ${5};
     charset utf-8;
@@ -851,15 +969,7 @@ $(sed 's/^/    /' <<<"$outer")
     }
 }
 
-server {
-    server_name ${1};
-    listen 80;
-    listen [::]:80;
-    if (\$host = ${1}) {
-        return 301 https://\$host\$request_uri;
-    }
-    return 404;
-}
+${plain}
 EOF
 }
 
@@ -1021,11 +1131,12 @@ letsencrypt_perms() {
   local d
   [ -d "$1" ] || return 0
   case "$3" in
-  "$1"/live/* | "$1"/archive/*) ;;
+  "" | "$1"/live/* | "$1"/archive/*) ;;
   "$1"/*)
     lib_warn "WARNING: ${3} is in ${1} outside live/ and archive/, the permissions there are left as they are."
     return 0
     ;;
+  *) return 0 ;;
   esac
   sudo chown -R root:root "$1" || return 1
   for d in "${1}/live" "${1}/archive"; do
@@ -1033,6 +1144,24 @@ letsencrypt_perms() {
       sudo chgrp -R "$2" "$d" && sudo chmod -R g+rX,o+X "$d" || return 1
     fi
   done
+}
+
+# $1 root domain, $2 e-mail. certbot waits for the DNS TXT record; a signal
+# ends the install, any other failure asks before the next of at most 5 tries.
+letsencrypt_wildcard() {
+  local n rc answer
+  for n in 1 2 3 4 5; do
+    sudo certbot certonly --manual -d "*.${1}" --agree-tos \
+      --preferred-challenges dns -m "$2" --no-eff-email
+    rc=$?
+    [ "$rc" -ne 0 ] || return 0
+    [ "$rc" -lt 128 ] || exit "$rc"
+    [ "$n" -lt 5 ] || break
+    printf >&2 '%b%s%b' "$YELLOW" "certbot failed. Try again? [y/N] " "$NC"
+    read -r answer || answer=''
+    [[ $answer == [yY]* ]] || break
+  done
+  lib_die "certbot got no certificate for *.${1}; run install.sh again and choose the self-signed (2) or own certificate (3), or pass --insecure / --use-own-cert."
 }
 
 # $1 url, $2 sha256, $3 file. A file that does not match is removed.
@@ -1051,19 +1180,17 @@ fetch_pinned() {
 
 # CPython $PYTHON_VER from source, checked before it is built. Ends in ~.
 install_python() {
-  local src="Python-${PYTHON_VER}"
+  local src="Python-${PYTHON_VER}" rc=0
   # liblzma-dev: without it the build has no lzma module (SDIO indexes need it)
   sudo apt install -y build-essential zlib1g-dev libncurses5-dev libgdbm-dev libnss3-dev libssl-dev libreadline-dev libffi-dev libsqlite3-dev libbz2-dev liblzma-dev
   cd ~ || return 1
   fetch_pinned "https://www.python.org/ftp/python/${PYTHON_VER}/${src}.tgz" "$PYTHON_SHA256" "${src}.tgz" ||
     lib_die "Python ${PYTHON_VER} was not installed."
-  tar -xf "${src}.tgz"
-  cd "$src" || return 1
-  ./configure --enable-optimizations
-  make -j "$(nproc)"
-  sudo make altinstall
+  tar -xf "${src}.tgz" && cd "$src" || return 1
+  ./configure --enable-optimizations && make -j "$(nproc)" && sudo make altinstall || rc=1
   cd ~ || return 1
   sudo rm -rf "$src" "${src}.tgz"
+  return "$rc"
 }
 
 # $1 = NATS_SERVER_VER from settings.py

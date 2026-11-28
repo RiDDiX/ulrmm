@@ -204,8 +204,20 @@ if [ -f "${B}/SHA256SUMS" ]; then
     lib_info "The checksums catch damage only, not changes: anyone who can write an unencrypted backup can rewrite it and its SHA256SUMS."
 fi
 
-if ! grep -qE "['\"]NAME['\"][[:space:]]*:[[:space:]]*['\"]ulrmm['\"]" "$backup_settings" 2>/dev/null; then
+# install.sh writes dict(NAME="ulrmm"), older files "NAME": "ulrmm"
+if ! grep -qE "(['\"]NAME['\"][[:space:]]*:|NAME[[:space:]]*=)[[:space:]]*['\"]ulrmm['\"]" "$backup_settings" 2>/dev/null; then
   lib_die "${backup_file} is not a backup of this version (no database ulrmm in its local_settings.py). See bash restore.sh --help."
+fi
+
+# IP mode: agents are pinned to the address and its certificate
+need_ip() {
+  host_ips | grep -qxF "$1" ||
+    lib_die "this backup is in IP mode for ${1}; agents are pinned to that address and its certificate; give this host ${1} and run restore.sh again"
+}
+# ALLOWED_HOSTS[0]; the list may span lines
+backup_ip=$(sed -nzE "s/^(.*\n)?ALLOWED_HOSTS[[:space:]]*=[[:space:]]*\[[[:space:]]*[\"']([^\"']*)[\"'].*/\2/p" "$backup_settings" | tr -d '\0')
+if ipv4_literal "$backup_ip"; then
+  need_ip "$backup_ip"
 fi
 
 shopt -s nullglob
@@ -477,7 +489,7 @@ unit_text meshcentral | sudo tee /etc/systemd/system/meshcentral.service >/dev/n
 sudo chown -R "$ME" /etc/conf.d
 sudo systemctl daemon-reload
 
-install_python
+install_python || lib_die "Python ${PYTHON_VER} could not be built, see above."
 sudo apt install -y redis || lib_die "apt install redis failed."
 start_redis
 
@@ -501,7 +513,11 @@ import ast, sys
 tree = ast.parse(open(sys.argv[1]).read())
 for node in tree.body:
     if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "DATABASES" for t in node.targets):
-        db = ast.literal_eval(node.value)["default"]
+        default = node.value.values[[ast.literal_eval(k) for k in node.value.keys].index("default")]
+        if isinstance(default, ast.Call) and getattr(default.func, "id", "") == "dict" and not default.args:
+            db = {k.arg: ast.literal_eval(k.value) for k in default.keywords}
+        else:
+            db = ast.literal_eval(default)
         if db.get("NAME") != "ulrmm" or not db.get("USER") or not db.get("PASSWORD"):
             sys.exit(1)
         print(db["USER"])
@@ -634,14 +650,22 @@ manage pinset_bump || lib_warn "manage.py pinset_bump failed: agents that stored
 # agents hold tokens newer than the backup; each may fetch one new token family with its identity key within 24 h
 manage open_release_window --all-active || lib_warn "manage.py open_release_window failed: agents whose tokens are newer than this backup cannot log in to REST. Run manage.py open_release_window --all-active."
 API=$(manage get_config api)
-FRONTEND=$(manage get_config webdomain)
-MESHDOMAIN=$(manage get_config meshdomain)
+ip_mode=false
+if ipv4_literal "$API"; then
+  need_ip "$API"
+  ip_mode=true
+  FRONTEND="${API}:${IP_WEB_PORT}"
+  MESHDOMAIN="${API}:${IP_MESH_PORT}"
+else
+  FRONTEND=$(manage get_config webdomain)
+  MESHDOMAIN=$(manage get_config meshdomain)
+fi
 CERT_PUB_KEY=$(manage get_config certfile)
 CERT_PRIV_KEY=$(manage get_config keyfile)
 for v in API FRONTEND MESHDOMAIN; do
   if [ -z "${!v}" ]; then
     lib_warn "WARNING: manage.py get_config returned no ${v} (no core settings in the restored database?), the nginx sites will not load."
-  elif ! valid_name "${!v}"; then
+  elif [ "$ip_mode" != true ] && ! valid_name "${!v}"; then
     lib_die "${v} '${!v}' from the restored settings is not a host name."
   fi
 done
@@ -690,6 +714,7 @@ sudo ln -sf /etc/nginx/sites-available/rmm.conf /etc/nginx/sites-enabled/rmm.con
 
 line=$(grep -m1 -E '^127\.0\.1\.1[[:space:]]' /etc/hosts)
 missing=()
+[ "$ip_mode" = true ] ||
 for name in "$API" "$FRONTEND" "$MESHDOMAIN"; do
   valid_name "$name" || continue
   printf '%s\n' "$line" | tr -s ' \t' '\n\n' | grep -qxF "$name" || missing+=("$name")

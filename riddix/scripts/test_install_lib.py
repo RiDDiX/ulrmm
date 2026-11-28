@@ -5,6 +5,7 @@
 that runs the command."""
 
 import grp
+import hashlib
 import os
 import pwd
 import re
@@ -19,6 +20,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 LIB = REPO / "riddix" / "scripts" / "install_lib.sh"
 RESTORE = REPO / "restore.sh"
+INSTALL = REPO / "install.sh"
+UPDATE = REPO / "update.sh"
+FIREWALL = REPO / "riddix" / "scripts" / "firewall.sh"
+DOCKER = REPO / "docker"
+TROUBLESHOOT = REPO / "troubleshoot_server.sh"
 
 
 def function(path: Path, name: str) -> str:
@@ -38,19 +44,20 @@ class Base(unittest.TestCase):
         (shim / "sudo").chmod(0o755)
         self.env = dict(os.environ, PATH=f"{shim}:{os.environ['PATH']}")
 
-    def bash(self, script, *args, **env):
+    def bash(self, script, *args, input="", **env):
         return subprocess.run(
             ["bash", "-c", 'lib_die() { echo "DIE $*"; exit 1; }\n' + script]
             + ["bash", *args],
             env=dict(self.env, **env),
+            input=input,
             capture_output=True,
             text=True,
             timeout=60,
         )
 
 
-@unittest.skipUnless(os.geteuid() == 0, "chown needs root")
 class TestLetsencryptPerms(Base):
+    @unittest.skipUnless(os.geteuid() == 0, "chown needs root")
     def test_root_owns_the_tree_the_group_reads_the_keys(self):
         le = self.root / "le"
         arch, live = le / "archive" / "ex.com", le / "live" / "ex.com"
@@ -89,6 +96,7 @@ class TestLetsencryptPerms(Base):
         self.assertEqual(mode(le / "live"), 0o751)
         self.assertEqual(mode(le / "archive"), 0o751)
 
+    @unittest.skipUnless(os.geteuid() == 0, "chown needs root")
     def test_own_key_outside_live_and_archive_keeps_the_tree(self):
         le = self.root / "le"
         mine = le / "mine"
@@ -105,6 +113,22 @@ class TestLetsencryptPerms(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("outside live/ and archive/", r.stderr)
         self.assertEqual(os.stat(mine / "key.pem").st_uid, 65534)
+
+    def test_key_outside_the_tree_changes_nothing(self):
+        log = self.root / "sudo.log"
+        sudo = '#!/bin/sh\necho "$*" >>"$SUDO_LOG"\n'
+        (self.root / "bin" / "sudo").write_text(sudo)
+        le = str(self.root / "le")
+        os.mkdir(le)
+        script = function(LIB, "letsencrypt_perms")
+        script += 'letsencrypt_perms "$1" daemon "$2"'
+        r = self.bash(script, le, "/etc/ssl/ulrmm/key.pem", SUDO_LOG=str(log))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(log.exists())
+        # no KEY_FILE: the Let's Encrypt install, update.sh fixes its tree
+        r = self.bash(script, le, "", SUDO_LOG=str(log))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("chown -R root:root", log.read_text())
 
     def test_missing_directory_is_left_alone(self):
         r = self.bash(
@@ -544,6 +568,599 @@ class TestRestore(Base):
         )
         self.assertEqual(bad.returncode, 1)
         self.assertIn("FRONTEND", bad.stdout)
+
+    def test_restore_reads_the_database_install_writes(self):
+        text = RESTORE.read_text()
+        reader = text[text.index("import ast, sys\n") :]
+        reader = reader[: reader.index("\nEOF\n")]
+        check = re.search(r'^if ! grep -qE "(.*)" "\$backup_settings"', text, re.M)
+        pattern = check.group(1).replace('\\"', '"')
+        block = INSTALL.read_text()
+        block = block[block.index("DATABASES = {\n") :]
+        block = block[: block.index("\n}\n") + 3]
+        written = block.replace("${pgusername}", "u1").replace("${pgpw}", "p1")
+        older = 'DATABASES = {"default": {"NAME": "ulrmm", "USER": "u2", "PASSWORD": "p2"}}\n'
+        other = 'DATABASES = {"default": dict(NAME="x", USER="u", PASSWORD="p")}\n'
+        for settings, want in ((written, "u1\np1\n"), (older, "u2\np2\n"), (other, "")):
+            path = Path(self.tmp.name) / "local_settings.py"
+            path.write_text(settings)
+            r = subprocess.run(
+                ["python3", "-I", "-c", reader, str(path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.stdout, want, settings)
+            found = subprocess.run(["grep", "-qE", pattern, str(path)]).returncode == 0
+            self.assertEqual(found, bool(want), settings)
+
+
+class TestInstallNames(Base):
+    def test_host_names(self):
+        script = function(LIB, "host_name_ok") + (
+            'for n in "$@"; do host_name_ok "$n" && echo "ok $n" || echo "no $n"; done'
+        )
+        good = ["api.example.com", "rmm.example.co.uk", "xn--bcher-kva.example"]
+        good += ["a-b.example.org", "a" * 63 + ".example.com"]
+        bad = ["10.10.20.204", "1.2.3", "a.123", ".a.b", "a..b.c", "-a.b.c"]
+        bad += ["a-.b.c", "a.b.c.", "", "a" * 64 + ".example.com", "example"]
+        bad += ["Api.example.com", "a_b.example.com", "x." * 125 + "example.com"]
+        r = self.bash(script, *good, *bad)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(
+            r.stdout.splitlines(),
+            [f"ok {n}" for n in good] + [f"no {n}" for n in bad],
+        )
+
+    def test_ip_addresses_get_the_lan_recipe(self):
+        script = (
+            'lib_warn() { echo "$*"; }\n'
+            + function(LIB, "host_name_ok")
+            + function(INSTALL, "name_ok")
+            + 'name_ok "$1"'
+        )
+        for ip in ("10.10.20.204", "fd00::1"):
+            r = self.bash(script, ip)
+            self.assertEqual(r.returncode, 1, ip)
+            self.assertIn("not IP addresses", r.stdout)
+            self.assertIn("api.rmm.lan", r.stdout)
+            self.assertIn("--insecure", r.stdout)
+        r = self.bash(script, "api.rmm.lan")
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_names_fit_under_the_root(self):
+        script = function(INSTALL, "names_fit") + 'names_fit "$@"'
+        api, rmm, mesh = "api.ex.com", "rmm.ex.com", "mesh.ex.com"
+        for args, why in (
+            (("ex.com", "true", api, rmm, mesh), ""),
+            (("ex.com", "true", api, "rmm.other.com", mesh), "not a name under"),
+            (("ex.com", "true", api, "ex.com", mesh), "not a name under"),
+            (("ex.com", "true", api, "rmmex.com", mesh), "not a name under"),
+            (("ex.com", "true", "a.b.ex.com", rmm, mesh), "more than one label"),
+            (("ex.com", "false", "a.b.ex.com", rmm, mesh), ""),
+            (("ex.com", "true", api, rmm, api), "have to differ"),
+            (("ex.com", "false", api, rmm, rmm), "have to differ"),
+        ):
+            r = self.bash(script, *args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            if why:
+                self.assertIn(why, r.stdout, args)
+            else:
+                self.assertEqual(r.stdout, "", args)
+
+    def test_prompt_stops_at_the_end_of_input(self):
+        prompt = re.search(
+            r"^prompt_until\(\) \{.*?^\}\n", INSTALL.read_text(), re.S | re.M
+        ).group(0)
+        script = prompt + 'no() { false; }\nx=""\nprompt_until x Name no\necho after'
+        r = self.bash(script, input="one\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("DIE no input", r.stdout)
+        self.assertNotIn("after", r.stdout)
+
+    def test_checks_and_questions_come_before_the_host_changes(self):
+        text = INSTALL.read_text()
+        first_change = min(
+            text.index(s)
+            for s in (
+                "sudo apt ",
+                "sudo systemctl restart systemd-journald",
+                "\nfix_cloud_init\n",
+                '|| add_hosts "$backenddomain"',
+            )
+        )
+        for check in (
+            "trap 'exit 130' INT\n",
+            "trap 'exit 143' TERM\n",
+            '[ "$EUID" -ne 0 ] ||',
+            'case "${LANG:-}" in',
+            "[ ! -d /rmm/api ] ||",
+            "|| ask_names\n",
+            "prompt_until cert_mode ",
+            'misfit=$(names_fit "$rootdomain"',
+            'while [ ! -f "$own_key" ]; do',
+            'host_ips | grep -qxF "$server_ip"',
+        ):
+            self.assertLess(text.index(check), first_change, check)
+        self.assertNotIn("--no-bootstrap", text + LIB.read_text())
+
+
+def between(path: Path, start: str, end: str) -> str:
+    text = path.read_text()
+    i = text.index(start)
+    return text[i : text.index(end, i)]
+
+
+IP = "10.0.0.5"
+
+
+class TestIpMode(Base):
+    def lib(self, script, *args, input="", **env):
+        return self.bash(f'. "{LIB}"\n' + script, *args, input=input, **env)
+
+    def test_ip_ok(self):
+        good = [IP, "192.168.178.3", "172.17.0.1", "1.2.3.4", "100.64.0.1"]
+        good += ["223.255.255.254", "10.0.0.0", "8.8.8.8"]
+        bad = ["0.0.0.0", "0.1.2.3", "127.0.0.1", "127.1.2.3", "169.254.1.1"]
+        bad += ["224.0.0.1", "239.1.1.1", "240.0.0.1", "255.255.255.255"]
+        bad += ["256.1.1.1", "1.2.3", "1.2.3.4.5", "01.2.3.4", "1.2.3.04", "::1"]
+        bad += ["fd00::1", "api.example.com", f"{IP}:8443", "", f" {IP}", "1.2.3.a"]
+        r = self.lib(
+            'for n in "$@"; do ip_ok "$n" && echo "ok $n" || echo "no $n"; done',
+            *good,
+            *bad,
+        )
+        self.assertEqual(
+            r.stdout.splitlines(),
+            [f"ok {n}" for n in good] + [f"no {n}" for n in bad],
+        )
+
+    def install_args(self, *args):
+        script = (
+            between(INSTALL, "non_interactive=false\n", "# shellcheck source=")
+            + f'. "{LIB}"\n'
+            + between(INSTALL, "usage() {", "# host checks and questions")
+            + 'echo "ip=$server_ip insecure=$insecure"'
+        )
+        return self.bash(script, *args)
+
+    def test_ip_excludes_names_and_own_certificates(self):
+        pw = self.root / "pw"
+        pw.write_text("secret")
+        ni = ["--non-interactive", "--email", "a@ex.com", "--admin-user", "admin"]
+        ni += ["--admin-password-file", str(pw)]
+        r = self.install_args("--ip", IP, *ni)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"ip={IP} insecure=true", r.stdout)
+        for extra in (
+            ["--backend-domain", "api.ex.com"],
+            ["--root-domain", "ex.com"],
+            ["--use-own-cert"],
+            ["--cert", "/c.pem"],
+        ):
+            r = self.install_args("--ip", IP, *extra)
+            self.assertEqual(r.returncode, 1, extra)
+            self.assertIn("--ip takes no", r.stderr)
+        for ip in ("127.0.0.1", "api.ex.com", f"{IP}:443", "fd00::1"):
+            r = self.install_args(f"--ip={ip}")
+            self.assertEqual(r.returncode, 1, ip)
+            self.assertIn("not an IPv4 address clients can reach", r.stderr)
+        r = self.install_args(*ni)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--backend-domain (or --ip)", r.stderr)
+
+    def test_first_name_prompt_offers_ip_mode(self):
+        script = (
+            function(INSTALL, "name_ok")
+            + function(INSTALL, "backend_ok")
+            + "non_interactive=false use_own_cert=false frontenddomain='' meshdomain='' rootdomain=''\n"
+            + '"$@"; echo "rc=$? ip=$server_ip"'
+        )
+        r = self.lib(script, "backend_ok", IP, input="y\n")
+        self.assertIn("Use IP mode instead?", r.stderr)
+        self.assertIn(f"rc=0 ip={IP}", r.stdout)
+        # no: the recipe for names, asked again
+        r = self.lib(script, "backend_ok", IP, input="n\n")
+        self.assertIn("rc=1 ip=\n", r.stdout)
+        self.assertIn("api.rmm.lan", r.stderr)
+        r = self.lib(script, "backend_ok", "api.ex.com")
+        self.assertEqual((r.stdout, r.stderr), ("rc=0 ip=\n", ""))
+        for v in ("non_interactive=true", "use_own_cert=true", "meshdomain=m.ex.com"):
+            r = self.lib(v + "\n" + script.replace('"$@";', f'{v}; "$@";'), "backend_ok", IP, input="y\n")
+            self.assertNotIn("Use IP mode", r.stderr, v)
+            self.assertIn("rc=1 ip=\n", r.stdout, v)
+
+    def test_address_has_to_be_on_this_host(self):
+        block = between(INSTALL, 'if [ -n "$server_ip" ]; then\n  host_ips', "\nprompt_until letsemail")
+        script = "host_ips() { printf '127.0.0.1\\n10.0.0.5\\n'; }\nserver_ip=$1\n" + block
+        script += '\necho "$insecure $backenddomain $frontenddomain $meshdomain $mesh_host $mesh_port"'
+        r = self.lib(script, IP)
+        self.assertEqual(r.stdout, f"true {IP} {IP}:8443 {IP}:4443 {IP} 4443\n", r.stderr)
+        r = self.lib(script, "10.0.0.50")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not an address of this server. Its IPv4 addresses: 127.0.0.1 10.0.0.5", r.stderr)
+        r = self.lib(script.replace("server_ip=$1", "server_ip=''; meshdomain=mesh.ex.com"))
+        self.assertEqual(r.stdout.split()[-2:], ["mesh.ex.com", "443"])
+
+    def test_default_output_is_unchanged(self):
+        # sha256 of these renders before IP mode existed; any change to a
+        # default install's nginx sites or MeshCentral config shows up here
+        sites = (
+            "nginx_to_https api.example.com\n"
+            "rmm_nginx_conf api.example.com rmm.example.com /c/cert.pem /c/key.pem\n"
+            "mesh_nginx_conf mesh.example.com /c/cert.pem /c/key.pem\n"
+            "frontend_nginx_conf rmm.example.com api.example.com mesh.example.com /c/cert.pem /c/key.pem\n"
+        )
+        r = self.lib(sites)
+        self.assertEqual(
+            hashlib.sha256(r.stdout.encode()).hexdigest(),
+            "939ea649e4a63ea349c9433ea5dde51be04e5ad2bdd6a73857515673bc66517a",
+        )
+        jq = re.search(r"^jq -n --arg mesh .*?^}'", INSTALL.read_text(), re.S | re.M)
+        r = self.bash(
+            "mesh_host=mesh.example.com mesh_port=443 MESHPGUSER=u MESHPGPWD=p\n"
+            + jq.group(0)
+        )
+        self.assertEqual(
+            hashlib.sha256(r.stdout.encode()).hexdigest(),
+            "188f645793d3ca76659b92b300f7792445728718352e32ce56a3974f8c6a76cb",
+            r.stderr,
+        )
+        r = self.bash(f"mesh_host={IP} mesh_port=4443 MESHPGUSER=u MESHPGPWD=p\n" + jq.group(0))
+        self.assertIn(f'"cert": "{IP}"', r.stdout)
+        self.assertIn('"aliasPort": 4443', r.stdout)
+        self.assertIn(f'"certUrl": "https://{IP}:4443/"', r.stdout)
+
+    def test_ip_mode_sites(self):
+        rmm = self.lib(f"rmm_nginx_conf {IP} {IP}:8443 /c/cert.pem /c/key.pem").stdout
+        mesh = self.lib(f"mesh_nginx_conf {IP}:4443 /c/cert.pem /c/key.pem").stdout
+        web = self.lib(f"frontend_nginx_conf {IP}:8443 {IP} {IP}:4443 /c/cert.pem /c/key.pem").stdout
+        for conf, port in ((rmm, 443), (mesh, 4443), (web, 8443)):
+            self.assertIn(f"\n    listen {port} ssl", conf)
+            self.assertIn(f"\n    listen [::]:{port} ssl default_server;\n", conf)
+            self.assertIn("\n    server_name _;\n", conf)
+            # redirects name the address, never the Host a client sent
+            self.assertIn(f"error_page 497 =301 https://{IP}:{port}$request_uri;", conf)
+            self.assertNotIn("https://$host", conf)
+            self.assertNotIn("https://$server_name", conf)
+            self.assertNotIn(f"server_name {IP}", conf)
+            self.assertNotIn("listen 443 ssl;", conf)
+        self.assertIn("listen 443 ssl reuseport default_server;", rmm)
+        # one plain http server, it sends everything to the dashboard
+        self.assertEqual((rmm + mesh + web).count("listen 80"), 1)
+        self.assertIn("listen 80 default_server;", web)
+        self.assertIn(f"return 301 https://{IP}:8443$request_uri;", web)
+        # only a browser goes from https://<ip>/ to the dashboard, tools get the API's answer
+        api_root = rmm[rmm.index("    location = / {\n") :]
+        api_root = api_root[: api_root.index("\n    }\n") + 7]
+        self.assertEqual(
+            api_root,
+            "    location = / {\n"
+            '        if ($http_accept ~* "text/html") {\n'
+            f"            return 302 https://{IP}:8443/;\n"
+            "        }\n"
+            + rmm[rmm.index("    location / {\n") + 17 : rmm.index("    }\n", rmm.index("    location / {\n")) + 6],
+        )
+        self.assertIn(f'"Access-Control-Allow-Origin" "https://{IP}:8443"', rmm)
+        self.assertIn("location ~ ^/natsws {", rmm)
+        self.assertIn("ssl_verify_client optional_no_ca;", rmm)
+        self.assertIn("proxy_set_header Host $http_host;", mesh)
+        self.assertIn(f"connect-src 'self' https://{IP} wss://{IP};", web)
+        self.assertIn(f"frame-src 'self' https://{IP}:4443 https://{IP} blob:;", web)
+
+    def test_certificate_names_the_address_and_keeps_its_key(self):
+        cert, key = self.root / "cert.pem", self.root / "key.pem"
+        pub = f'openssl pkey -in "{key}" -pubout'
+        script = f'ip_cert "$1" "{cert}" "{key}" 2>/dev/null || exit 9\n{pub}\n'
+        script += f'for a in "$@"; do cert_has_ip "{cert}" "$a" && echo "has $a"; done; true'
+        first = self.lib(script, IP, "10.0.0.50", "0.0.5")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn(f"has {IP}\n", first.stdout)
+        self.assertNotIn("has 10.0.0.50", first.stdout)
+        r = subprocess.run(
+            ["openssl", "x509", "-in", str(cert), "-noout", "-subject", "-enddate"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("CN", r.stdout)
+        self.assertIn(IP, r.stdout)
+        self.assertGreater(int(r.stdout.rsplit(" ", 2)[-2]), 2030)
+        self.assert_leaf(cert)
+        second = self.lib(script, "10.0.0.6")
+        self.assertIn("has 10.0.0.6", second.stdout)
+        # same key, the agents' pins hold
+        self.assertEqual(first.stdout.split("has")[0], second.stdout.split("has")[0])
+
+    def assert_leaf(self, cert):
+        r = subprocess.run(
+            ["openssl", "x509", "-in", str(cert), "-noout", "-ext", "basicConstraints,keyUsage,extendedKeyUsage"],
+            capture_output=True,
+            text=True,
+        )
+        # a server certificate, not a CA: importing it trusts only this server
+        self.assertEqual(
+            [line.strip() for line in r.stdout.splitlines()],
+            [
+                "X509v3 Basic Constraints: critical",
+                "CA:FALSE",
+                "X509v3 Key Usage: critical",
+                "Digital Signature, Key Encipherment",
+                "X509v3 Extended Key Usage:",
+                "TLS Web Server Authentication",
+            ],
+            r.stderr,
+        )
+        # still its own trust anchor, as agents (-cert) and curl --cacert use it
+        r = subprocess.run(["openssl", "verify", "-CAfile", str(cert), str(cert)], capture_output=True, text=True)
+        self.assertEqual(r.stdout, f"{cert}: OK\n", r.stderr)
+
+    def test_names_certificate_is_a_leaf_too(self):
+        cert, key = self.root / "cert.pem", self.root / "key.pem"
+        r = self.lib(
+            f'self_cert -newkey rsa:2048 -nodes -keyout "{key}" -out "{cert}" -subj /CN=ex.com '
+            '-addext "subjectAltName=DNS:ex.com,DNS:*.ex.com" 2>/dev/null'
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_leaf(cert)
+        # every self-signed certificate of install.sh and Docker comes from self_cert
+        for path in (INSTALL, DOCKER / "nginx" / "entrypoint.sh"):
+            text = path.read_text()
+            self.assertNotIn("openssl req", text, path)
+            self.assertIn("self_cert ", text, path)
+
+    def test_update_keeps_ip_mode(self):
+        sites = self.root / "sites"
+        sites.mkdir()
+        for name in ("rmm", "meshcentral", "frontend"):
+            (sites / f"{name}.conf").write_text("    ssl_certificate /c/cert.pem;\n    ssl_certificate_key /c/key.pem;\n")
+        block = between(UPDATE, "  local API FRONTEND MESHDOMAIN ip_mode=false\n", "  if [ ${#NGINX_REFRESHED[@]}")
+        block = re.sub(r"\n  if grep -q manage_etc_hosts.*?\n  fi\n", "\n", block, flags=re.S)
+        script = (
+            function(LIB, "refresh_site").replace("/etc/nginx/sites-available", str(sites))
+            + 'manage() { case $2 in api) echo "$API_VALUE" ;; *) echo "name-$2" ;; esac; }\n'
+            + 'add_hosts() { echo "add_hosts $*"; }\ndeploy_web() { echo "deploy_web $1"; }\nwarn() { :; }\n'
+            + "run() {\n" + block + '  echo "refreshed ${#NGINX_REFRESHED[@]}"\n}\nrun\nrun\n'
+        )
+        r = self.lib(script, API_VALUE=IP)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("add_hosts", r.stdout)
+        self.assertEqual(r.stdout.count(f"deploy_web {IP}\n"), 2)
+        # the second run changes nothing
+        self.assertIn("refreshed 3\n", r.stdout)
+        self.assertTrue(r.stdout.endswith("refreshed 0\n"), r.stdout)
+        self.assertIn("listen 8443 ssl default_server;", (sites / "frontend.conf").read_text())
+        self.assertIn("listen 4443 ssl default_server;", (sites / "meshcentral.conf").read_text())
+        self.assertIn("server_name _;", (sites / "rmm.conf").read_text())
+        r = self.lib(script, API_VALUE="api.ex.com")
+        self.assertIn("add_hosts api.ex.com name-webdomain name-meshdomain", r.stdout)
+        self.assertIn("server_name api.ex.com;", (sites / "rmm.conf").read_text())
+
+    def test_restore_needs_the_backup_address(self):
+        settings = self.root / "local_settings.py"
+        block = between(RESTORE, "# IP mode: agents are pinned", "\nshopt -s nullglob")
+        script = f"host_ips() {{ printf '127.0.0.1\\n{IP}\\n'; }}\nbackup_settings={settings}\n" + block + "echo ok"
+        for hosts, rc in (([IP], 0), (["10.0.0.6"], 1), (["api.ex.com"], 0)):
+            settings.write_text(f'SECRET_KEY = "x"\nALLOWED_HOSTS = [\'{hosts[0]}\']\n')
+            r = self.lib(script)
+            self.assertEqual(r.returncode, rc, hosts)
+        # ALLOWED_HOSTS over several lines
+        settings.write_text('SECRET_KEY = "x"\nALLOWED_HOSTS = [\n    "10.0.0.6",\n]\nDEBUG = False\n')
+        self.assertEqual(self.lib(script).returncode, 1)
+        settings.write_text(f'ALLOWED_HOSTS = [\n    "{IP}",\n]\n')
+        self.assertEqual(self.lib(script).stdout, "ok\n")
+        settings.write_text("ALLOWED_HOSTS = ['10.0.0.6']\n")
+        r = self.lib(script)
+        self.assertIn(
+            "this backup is in IP mode for 10.0.0.6; agents are pinned to that address and its "
+            "certificate; give this host 10.0.0.6 and run restore.sh again",
+            r.stderr,
+        )
+
+    def test_restore_takes_the_ip_mode_sites(self):
+        text = RESTORE.read_text()
+        start = text.index("API=$(manage get_config api)\nip_mode=false")
+        block = text[start : text.index("\ndone\n", start) + 6]
+        block = block.replace("CERT_PUB_KEY=$(manage get_config certfile)\n", "").replace(
+            "CERT_PRIV_KEY=$(manage get_config keyfile)\n", ""
+        )
+        hosts = between(RESTORE, "missing=()\n[ \"$ip_mode\" = true ] ||", "\nif [ ${#missing[@]}")
+        valid = re.search(r"^valid_name\(\) .*\n", text, re.M).group(0)
+        script = valid + 'manage() { case $2 in api) echo "$API_VALUE" ;; *) echo "x:1" ;; esac; }\n'
+        script += function(RESTORE, "need_ip") + f"host_ips() {{ printf '127.0.0.1\\n{IP}\\n'; }}\n"
+        script += "line=''\n" + block + hosts + '\necho "$FRONTEND $MESHDOMAIN missing=${missing[*]}"'
+        r = self.lib(script, API_VALUE=IP)
+        self.assertEqual(r.stdout, f"{IP}:8443 {IP}:4443 missing=\n", r.stderr)
+        # the restored database names an address this host does not have
+        r = self.lib(script, API_VALUE="10.0.0.6")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("this backup is in IP mode for 10.0.0.6; agents are pinned", r.stderr)
+        r = self.lib(script, API_VALUE="api.ex.com")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FRONTEND 'x:1' from the restored settings is not a host name", r.stderr)
+
+    def test_firewall_opens_the_ip_mode_ports(self):
+        settings = self.root / "local_settings.py"
+        script = f'. "{FIREWALL}"\nssh_ports() {{ echo 22; }}\nread_conf\nrender\nip_mode_ports | head -1'
+        env = dict(local_settings=str(settings), FW_CONF=str(self.root / "none"))
+        settings.write_text("ALLOWED_HOSTS = ['api.ex.com']\n")
+        r = self.bash(script, **env)
+        ports = re.findall(r"tcp dport (\S+) accept", r.stdout)
+        self.assertEqual(ports, ["22", "80", "443", "21115-21117"], r.stderr)
+        settings.write_text(f'ALLOWED_HOSTS = ["{IP}"]\n')
+        r = self.bash(script, **env)
+        ports = re.findall(r"tcp dport (\S+) accept", r.stdout)
+        self.assertEqual(ports, ["22", "80", "443", "8443", "4443", "21115-21117"], r.stderr)
+        # check() probes the dashboard port
+        self.assertTrue(r.stdout.endswith("\n8443\n"))
+        settings.write_text(f'DEBUG = False\nALLOWED_HOSTS = [\n    "{IP}",\n]\n')
+        r = self.bash(script, **env)
+        self.assertIn("tcp dport 8443 accept", r.stdout, r.stderr)
+        settings.write_text("ALLOWED_HOSTS = [\n    'api.ex.com',\n]\n")
+        r = self.bash(script, **env)
+        self.assertNotIn("8443", r.stdout, r.stderr)
+
+    def troubleshoot(self, settings_text, cert_ip=IP, host_ip=IP, closed=""):
+        """the IP branch of troubleshoot_server.sh and everything after it,
+        with ip, openssl s_client and the ports stubbed"""
+        settings, cert, key = self.root / "local_settings.py", self.root / "cert.pem", self.root / "key.pem"
+        settings.write_text(settings_text)
+        r = self.lib(f'ip_cert "{cert_ip}" "{cert}" "{key}" 2>/dev/null')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        shim = self.root / "bin"
+        (shim / "ip").write_text(f"#!/bin/sh\necho '2: eth0    inet {host_ip}/24 brd 10.0.0.255 scope global eth0'\n")
+        (shim / "openssl").write_text(
+            f'#!/bin/sh\nif [ "$1" = s_client ]; then cat "{cert}"; exit 0; fi\nexec {shutil.which("openssl")} "$@"\n'
+        )
+        for f in ("ip", "openssl"):
+            (shim / f).chmod(0o755)
+        text = TROUBLESHOOT.read_text().replace("/rmm/api/ulrmm/ulrmm/local_settings.py", str(settings))
+        script = (
+            "GREEN=G: RED=B: YELLOW=N: NC=''\n"
+            + f"LOG={self.root / 'check.log'}\n"
+            + function(TROUBLESHOOT, "say")
+            + "good() { say \"$GREEN\" \"$*\"; }\nbad() { say \"$RED\" \"$*\"; }\nnote() { say \"$YELLOW\" \"$*\"; }\n"
+            + "check_services() { echo services; }\nsave_logs() { echo logs; }\n"
+            + 'port_open() { case " $CLOSED " in *" $2 "*) return 1 ;; esac; }\n'
+            + text[text.index("# --- IP mode") :]
+        )
+        return subprocess.run(
+            ["bash", "-c", script],
+            env=dict(self.env, CLOSED=closed),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_troubleshoot_ip_mode(self):
+        multi = f'DEBUG = False\nALLOWED_HOSTS = [\n    "{IP}",\n]\n'
+        r = self.troubleshoot(multi)
+        # no DNS questions: the branch ends before the name prompts
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("no input, stopped.", r.stdout + r.stderr)
+        self.assertNotIn("B:", r.stdout)
+        self.assertIn(f"G:IP mode: API https://{IP}, dashboard https://{IP}:8443", r.stdout)
+        self.assertIn(f"G:{IP} is an address of this server.", r.stdout)
+        for port in (443, 8443, 4443):
+            self.assertIn(f"G:Port {port} on {IP} answers.", r.stdout)
+        self.assertIn(f"G:The certificate names IP:{IP}.", r.stdout)
+        self.assertIn("G:The certificate is valid until", r.stdout)
+        self.assertTrue(r.stdout.endswith("logs\n"), r.stdout)
+
+        r = self.troubleshoot(multi, cert_ip="10.0.0.50", host_ip="10.0.0.6", closed="4443")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"B:{IP} is not an address of this server.", r.stdout)
+        self.assertIn(f"B:Port 4443 on {IP} does not answer.", r.stdout)
+        self.assertIn(f"B:The certificate does not name IP:{IP}", r.stdout)
+
+        # names: the branch is skipped, the DNS questions come
+        r = self.troubleshoot("ALLOWED_HOSTS = [\n    'api.ex.com',\n]\n")
+        self.assertNotIn("IP mode", r.stdout)
+        self.assertIn("no input, stopped.", r.stdout + r.stderr)
+
+
+@unittest.skipUnless(
+    shutil.which("docker")
+    and subprocess.run(["docker", "compose", "version"], capture_output=True).returncode == 0,
+    "needs docker compose",
+)
+class TestDockerCompose(Base):
+    def config(self, env_text, *files):
+        envf = self.root / "env"
+        envf.write_text(env_text)
+        args = [a for f in files for a in ("-f", f)]
+        return subprocess.run(
+            ["docker", "compose", "--env-file", str(envf), *args, "config"],
+            cwd=DOCKER,
+            env={k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG")},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def env_file(self, **values):
+        text = (DOCKER / ".env.example").read_text()
+        values = dict(dict.fromkeys(("ADMIN_PASSWORD", "POSTGRES_PASSWORD", "REDIS_PASSWORD"), "pw"), **values)
+        values.update(MESH_DB_PASSWORD="pw", MESH_PASSWORD="pw", ULRMM_VERSION="1.0.0")
+        for k, v in values.items():
+            text = re.sub(rf"^#?{k}=.*$", f"{k}={v}", text, flags=re.M)
+        return text
+
+    def test_default_env_renders_the_names(self):
+        r = self.config(self.env_file(), "compose.yml")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("SERVER_IP", r.stdout)
+        self.assertNotIn("8443", r.stdout)
+        self.assertIn("API_DOMAIN: api.example.com\n", r.stdout)
+        self.assertIn("MESH_DOMAIN: mesh.example.com\n", r.stdout)
+        self.assertIn("          - rmm.example.com\n", r.stdout)
+        self.assertEqual(re.findall(r'published: "(\d+)"', r.stdout), ["80", "443"])
+
+    def test_ip_env_with_the_overlay(self):
+        names = dict.fromkeys(("API_DOMAIN", "APP_DOMAIN", "MESH_DOMAIN", "ROOT_DOMAIN"), "")
+        r = self.config(self.env_file(SERVER_IP=IP, **names), "compose.yml", "compose.ip.yml")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"SERVER_IP: {IP}\n", r.stdout)
+        self.assertIn(f"APP_DOMAIN: {IP}:8443\n", r.stdout)
+        self.assertIn(f"MESH_DOMAIN: {IP}:4443\n", r.stdout)
+        self.assertIn("ULRMM_TLS: selfsigned\n", r.stdout)
+        self.assertNotIn("api.example.com", r.stdout)
+        self.assertEqual(re.findall(r'published: "(\d+)"', r.stdout), ["80", "443", "8443", "4443"])
+        # moved ports of the base file do not move the API off 443
+        r = self.config(self.env_file(SERVER_IP=IP, HTTP_PORT="8080", HTTPS_PORT="9443", **names), "compose.yml", "compose.ip.yml")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(re.findall(r'published: "(\d+)"', r.stdout), ["80", "443", "8443", "4443"])
+        self.assertEqual(re.findall(r"target: (\d+)", r.stdout), ["80", "443", "8443", "4443"])
+        r = self.config(self.env_file(**names), "compose.yml")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("or SERVER_IP with compose.ip.yml", r.stderr)
+
+
+class TestLetsencryptWildcard(Base):
+    def run_certbot(self, rc, answers):
+        log = self.root / "certbot.log"
+        (self.root / "bin" / "certbot").write_text(
+            '#!/bin/sh\necho "$*" >>"$CERTBOT_LOG"\nexit "$CERTBOT_RC"\n'
+        )
+        (self.root / "bin" / "certbot").chmod(0o755)
+        script = function(LIB, "letsencrypt_wildcard")
+        r = self.bash(
+            script + "letsencrypt_wildcard ex.com a@ex.com",
+            input=answers,
+            CERTBOT_LOG=str(log),
+            CERTBOT_RC=str(rc),
+        )
+        return r, log.read_text().splitlines()
+
+    def test_success(self):
+        r, calls = self.run_certbot(0, "")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("-d *.ex.com", calls[0])
+        self.assertNotIn("--no-bootstrap", calls[0])
+
+    def test_failure_asks_before_the_next_try(self):
+        for answers in ("n\n", "\n", ""):
+            r, calls = self.run_certbot(1, answers)
+            self.assertEqual(r.returncode, 1, answers)
+            self.assertIn("DIE certbot got no certificate", r.stdout)
+            # the host is not installed yet, a plain re-run works
+            self.assertIn("run install.sh again", r.stdout)
+            self.assertNotIn("snapshot", r.stdout)
+            self.assertIn("--insecure", r.stdout)
+            self.assertEqual(len(calls), 1, answers)
+            (self.root / "certbot.log").unlink()
+
+    def test_at_most_five_tries(self):
+        r, calls = self.run_certbot(1, "y\n" * 10)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("DIE certbot got no certificate", r.stdout)
+        self.assertEqual(len(calls), 5)
+
+    def test_a_signal_ends_the_install(self):
+        r, calls = self.run_certbot(130, "y\n" * 10)
+        self.assertEqual(r.returncode, 130)
+        self.assertNotIn("DIE", r.stdout)
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

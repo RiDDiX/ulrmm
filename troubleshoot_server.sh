@@ -60,6 +60,77 @@ fi
 
 echo "=== $(date) ===" >>"$LOG"
 
+check_services() {
+  local s
+  for s in rmm daphne celery celerybeat nginx nats nats-api meshcentral postgresql redis-server; do
+    if systemctl is-active --quiet "$s"; then
+      good "Service ${s} is running."
+    else
+      bad "Service ${s} is NOT running, see sudo journalctl -u ${s}."
+    fi
+  done
+}
+
+port_open() { # host port
+  if command -v nc >/dev/null; then
+    timeout 10 nc -z -w 5 "$1" "$2" >/dev/null 2>&1
+  else
+    timeout 10 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$1" "$2" 2>/dev/null
+  fi
+}
+
+save_logs() {
+  local f
+  for f in django_debug.log ulrmm_debug.log error.log; do
+    if [ -r "${LOG_DIR}/${f}" ]; then
+      {
+        echo "--- tail of ${LOG_DIR}/${f}"
+        tail -n 50 "${LOG_DIR}/${f}"
+      } >>"$LOG"
+    fi
+  done
+  echo
+  echo "Everything above is also in $(pwd)/${LOG} (with the last log lines). Attach it when you ask for help."
+}
+
+# --- IP mode: no names, one address with three ports ---------------------------------
+
+# ALLOWED_HOSTS[0]; the list may span lines
+server_ip=$(sed -nzE "s/^(.*\n)?ALLOWED_HOSTS[[:space:]]*=[[:space:]]*\[[[:space:]]*[\"']([^\"']*)[\"'].*/\2/p" /rmm/api/ulrmm/ulrmm/local_settings.py 2>/dev/null | tr -d '\0')
+if [[ $server_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+  good "IP mode: API https://${server_ip}, dashboard https://${server_ip}:8443, MeshCentral https://${server_ip}:4443. No DNS checks."
+  if ip -4 -o addr show 2>/dev/null | grep -qF " ${server_ip}/"; then
+    good "${server_ip} is an address of this server."
+  else
+    bad "${server_ip} is not an address of this server. Agents are pinned to it: give this host ${server_ip} again."
+  fi
+  check_services
+  for p in 443 8443 4443; do
+    if port_open "$server_ip" "$p"; then
+      good "Port ${p} on ${server_ip} answers."
+    else
+      bad "Port ${p} on ${server_ip} does not answer."
+    fi
+  done
+  pem=$(echo | timeout 10 openssl s_client -connect "${server_ip}:443" 2>/dev/null | openssl x509 2>/dev/null)
+  if [ -z "$pem" ]; then
+    bad "No certificate on ${server_ip}:443."
+  else
+    if openssl x509 -noout -ext subjectAltName <<<"$pem" 2>/dev/null | tr -d ' ' | tr ',' '\n' | grep -qxF "IPAddress:${server_ip}"; then
+      good "The certificate names IP:${server_ip}."
+    else
+      bad "The certificate does not name IP:${server_ip}: agents and browsers refuse it."
+    fi
+    if openssl x509 -noout -checkend 2592000 <<<"$pem" >/dev/null; then
+      good "The certificate is valid until $(openssl x509 -noout -enddate <<<"$pem" | cut -d= -f2)."
+    else
+      bad "The certificate expires within 30 days ($(openssl x509 -noout -enddate <<<"$pem" | cut -d= -f2))."
+    fi
+  fi
+  save_logs
+  exit 0
+fi
+
 # --- local resolver, read only ---------------------------------------------------
 
 if systemctl is-active --quiet systemd-resolved && command -v resolvectl >/dev/null; then
@@ -92,21 +163,27 @@ resolves() {
 
 ask_domain() { # prompt, dots it needs at least
   local v=''
-  until [[ $v =~ ^[A-Za-z0-9.-]+$ ]] && [ "$(tr -cd . <<<"$v" | wc -c)" -ge "$2" ]; do
-    read -rp "$1: " v
+  # host_name_ok in riddix/scripts/install_lib.sh
+  until [ ${#v} -le 253 ] && [[ $v =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]] &&
+    [ "$(tr -cd . <<<"$v" | wc -c)" -ge "$2" ]; do
+    read -rp "$1: " v || {
+      printf >&2 '\nno input, stopped.\n'
+      exit 1
+    }
+    v=${v,,}
   done
   printf '%s' "$v"
 }
-rmmdomain=$(ask_domain "Backend subdomain (e.g. api.example.com)" 2)
-frontenddomain=$(ask_domain "Frontend subdomain (e.g. rmm.example.com)" 2)
-meshdomain=$(ask_domain "MeshCentral subdomain (e.g. mesh.example.com)" 2)
+rmmdomain=$(ask_domain "Backend subdomain (e.g. api.example.com)" 2) || exit 1
+frontenddomain=$(ask_domain "Frontend subdomain (e.g. rmm.example.com)" 2) || exit 1
+meshdomain=$(ask_domain "MeshCentral subdomain (e.g. mesh.example.com)" 2) || exit 1
 for d in "$rmmdomain" "$frontenddomain" "$meshdomain"; do
   if ! resolves "$d"; then
     bad "${d} doesnt exist please create it or check for a typo"
     exit
   fi
 done
-domain=$(ask_domain "Root domain of the Let's Encrypt certificate (e.g. example.com)" 1)
+domain=$(ask_domain "Root domain of the Let's Encrypt certificate (e.g. example.com)" 1) || exit 1
 echo "Domains: ${rmmdomain} ${frontenddomain} ${meshdomain}, certificate for ${domain}" >>"$LOG"
 
 public_ip() { dig +short @8.8.8.8 "$1" 2>/dev/null | first_ipv4; }
@@ -126,23 +203,9 @@ fi
 
 # --- services ----------------------------------------------------------------------
 
-for s in rmm daphne celery celerybeat nginx nats nats-api meshcentral postgresql redis-server; do
-  if systemctl is-active --quiet "$s"; then
-    good "Service ${s} is running."
-  else
-    bad "Service ${s} is NOT running, see sudo journalctl -u ${s}."
-  fi
-done
+check_services
 
 # --- port 443 from outside ------------------------------------------------------------
-
-port_open() { # host port
-  if command -v nc >/dev/null; then
-    timeout 10 nc -z -w 5 "$1" "$2" >/dev/null 2>&1
-  else
-    timeout 10 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$1" "$2" 2>/dev/null
-  fi
-}
 
 wanip=''
 if [ "$have_dig" = true ]; then
@@ -195,15 +258,5 @@ fi
 
 # --- logs -----------------------------------------------------------------------------------
 
-for f in django_debug.log ulrmm_debug.log error.log; do
-  if [ -r "${LOG_DIR}/${f}" ]; then
-    {
-      echo "--- tail of ${LOG_DIR}/${f}"
-      tail -n 50 "${LOG_DIR}/${f}"
-    } >>"$LOG"
-  fi
-done
-
-echo
-echo "Everything above is also in $(pwd)/${LOG} (with the last log lines). Attach it when you ask for help."
+save_logs
 exit 0

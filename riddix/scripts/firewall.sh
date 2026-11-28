@@ -3,14 +3,14 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
 # nftables table inet ulrmm: inbound only what this server serves (ssh,
-# http/https, RustDesk, NATS when USE_NATS_STANDARD is set), anything else
+# http/https, the IP mode ports, RustDesk, NATS when USE_NATS_STANDARD is set), anything else
 # dropped. Output, forward and every other table (docker, libvirt) stay as
 # they are. update.sh runs apply, check and confirm. As root:
 #
 #   firewall.sh render          print the ruleset
 #   firewall.sh apply           load it and print a confirm token; without
 #                               confirm the table is deleted after 5 minutes
-#   firewall.sh check           nginx answers on 443 via the LAN address and
+#   firewall.sh check           nginx answers on the dashboard port via the LAN address and
 #                               something listens on an allowed ssh port
 #   firewall.sh confirm TOKEN   keep it, also after a reboot
 #   firewall.sh revert          delete a table that is not confirmed, now
@@ -81,6 +81,16 @@ nats_port() {
   echo "${p:-4222}"
 }
 
+# IP mode (ALLOWED_HOSTS holds an IPv4 address): dashboard and MeshCentral
+# ports, as IP_WEB_PORT and IP_MESH_PORT in install_lib.sh
+ip_mode_ports() {
+  local host
+  # ALLOWED_HOSTS[0]; the list may span lines
+  host=$(sed -nzE "s/^(.*\n)?ALLOWED_HOSTS[[:space:]]*=[[:space:]]*\[[[:space:]]*[\"']([^\"']*)[\"'].*/\2/p" "$local_settings" 2>/dev/null | tr -d '\0')
+  [[ $host =~ ^[0-9]+(\.[0-9]+){3}$ ]] || return 0
+  printf '%s\n' 8443 4443
+}
+
 # one atomic nft -f: create, delete, define again, so a rerun replaces it
 render() {
   local p
@@ -98,7 +108,7 @@ table inet ulrmm {
 		udp sport 67 udp dport 68 accept
 		ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept
 EOF
-  for p in $({ ssh_ports; printf '%s\n' 80 443 21115-21117; nats_port; printf '%s\n' "${tcp_extra[@]}"; } | awk '!seen[$0]++'); do
+  for p in $({ ssh_ports; printf '%s\n' 80 443; ip_mode_ports; printf '%s\n' 21115-21117; nats_port; printf '%s\n' "${tcp_extra[@]}"; } | awk '!seen[$0]++'); do
     printf '\t\ttcp dport %s accept\n' "$p"
   done
   for p in $(printf '%s\n' 21116 "${udp_extra[@]}" | awk '!seen[$0]++'); do
@@ -173,20 +183,21 @@ lan_ip() {
 }
 
 check() {
-  local ip code p
+  local ip code p web
   nft list table inet ulrmm >/dev/null 2>&1 || {
     echo "check: table inet ulrmm is not loaded"
     return 1
   }
   ip=$(lan_ip)
-  code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 "https://${ip:-127.0.0.1}/")
+  web=$(ip_mode_ports | head -1)
+  code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 "https://${ip:-127.0.0.1}${web:+:$web}/")
   if [ -z "$ip" ] || [ "${code:-000}" = 000 ]; then
-    echo "check: nginx does not answer on https://${ip:-<no LAN address>}/"
+    echo "check: nginx does not answer on https://${ip:-<no LAN address>}${web:+:$web}/"
     return 1
   fi
   for p in $(ssh_ports); do
     if [ -n "$(ss -Hltn sport = ":${p}" 2>/dev/null)" ]; then
-      echo "check: nginx answers on https://${ip}/ (${code}), ssh listens on ${p}"
+      echo "check: nginx answers on https://${ip}${web:+:$web}/ (${code}), ssh listens on ${p}"
       return 0
     fi
   done
