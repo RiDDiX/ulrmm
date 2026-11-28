@@ -14,6 +14,7 @@ from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from django.db import IntegrityError, transaction
 from django.utils import timezone as djangotime
 from packaging.version import InvalidVersion
@@ -21,6 +22,7 @@ from packaging.version import Version as PkgVersion
 from rest_framework.response import Response
 
 from ulrmm.constants import MONTHS, WEEKDAY_TO_BIT
+from ulrmm.util_settings import is_ipv4
 
 if TYPE_CHECKING:
     from alerts.models import AlertTemplate
@@ -73,6 +75,11 @@ def get_certs() -> tuple[str, str]:
     configured_key = getattr(settings, "KEY_FILE", None)
     if configured_cert and configured_key:
         return configured_cert, configured_key
+    # no Let's Encrypt directory is named after an IP address
+    if is_ipv4(host):
+        raise ImproperlyConfigured(
+            f"{host} is an IP address, set CERT_FILE and KEY_FILE in local_settings.py"
+        )
     return cert_file, key_file
 
 

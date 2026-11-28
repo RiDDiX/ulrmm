@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from django.conf import settings
 from django.core.management import call_command
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, override_settings
 from model_bakery import baker
 
 from ulrmm.test import ULRMMTestCase
@@ -33,6 +33,23 @@ class TestCoreCommands(ULRMMTestCase):
         )
         self.assertEqual(run("get_config", "meshsite"), settings.MESH_SITE + "\n")
         self.assertEqual(run("get_config", "nonsense"), "")
+
+    def test_get_config_netmode(self):
+        self.assertEqual(run("get_config", "netmode"), "names\n")
+        self.assertEqual(run("get_config", "ip"), "")
+        with override_settings(
+            ALLOWED_HOSTS=["10.1.2.3"],
+            CORS_ORIGIN_WHITELIST=["https://10.1.2.3:8443"],
+            CERT_FILE="/etc/ssl/ulrmm/cert.pem",
+            KEY_FILE="/etc/ssl/ulrmm/key.pem",
+        ):
+            self.assertEqual(run("get_config", "netmode"), "ip\n")
+            self.assertEqual(run("get_config", "ip"), "10.1.2.3\n")
+            self.assertEqual(run("get_config", "api"), "10.1.2.3\n")
+            self.assertEqual(run("get_config", "rootdomain"), "10.1.2.3\n")
+            self.assertEqual(run("get_config", "webdomain"), "10.1.2.3:8443\n")
+            self.assertEqual(run("get_config", "backend_url"), "https://10.1.2.3\n")
+            self.assertEqual(run("get_config", "certfile"), "/etc/ssl/ulrmm/cert.pem\n")
 
     @patch("core.management.commands.bulk_restart_agents.sleep")
     @patch(

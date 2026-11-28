@@ -8,6 +8,8 @@ from django.core.exceptions import SuspiciousFileOperation
 from django.core.files.base import ContentFile
 from django.test import override_settings
 
+from reporting import conf
+from reporting.schema import SCHEMA_PATH, build_query_schema
 from reporting.storage import ReportAssetStorage, get_report_assets_fs
 
 TRAVERSAL = ("../..", "../../etc", "/etc", "temp/../../etc")
@@ -111,3 +113,17 @@ def test_url_and_settings(tmp_path):
         shared = get_report_assets_fs()
         assert shared.location == str(tmp_path)
         assert shared.url("x.png") == "https://rmm.example.org/reporting/assets/x.png"
+
+
+def test_default_base_url_keeps_the_backend_port():
+    for hosts, port, want in (
+        (["api.example.com"], None, "https://api.example.com"),
+        (["api.example.com"], 8443, "https://api.example.com:8443"),
+        (["10.1.2.3"], None, "https://10.1.2.3"),
+    ):
+        with override_settings(
+            REPORTING_BASE_URL="", ALLOWED_HOSTS=hosts, ULRMM_BACKEND_PORT=port
+        ):
+            assert conf.base_url() == want
+            assert conf.assets_base_url() == f"{want}/reporting/assets/"
+            assert build_query_schema()["$id"] == f"{want}/static/{SCHEMA_PATH}"

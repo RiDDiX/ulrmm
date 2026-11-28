@@ -11,7 +11,12 @@ from urllib.parse import quote
 from corsheaders.defaults import default_headers
 from django.core.exceptions import ImproperlyConfigured
 
-from ulrmm.util_settings import get_backend_url, get_root_domain, get_webdomain
+from ulrmm.util_settings import (
+    csrf_cookie_domain,
+    get_backend_url,
+    get_root_domain,
+    get_webdomain,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -300,7 +305,7 @@ backend_url = get_backend_url(ALLOWED_HOSTS[0], ULRMM_PROTO, ULRMM_BACKEND_PORT)
 
 # session cookie stays on the api host. the dashboard on its own subdomain
 # reads the csrf cookie and posts it back for the SSO login.
-CSRF_COOKIE_DOMAIN = ULRMM_ROOT_DOMAIN
+CSRF_COOKIE_DOMAIN = csrf_cookie_domain(ALLOWED_HOSTS[0])
 CSRF_COOKIE_SECURE = True
 X_FRAME_OPTIONS = "DENY"
 dashboard_origin = CORS_ORIGIN_WHITELIST[0]

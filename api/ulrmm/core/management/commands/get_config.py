@@ -20,6 +20,7 @@ class Command(BaseCommand):
             get_backend_url,
             get_root_domain,
             get_webdomain,
+            is_ipv4,
         )
 
         name = options["name"]
@@ -30,6 +31,11 @@ class Command(BaseCommand):
             value = settings.ALLOWED_HOSTS[0]
         elif name == "rootdomain":
             value = get_root_domain(settings.ALLOWED_HOSTS[0])
+        elif name == "netmode":
+            value = "ip" if is_ipv4(settings.ALLOWED_HOSTS[0]) else "names"
+        elif name == "ip":
+            if is_ipv4(settings.ALLOWED_HOSTS[0]):
+                value = settings.ALLOWED_HOSTS[0]
         elif name == "version":
             value = settings.ULRMM_VERSION
         elif name == "meshver":

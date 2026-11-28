@@ -9,6 +9,8 @@ from django.apps import apps
 from django.conf import settings
 from django.db.models import BooleanField, CharField, Model
 
+from ulrmm.util_settings import get_backend_url
+
 from .constants import REPORTING_MODELS, can_read, get_property_fields
 
 SCHEMA_PATH = "reporting/schemas/query_schema.json"
@@ -91,8 +93,11 @@ def model_schema(model: Type[Model]) -> Dict[str, Any]:
 
 def build_query_schema() -> Dict[str, Any]:
     models = [apps.get_model(app, name) for name, app in REPORTING_MODELS]
+    backend = get_backend_url(
+        settings.ALLOWED_HOSTS[0], settings.ULRMM_PROTO, settings.ULRMM_BACKEND_PORT
+    )
     return {
-        "$id": f"https://{settings.ALLOWED_HOSTS[0]}/static/{SCHEMA_PATH}",
+        "$id": f"{backend}/static/{SCHEMA_PATH}",
         "type": "object",
         "required": ["model"],
         "properties": {

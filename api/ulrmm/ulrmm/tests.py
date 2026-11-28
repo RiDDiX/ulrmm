@@ -4,10 +4,12 @@
 from unittest.mock import patch
 
 from django.conf import settings
-from django.test import SimpleTestCase
+from django.core.exceptions import ImproperlyConfigured
+from django.test import SimpleTestCase, override_settings
 
-from ulrmm.helpers import agent_ver
+from ulrmm.helpers import agent_ver, get_certs
 from ulrmm.test import ULRMMTestCase
+from ulrmm.util_settings import csrf_cookie_domain, get_root_domain
 
 
 class TestVersionFile(SimpleTestCase):
@@ -18,6 +20,54 @@ class TestVersionFile(SimpleTestCase):
         )
         for ver in (settings.ULRMM_VERSION, settings.LATEST_AGENT_VER):
             self.assertRegex(ver, r"^[1-9]\d*\.\d{2}\.\d{2}\.\d{4}$")
+
+
+class TestRootDomain(SimpleTestCase):
+    def test_public_and_lan_names(self):
+        for host, root in (
+            ("api.example.com", "example.com"),
+            ("api.example.co.uk", "example.co.uk"),
+            ("api.rmm.home.arpa", "rmm.home.arpa"),
+            ("api.rmm.lan", "rmm.lan"),
+            ("api.rmm.internal", "rmm.internal"),
+            ("api.test.local", "test.local"),
+            ("10.1.2.3", "10.1.2.3"),
+            ("192.168.178.3", "192.168.178.3"),
+        ):
+            self.assertEqual(get_root_domain(host), root, host)
+
+    def test_csrf_cookie_is_host_only_for_an_ip(self):
+        self.assertIsNone(csrf_cookie_domain("10.1.2.3"))
+        self.assertEqual(csrf_cookie_domain("api.example.com"), "example.com")
+        self.assertEqual(csrf_cookie_domain("api.rmm.lan"), "rmm.lan")
+        # no dotted quad: names that only look numeric stay names
+        self.assertEqual(csrf_cookie_domain("api.10.1.2.3.nip.io"), "nip.io")
+        self.assertEqual(
+            settings.CSRF_COOKIE_DOMAIN, get_root_domain(settings.ALLOWED_HOSTS[0])
+        )
+
+
+class TestGetCerts(SimpleTestCase):
+    def test_configured_pair_wins(self):
+        with override_settings(
+            ALLOWED_HOSTS=["10.1.2.3"], CERT_FILE="/c.pem", KEY_FILE="/k.pem"
+        ):
+            self.assertEqual(get_certs(), ("/c.pem", "/k.pem"))
+
+    def test_ip_never_falls_back_to_letsencrypt(self):
+        with override_settings(ALLOWED_HOSTS=["10.1.2.3"], CERT_FILE="", KEY_FILE=""):
+            with self.assertRaisesMessage(ImproperlyConfigured, "CERT_FILE"):
+                get_certs()
+        with override_settings(
+            ALLOWED_HOSTS=["api.example.com"], CERT_FILE="", KEY_FILE=""
+        ):
+            self.assertEqual(
+                get_certs(),
+                (
+                    "/etc/letsencrypt/live/example.com/fullchain.pem",
+                    "/etc/letsencrypt/live/example.com/privkey.pem",
+                ),
+            )
 
 
 class TestAgentVer(SimpleTestCase):

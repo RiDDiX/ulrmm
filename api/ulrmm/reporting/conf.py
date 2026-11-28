@@ -5,6 +5,8 @@
 # overrides take effect without a restart.
 from django.conf import settings
 
+from ulrmm.util_settings import get_backend_url
+
 ASSETS_URL_PATH = "/reporting/assets/"
 
 # uploads and imports are limited to these extensions
@@ -43,7 +45,9 @@ def assets_base_path() -> str:
 def base_url() -> str:
     url = getattr(settings, "REPORTING_BASE_URL", None)
     if not url:
-        url = f"https://{settings.ALLOWED_HOSTS[0]}"
+        url = get_backend_url(
+            settings.ALLOWED_HOSTS[0], settings.ULRMM_PROTO, settings.ULRMM_BACKEND_PORT
+        )
     return url.rstrip("/")
 
 
