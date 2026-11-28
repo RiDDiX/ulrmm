@@ -10,7 +10,13 @@
 set -euo pipefail
 cd /meshcentral
 
-: "${MESH_DOMAIN:?}" "${MESH_DB_PASSWORD:?}"
+: "${MESH_DB_PASSWORD:?}"
+# IP mode (SERVER_IP, compose.ip.yml): the address is the name, nginx serves it on 4443
+if [ -n "${SERVER_IP:-}" ]; then
+  mesh_host=$SERVER_IP mesh_port=4443
+else
+  mesh_host=${MESH_DOMAIN:?} mesh_port=443
+fi
 data=/meshcentral/meshcentral-data
 marker=$data/ulrmm-initialized
 keyfile=$data/ulrmm-logintokenkey
@@ -30,9 +36,9 @@ wait_tcp() { # host port
 
 wait_tcp db 5432
 
-jq -n --arg mesh "$MESH_DOMAIN" --arg pw "$MESH_DB_PASSWORD" '{
+jq -n --arg mesh "$mesh_host" --argjson port "$mesh_port" --arg pw "$MESH_DB_PASSWORD" '{
   settings: {
-    cert: $mesh, WANonly: true, minify: 1, port: 4430, portBind: "0.0.0.0", aliasPort: 443,
+    cert: $mesh, WANonly: true, minify: 1, port: 4430, portBind: "0.0.0.0", aliasPort: $port,
     redirPort: 800, redirPortBind: "127.0.0.1", mpsPort: 0, allowLoginToken: true, allowFraming: true,
     agentPing: 35, allowHighQualityDesktop: true, tlsOffload: true, agentCoreDump: false,
     compression: false, wsCompression: false, agentWsCompression: false,
@@ -42,7 +48,7 @@ jq -n --arg mesh "$MESH_DOMAIN" --arg pw "$MESH_DB_PASSWORD" '{
   domains: {
     "": {
       title: "UniversalLocal RMM", title2: "UniversalLocal RMM", newAccounts: false,
-      certUrl: ("https://" + $mesh + ":443/"), geoLocation: false, cookieIpCheck: false, mstsc: true
+      certUrl: ("https://" + $mesh + ":" + ($port | tostring) + "/"), geoLocation: false, cookieIpCheck: false, mstsc: true
     }
   }
 }' >"$data/config.json.new"

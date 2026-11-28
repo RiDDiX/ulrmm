@@ -8,6 +8,7 @@ An existing file only gets the keys it lacks appended; values are never
 rewritten (a new pepper or field key would lock agents and columns out)."""
 
 import base64
+import ipaddress
 import json
 import os
 import re
@@ -40,7 +41,22 @@ def s(val: str) -> str:
 
 
 def entries() -> list[tuple[str, str]]:
-    api, app, mesh = env("API_DOMAIN"), env("APP_DOMAIN"), env("MESH_DOMAIN")
+    ip = os.environ.get("SERVER_IP", "")
+    if ip:
+        try:
+            addr = ipaddress.IPv4Address(ip)
+        except ValueError:
+            sys.exit(f"render_settings: SERVER_IP {ip!r} is not an IPv4 address")
+        # the rule of ip_ok in install_lib.sh
+        if addr.packed[0] in (0, 127) or addr.packed[0] >= 224 or addr.is_link_local:
+            sys.exit(
+                f"render_settings: SERVER_IP {ip} is not an address clients can reach "
+                "(0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16 and 224.0.0.0 and above are not)"
+            )
+        # IP mode: API on 443, dashboard on 8443, MeshCentral on 4443
+        api, app, mesh = ip, f"{ip}:8443", f"{ip}:4443"
+    else:
+        api, app, mesh = env("API_DOMAIN"), env("APP_DOMAIN"), env("MESH_DOMAIN")
     with open(TOKEN_FILE) as fh:
         token_key = fh.read().strip()
     db = (
@@ -85,7 +101,7 @@ def entries() -> list[tuple[str, str]]:
         ("CERT_FILE", s("/certs/fullchain.pem")),
         ("KEY_FILE", s("/certs/privkey.pem")),
     ]
-    if env("ULRMM_TLS", "own") == "selfsigned":
+    if ip or env("ULRMM_TLS", "own") == "selfsigned":
         out.append(("ULRMM_INSECURE", "True"))
     out.append(("ADMIN_ENABLED", "False"))
     return out

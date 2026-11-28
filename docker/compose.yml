@@ -18,9 +18,9 @@ x-api-env: &api-env
   NATS_WS_BIND_HOST: 0.0.0.0
   NATS_CONNECT_HOST: nats
   TZ: ${TZ:-UTC}
-  API_DOMAIN: ${API_DOMAIN:?}
-  APP_DOMAIN: ${APP_DOMAIN:?}
-  MESH_DOMAIN: ${MESH_DOMAIN:?}
+  API_DOMAIN: ${API_DOMAIN:-${SERVER_IP:?set API_DOMAIN, APP_DOMAIN, MESH_DOMAIN and ROOT_DOMAIN, or SERVER_IP with compose.ip.yml}}
+  APP_DOMAIN: ${APP_DOMAIN:-${SERVER_IP:?set API_DOMAIN, APP_DOMAIN, MESH_DOMAIN and ROOT_DOMAIN, or SERVER_IP with compose.ip.yml}:8443}
+  MESH_DOMAIN: ${MESH_DOMAIN:-${SERVER_IP:?set API_DOMAIN, APP_DOMAIN, MESH_DOMAIN and ROOT_DOMAIN, or SERVER_IP with compose.ip.yml}:4443}
   MESH_USERNAME: ${MESH_USERNAME:-ulrmm-mesh}
 
 # json-file without limits grows until the disk is full
@@ -114,7 +114,7 @@ services:
     restart: unless-stopped
     logging: *logging
     environment:
-      MESH_DOMAIN: ${MESH_DOMAIN:?}
+      MESH_DOMAIN: ${MESH_DOMAIN:-${SERVER_IP:?set API_DOMAIN, APP_DOMAIN, MESH_DOMAIN and ROOT_DOMAIN, or SERVER_IP with compose.ip.yml}:4443}
       MESH_DB_PASSWORD: ${MESH_DB_PASSWORD:?}
       MESH_USERNAME: ${MESH_USERNAME:-ulrmm-mesh}
       MESH_PASSWORD: ${MESH_PASSWORD:?}
@@ -256,10 +256,10 @@ services:
       - "${HTTP_PORT:-80}:80"
       - "${HTTPS_PORT:-443}:443"
     environment:
-      API_DOMAIN: ${API_DOMAIN:?}
-      APP_DOMAIN: ${APP_DOMAIN:?}
-      MESH_DOMAIN: ${MESH_DOMAIN:?}
-      ROOT_DOMAIN: ${ROOT_DOMAIN:?}
+      API_DOMAIN: ${API_DOMAIN:-${SERVER_IP:?set API_DOMAIN, APP_DOMAIN, MESH_DOMAIN and ROOT_DOMAIN, or SERVER_IP with compose.ip.yml}}
+      APP_DOMAIN: ${APP_DOMAIN:-${SERVER_IP:?set API_DOMAIN, APP_DOMAIN, MESH_DOMAIN and ROOT_DOMAIN, or SERVER_IP with compose.ip.yml}:8443}
+      MESH_DOMAIN: ${MESH_DOMAIN:-${SERVER_IP:?set API_DOMAIN, APP_DOMAIN, MESH_DOMAIN and ROOT_DOMAIN, or SERVER_IP with compose.ip.yml}:4443}
+      ROOT_DOMAIN: ${ROOT_DOMAIN:-${SERVER_IP:?set API_DOMAIN, APP_DOMAIN, MESH_DOMAIN and ROOT_DOMAIN, or SERVER_IP with compose.ip.yml}}
       ULRMM_TLS: ${ULRMM_TLS:-own}
       TZ: ${TZ:-UTC}
     volumes:
@@ -272,9 +272,9 @@ services:
       default:
         # api, celery and mesh reach the public names inside the stack
         aliases:
-          - ${API_DOMAIN:?}
-          - ${APP_DOMAIN:?}
-          - ${MESH_DOMAIN:?}
+          - ${API_DOMAIN:-${SERVER_IP:?set API_DOMAIN, APP_DOMAIN, MESH_DOMAIN and ROOT_DOMAIN, or SERVER_IP with compose.ip.yml}}
+          - ${APP_DOMAIN:-${SERVER_IP:?set API_DOMAIN, APP_DOMAIN, MESH_DOMAIN and ROOT_DOMAIN, or SERVER_IP with compose.ip.yml}}
+          - ${MESH_DOMAIN:-${SERVER_IP:?set API_DOMAIN, APP_DOMAIN, MESH_DOMAIN and ROOT_DOMAIN, or SERVER_IP with compose.ip.yml}}
     depends_on:
       init:
         condition: service_completed_successfully

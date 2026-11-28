@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: 2026 RiDDiX / Maximilian Hammerschmid
+# SPDX-License-Identifier: FSL-1.1-ALv2
+#
+# IP mode: no host names, one IPv4 address with a self-signed certificate.
+# SERVER_IP in .env, then:
+#
+#   docker compose -f compose.yml -f compose.ip.yml up -d
+#
+# API https://SERVER_IP (443, the agents dial NATS there), dashboard
+# https://SERVER_IP:8443, MeshCentral https://SERVER_IP:4443. HTTP_PORT and
+# HTTPS_PORT are ignored, the ports are fixed.
+
+x-ip-env: &ip-env
+  SERVER_IP: ${SERVER_IP:?IP mode needs SERVER_IP in .env}
+  API_DOMAIN: ${SERVER_IP}
+  APP_DOMAIN: ${SERVER_IP}:8443
+  MESH_DOMAIN: ${SERVER_IP}:4443
+  ULRMM_TLS: selfsigned
+
+services:
+  init:
+    environment: *ip-env
+  api:
+    environment: *ip-env
+  ws:
+    environment: *ip-env
+  celery:
+    environment: *ip-env
+  celerybeat:
+    environment: *ip-env
+  agents:
+    environment: *ip-env
+  mesh:
+    environment:
+      SERVER_IP: ${SERVER_IP:?IP mode needs SERVER_IP in .env}
+      MESH_DOMAIN: ${SERVER_IP}:4443
+  nginx:
+    environment:
+      <<: *ip-env
+      ROOT_DOMAIN: ${SERVER_IP}
+    # fixed: the agents dial the API on 443, HTTP_PORT/HTTPS_PORT do not apply
+    ports: !override
+      - "80:80"
+      - "443:443"
+      - "8443:8443"
+      - "4443:4443"
+    networks:
+      default:
+        # an address is no name: api, celery and mesh reach SERVER_IP through the host
+        aliases: !reset []

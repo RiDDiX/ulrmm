@@ -91,11 +91,31 @@ jobs:
       - name: Check versions
         run: python3 riddix/scripts/check_versions.py
 
+      - name: Check shell syntax
+        run: |
+          for f in install.sh restore.sh update.sh backup.sh troubleshoot_server.sh riddix/scripts/install_lib.sh; do
+            bash -n "$f" || exit 1
+          done
+
+      # the example .env with names, and the same in IP mode with the overlay
+      - name: Check compose files
+        working-directory: docker
+        env:
+          ULRMM_VERSION: ci
+          POSTGRES_PASSWORD: ci
+          REDIS_PASSWORD: ci
+          MESH_DB_PASSWORD: ci
+          MESH_PASSWORD: ci
+        run: |
+          docker compose --env-file .env.example config -q
+          API_DOMAIN= APP_DOMAIN= MESH_DOMAIN= ROOT_DOMAIN= SERVER_IP=192.0.2.10 \
+            docker compose --env-file .env.example -f compose.yml -f compose.ip.yml config -q
+
       # root for the letsencrypt chown cases, stdlib only
       - name: Run maintenance script tests
         working-directory: riddix/scripts
         run: |
-          sudo python3 -m unittest -v test_install_lib test_maint_runner test_backup_iso test_build_guard test_check_versions test_docs_site test_ulrmm_image_recovery test_ulrmm_windows_image_stage
+          sudo python3 -m unittest -v test_install_lib test_maint_runner test_backup_iso test_build_guard test_check_versions test_docs_site test_ulrmm_image_recovery test_ulrmm_image_recovery_files test_ulrmm_windows_image_stage test_render_settings
 
       # recovery uploads bound to a real WireGuard tunnel, in its own network namespace
       - name: Run imaging network test
