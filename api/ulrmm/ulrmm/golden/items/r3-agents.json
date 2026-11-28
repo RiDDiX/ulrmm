@@ -18876,6 +18876,10 @@
   "id": "r3-agents-AG-INST-001",
   "desc": "manual: 200 {cmd, url}; cmd text equal except the random --auth token (64 hex); one knox AuthToken + InstallerToken(site 1) per call; token expiry 24 h",
   "token": "admin",
+  "settings": {
+   "AGENTS_DIST_DIR": "{{TMP}}/dist"
+  },
+  "setup": "from pathlib import Path\nfrom django.conf import settings\nfrom ulrmm.agent_ident import agent_artifact\nd=Path(settings.AGENTS_DIST_DIR); d.mkdir(exist_ok=True)\n(d/agent_artifact(settings.LATEST_AGENT_VER,'windows','amd64')).write_bytes(b'golden build')",
   "method": "POST",
   "path": "/agents/installer/",
   "follow": true,
@@ -18917,6 +18921,10 @@
   "id": "r3-agents-AG-INST-002",
   "desc": "mac: 200 {cmd,url}; curl/chmod text equal",
   "token": "admin",
+  "settings": {
+   "AGENTS_DIST_DIR": "{{TMP}}/dist"
+  },
+  "setup": "from pathlib import Path\nfrom django.conf import settings\nfrom ulrmm.agent_ident import agent_artifact\nd=Path(settings.AGENTS_DIST_DIR); d.mkdir(exist_ok=True)\n(d/agent_artifact(settings.LATEST_AGENT_VER,'darwin','arm64')).write_bytes(b'golden build')",
   "method": "POST",
   "path": "/agents/installer/",
   "follow": true,
@@ -18958,6 +18966,10 @@
   "id": "r3-agents-AG-INST-003",
   "desc": "powershell: text/plain attachment rmm-installer.ps1; placeholders replaced (single pass in NEW): compare the script after replacing the token",
   "token": "admin",
+  "settings": {
+   "AGENTS_DIST_DIR": "{{TMP}}/dist"
+  },
+  "setup": "from pathlib import Path\nfrom django.conf import settings\nfrom ulrmm.agent_ident import agent_artifact\nd=Path(settings.AGENTS_DIST_DIR); d.mkdir(exist_ok=True)\n(d/agent_artifact(settings.LATEST_AGENT_VER,'windows','amd64')).write_bytes(b'golden build')",
   "method": "POST",
   "path": "/agents/installer/",
   "follow": true,
@@ -18999,6 +19011,10 @@
   "id": "r3-agents-AG-INST-004",
   "desc": "bash (Linux installer): bench's non-hex mesh_token makes get_mesh_ws_url raise ValueError -> 500 on both (observed). With the valid-token setup the script text is ...",
   "token": "admin",
+  "settings": {
+   "AGENTS_DIST_DIR": "{{TMP}}/dist"
+  },
+  "setup": "from pathlib import Path\nfrom django.conf import settings\nfrom ulrmm.agent_ident import agent_artifact\nd=Path(settings.AGENTS_DIST_DIR); d.mkdir(exist_ok=True)\n(d/agent_artifact(settings.LATEST_AGENT_VER,'linux','amd64')).write_bytes(b'golden build')",
   "method": "POST",
   "path": "/agents/installer/",
   "follow": true,
@@ -19040,7 +19056,10 @@
   "id": "r3-agents-AG-INST-005",
   "desc": "bash with a valid 160-hex mesh_token and mesh unreachable: record both statuses; NEW answers 400 (MeshDeviceGroupNotFound) leaving no orphan token, OLD may leave an ...",
   "token": "admin",
-  "setup": "from core.models import CoreSettings\nfrom django.core.cache import cache\nc=CoreSettings.objects.first(); c.mesh_token='ab'*80; c.save()\ncache.clear()\nprint('valid mesh token')",
+  "settings": {
+   "AGENTS_DIST_DIR": "{{TMP}}/dist"
+  },
+  "setup": "from pathlib import Path\nfrom django.conf import settings\nfrom ulrmm.agent_ident import agent_artifact\nd=Path(settings.AGENTS_DIST_DIR); d.mkdir(exist_ok=True)\n(d/agent_artifact(settings.LATEST_AGENT_VER,'linux','amd64')).write_bytes(b'golden build')\nfrom core.models import CoreSettings\nfrom django.core.cache import cache\nc=CoreSettings.objects.first(); c.mesh_token='ab'*80; c.save()\ncache.clear()\nprint('valid mesh token')",
   "method": "POST",
   "path": "/agents/installer/",
   "follow": true,
@@ -19817,6 +19836,10 @@
   "id": "r3-agents-AG-INST-024",
   "desc": "booleans accepted as 1/0 in NEW (--rdp --power appended); OLD compares truthiness: cmd text equal",
   "token": "admin",
+  "settings": {
+   "AGENTS_DIST_DIR": "{{TMP}}/dist"
+  },
+  "setup": "from pathlib import Path\nfrom django.conf import settings\nfrom ulrmm.agent_ident import agent_artifact\nd=Path(settings.AGENTS_DIST_DIR); d.mkdir(exist_ok=True)\n(d/agent_artifact(settings.LATEST_AGENT_VER,'windows','amd64')).write_bytes(b'golden build')",
   "method": "POST",
   "path": "/agents/installer/",
   "follow": true,
@@ -20023,7 +20046,10 @@
   "id": "r3-agents-AG-INST-029",
   "desc": "flag granted, in scope: 200 {cmd,url}; InstallerToken.site = 1",
   "token": "clienta",
-  "setup": "from accounts.models import Role\nfrom django.core.cache import cache\nr=Role.objects.get(pk=13); r.can_install_agents=True; r.save()\ncache.clear()\nprint('role 13', ['can_install_agents'], True)",
+  "settings": {
+   "AGENTS_DIST_DIR": "{{TMP}}/dist"
+  },
+  "setup": "from pathlib import Path\nfrom django.conf import settings\nfrom ulrmm.agent_ident import agent_artifact\nd=Path(settings.AGENTS_DIST_DIR); d.mkdir(exist_ok=True)\n(d/agent_artifact(settings.LATEST_AGENT_VER,'windows','amd64')).write_bytes(b'golden build')\nfrom accounts.models import Role\nfrom django.core.cache import cache\nr=Role.objects.get(pk=13); r.can_install_agents=True; r.save()\ncache.clear()\nprint('role 13', ['can_install_agents'], True)",
   "method": "POST",
   "path": "/agents/installer/",
   "follow": true,
@@ -24405,7 +24431,10 @@
   "id": "r3-agents-P2-INST-NO-ORPHAN",
   "desc": "bash installer, valid hex mesh_token, mesh_device_group renamed to a group the (fake) MeshCentral on 127.0.0.1:4430 does not have: 400 'Device group ... was not found' ...",
   "token": "admin",
-  "setup": "from core.models import CoreSettings\nfrom django.core.cache import cache\nc=CoreSettings.objects.first(); c.mesh_token='ab'*80; c.mesh_device_group='Bench missing group'; c.save()\ncache.clear()\nprint('core settings set')",
+  "settings": {
+   "AGENTS_DIST_DIR": "{{TMP}}/dist"
+  },
+  "setup": "from pathlib import Path\nfrom django.conf import settings\nfrom ulrmm.agent_ident import agent_artifact\nd=Path(settings.AGENTS_DIST_DIR); d.mkdir(exist_ok=True)\n(d/agent_artifact(settings.LATEST_AGENT_VER,'linux','amd64')).write_bytes(b'golden build')\nfrom core.models import CoreSettings\nfrom django.core.cache import cache\nc=CoreSettings.objects.first(); c.mesh_token='ab'*80; c.mesh_device_group='Bench missing group'; c.save()\ncache.clear()\nprint('core settings set')",
   "method": "POST",
   "path": "/agents/installer/",
   "follow": true,

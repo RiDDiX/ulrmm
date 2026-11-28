@@ -82,7 +82,7 @@ die() {
 if [ "$EUID" -ne 0 ]; then
   die "Must be run as root"
 fi
-if [ "$(ps -p 1 -o comm= 2>/dev/null)" != systemd ]; then
+if [ "$(cat /proc/1/comm 2>/dev/null)" != systemd ]; then
   die "this installer needs systemd as the init system (PID 1)."
 fi
 if [ -n "${DISPLAY:-}" ]; then
@@ -148,6 +148,72 @@ remove_agent() {
   rm -rf "$agentDir"
 }
 
+# a reinstall keeps the working agent aside until the new one has enrolled;
+# every exit before that puts it back
+oldAgent=''
+keptAll=false
+# remove_agent stops the units it finds, so they are copied, not moved
+kept_units() {
+  echo "$agentSvcFile" "${healBase}.timer" "${healBase}.service"
+}
+# the conf secrets are sealed with the KEK files; agentDir first, on TrueNAS
+# it holds the rest. The agent puts its POSTINIT task back when it starts.
+kept_files() {
+  echo "$agentDir" "$agentConf" "${agentConf}.kek" "${agentConf}.kek.cred" "${agentConf}.kek.host.cred" "$serverCertFile" "$agentBin"
+}
+
+keep_agent() {
+  local i=0 p
+  [ -f "$agentBin" ] && [ -f "$agentConf" ] || return 0
+  # next to agentDir: it moves by a rename, and a reboot in between keeps it
+  oldAgent=$(mkdir -p "${agentDir%/*}" && mktemp -d "${agentDir%/*}/.${agentDir##*/}-old.XXXXXX") || die "cannot create a directory for the installed agent"
+  trap restore_agent EXIT
+  for p in $(kept_units); do
+    i=$((i + 1))
+    if [ -e "$p" ] && ! cp -p "$p" "${oldAgent}/${i}"; then
+      rm -f "${oldAgent}/${i}"
+      die "cannot copy ${p} aside"
+    fi
+  done
+  for p in $(kept_files); do
+    i=$((i + 1))
+    if [ -e "$p" ] && ! mv -f "$p" "${oldAgent}/${i}"; then
+      # a move across file systems that failed leaves the source
+      [ ! -e "$p" ] || rm -rf "${oldAgent:?}/${i}"
+      die "cannot move ${p} aside"
+    fi
+  done
+  keptAll=true
+}
+
+restore_agent() {
+  local i=0 p
+  [ -n "$oldAgent" ] && [ -d "$oldAgent" ] || return 0
+  echo "Restoring the previous agent..." >&2
+  # what the new agent wrote goes, what keep_agent did not reach stays
+  for p in $(kept_units) $(kept_files); do
+    i=$((i + 1))
+    if [ "$keptAll" = true ] || [ -e "${oldAgent}/${i}" ]; then
+      rm -rf "$p"
+    fi
+  done
+  i=0
+  for p in $(kept_units) $(kept_files); do
+    i=$((i + 1))
+    if [ -e "${oldAgent}/${i}" ]; then
+      mkdir -p "${p%/*}" && mv -f "${oldAgent}/${i}" "$p"
+    fi
+  done
+  if [ -f "$agentSvcFile" ]; then
+    systemctl daemon-reload
+    systemctl enable --now "$agentSvcName"
+    if [ -f "${healBase}.timer" ]; then
+      systemctl enable --now "${healBase##*/}.timer"
+    fi
+  fi
+  rmdir "$oldAgent" 2>/dev/null || echo "Not all of the previous agent could be put back, the rest is in ${oldAgent}" >&2
+}
+
 self_delete() {
   local self=${BASH_SOURCE[0]:-}
   if [ -n "$self" ] && [ -f "$self" ]; then
@@ -193,6 +259,7 @@ if [ -n "$agentBuilds" ]; then
   done <<<"$agentBuilds"
   [ -n "$agentDL" ] || die "this server has no agent build for ${arch}"
 fi
+[ -n "$agentSha256" ] || die "this installer carries no sha256 of the agent, download it again"
 
 here=''
 if [ "$localBinary" = true ]; then
@@ -258,6 +325,7 @@ if [ "$nomesh" != true ]; then
   fetch_binary "mesh agent" "$meshDL" "$meshTmp" "$meshSha256"
 fi
 
+keep_agent
 remove_agent
 mkdir -p "${agentBin%/*}"
 mv -f "$agentNew" "$agentBin"
@@ -372,6 +440,8 @@ if [ "$installRC" -ne 0 ]; then
   rm -f "$agentBin"
   die "the agent install failed (see above)"
 fi
+trap - EXIT
+rm -rf "$oldAgent"
 
 cat >"$agentSvcFile" <<UNIT
 [Unit]

@@ -8,10 +8,13 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
+from django.conf import settings
 from django.test import override_settings
 from model_bakery import baker
 
+from ulrmm.agent_ident import agent_artifact
 from ulrmm.helpers import self_signed_cert_pem
 from ulrmm.test import ULRMMTestCase
 
@@ -34,6 +37,11 @@ class TestSelfSignedInstall(ULRMMTestCase):
         self.key.write_text(
             "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n"
         )
+        self.dist = tmp / "dist"
+        self.dist.mkdir()
+        for plat in ("windows", "darwin", "freebsd", "linux"):
+            name = agent_artifact(settings.LATEST_AGENT_VER, plat, "amd64")
+            (self.dist / name).write_bytes(b"build")
 
     def install(self, method, plat="windows", **extra):
         data = {
@@ -51,7 +59,11 @@ class TestSelfSignedInstall(ULRMMTestCase):
             **extra,
         }
         with override_settings(
-            ULRMM_INSECURE=True, CERT_FILE=str(self.cert), KEY_FILE=str(self.key)
+            ULRMM_INSECURE=True,
+            CERT_FILE=str(self.cert),
+            KEY_FILE=str(self.key),
+            AGENTS_DIST_DIR=str(self.dist),
+            SELF_BUILT_AGENTS_URL="",
         ):
             return self.client.post("/agents/installer/", data, format="json")
 
@@ -119,6 +131,35 @@ class TestSelfSignedInstall(ULRMMTestCase):
                 ["sh", "-n"], input=text, capture_output=True, text=True, timeout=30
             )
             self.assertEqual(check.returncode, 0, check.stderr)
+
+    @patch("agents.utils.mesh_installer_sha256", return_value="ef" * 32)
+    @patch("agents.utils.get_mesh_ws_url", return_value="wss://10.1.2.3:4443")
+    @patch("agents.utils.get_mesh_device_id", new_callable=AsyncMock)
+    def test_ip_mode_embeds_the_certificate(self, mesh_id, *_):
+        mesh_id.return_value = "MESHID"
+        # the test client still sends Host: testserver
+        with override_settings(ALLOWED_HOSTS=["10.1.2.3", "testserver"]):
+            for method, plat, pinned in (
+                ("powershell", "windows", f"$cert = '{PEM}'\n"),
+                ("manual", "windows", f"echo {BODY}& echo -----END CERTIFICATE-----"),
+                ("mac", "darwin", f"'{BODY}' '-----END CERTIFICATE-----' | "),
+                ("bash", "linux", f"\nserverCert='{PEM}'\n"),
+                ("freebsd", "freebsd", f"\nserverCert='{PEM}'\n"),
+            ):
+                with self.subTest(method=method):
+                    r = self.install(method, plat=plat, api="https://10.1.2.3")
+                    self.assertEqual(r.status_code, 200)
+                    if method in ("manual", "mac"):
+                        text = r.data["cmd"]
+                    elif r.streaming:
+                        text = b"".join(r.streaming_content).decode()
+                    else:
+                        text = r.content.decode()
+                    self.assertIn(pinned, text)
+                    self.assertIn("https://10.1.2.3", text)
+                    # the manual command runs an exe the user downloaded
+                    if method != "manual":
+                        self.assertIn("https://10.1.2.3/agentdist/", text)
 
     def test_plain_http_api_is_refused(self):
         with override_settings(ULRMM_INSECURE=False):

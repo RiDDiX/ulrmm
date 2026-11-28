@@ -237,9 +237,10 @@ class TestFreeBSDServer(ULRMMTestCase):
     def test_mac_one_liner_checks_the_download(self):
         self.site = baker.make("clients.Site")
         body = {"installMethod": "mac", "plat": "darwin", "goarch": "arm64"}
+        # no build to check the download against: refused
         r = self._install(**body)
-        self.assertEqual(r.status_code, 200)
-        self.assertNotIn("shasum", r.data["cmd"])
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("agent build cannot be read", r.data)
 
         dist = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, dist, ignore_errors=True)

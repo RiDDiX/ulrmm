@@ -1790,6 +1790,14 @@ def force_update_agents(request):
 
 
 _INSTALL_METHODS = ("exe", "powershell", "bash", "manual", "mac", "freebsd")
+# the platform whose build each method downloads and pins
+_METHOD_PLATS = {
+    "powershell": AgentPlat.WINDOWS,
+    "manual": AgentPlat.WINDOWS,
+    "bash": AgentPlat.LINUX,
+    "mac": AgentPlat.DARWIN,
+    "freebsd": AgentPlat.FREEBSD,
+}
 _FREEBSD_ARCHS = (GoArch.AMD64, GoArch.ARM64)
 
 
@@ -1849,6 +1857,10 @@ def _install_agent(request):
         raise _Refused("FreeBSD agents install with the FreeBSD method only.")
     if plat == AgentPlat.FREEBSD and goarch not in _FREEBSD_ARCHS:
         raise _Refused("FreeBSD agents are built for amd64 and arm64 only.")
+    if plat != _METHOD_PLATS[method]:
+        raise _Refused(
+            f"The {method} method installs {_METHOD_PLATS[method].label} agents only."
+        )
 
     agent_type = data.get("agenttype")
     if agent_type not in AgentMonType.values:
@@ -1861,6 +1873,13 @@ def _install_agent(request):
     installer = User.objects.filter(is_installer_user=True).order_by("pk").first()
     if installer is None:
         raise _Refused("No installer user exists. Run create_installer_user first.")
+    from .utils import install_artifact_sha256
+
+    if not install_artifact_sha256(plat, goarch):
+        raise _Refused(
+            f"The {plat} {goarch} agent build cannot be read, the installer could "
+            "not verify its download. Run update.sh to build the agents."
+        )
 
     inno = agent_artifact(settings.LATEST_AGENT_VER, plat, goarch)
     download_url = get_install_agent_url(goarch=goarch, plat=plat)

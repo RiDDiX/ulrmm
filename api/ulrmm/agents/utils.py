@@ -177,11 +177,19 @@ def _sh_single_quoted(value) -> str:
 
 
 def install_artifact_sha256(plat: str, goarch: str) -> str:
-    """sha256 of the local build an installer downloads, "" when unknown.
-    SELF_BUILT_AGENTS_URL serves the same dist directory, so it is hashed too."""
+    """sha256 of the build an installer downloads, "" when unknown. The local
+    dist file wins; without it a SELF_BUILT_AGENTS_URL build is downloaded and
+    hashed like an agent update."""
     if plat not in AgentPlat.values or goarch not in GoArch.values:
         return ""
-    return _dist_sha256(agent_artifact(settings.LATEST_AGENT_VER, plat, goarch))
+    name = agent_artifact(settings.LATEST_AGENT_VER, plat, goarch)
+    if (sha256 := _dist_sha256(name)) or not _self_built_url():
+        return sha256
+    from .models import self_built_sha256
+
+    return self_built_sha256(
+        f"{get_agents_dist_url()}/{name}", settings.LATEST_AGENT_VER
+    )
 
 
 def render_linux_install(

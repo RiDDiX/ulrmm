@@ -24,6 +24,7 @@ agentConf='identNixConf'
 agentDir='identNixDir'
 agentSvcName='identNixSvc'
 healName='identNixHeal'
+healCron="/etc/cron.d/${healName}"
 rcName=$(echo "${agentSvcName%.service}" | tr - _)
 rcScript="/usr/local/etc/rc.d/${rcName}"
 agentLog="/var/log/${agentBin##*/}.log"
@@ -73,7 +74,7 @@ remove_mesh() {
 
 remove_agent() {
   # the self-healing job goes first, it would bring the agent back
-  rm -f "/etc/cron.d/${healName}"
+  rm -f "$healCron"
   if [ -f "$rcScript" ]; then
     service "$rcName" onestop >/dev/null 2>&1
     rm -f "$rcScript"
@@ -81,6 +82,84 @@ remove_agent() {
   sysrc -x "${rcName}_enable" >/dev/null 2>&1
   rm -f "$agentConf" "$serverCertFile" "$agentBin" "/var/run/${rcName}.pid"
   rm -rf "$agentDir"
+}
+
+# a reinstall keeps the working agent aside until the new one has enrolled;
+# every exit before that puts it back
+oldAgent=''
+keptAll=false
+# remove_agent stops the service by its rc script, so that is copied
+kept_units() {
+  echo "$rcScript"
+}
+# the conf secrets are sealed with the KEK file. The agent's install
+# uninstalls the mesh agent, its files go aside stopped and come back.
+kept_files() {
+  echo "$healCron" "$agentDir" "$agentConf" "${agentConf}.kek" "$serverCertFile" "$agentBin" "$meshDir" "$meshRc"
+}
+
+keep_agent() {
+  [ -f "$agentBin" ] && [ -f "$agentConf" ] || return 0
+  # next to agentDir: it moves by a rename, and a reboot in between keeps it
+  oldAgent=$(mkdir -p "${agentDir%/*}" && mktemp -d "${agentDir%/*}/.${agentDir##*/}-old.XXXXXX") || die "cannot create a directory for the installed agent"
+  trap restore_agent EXIT
+  # sh runs no EXIT trap when a signal kills it
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if [ -f "$meshRc" ]; then
+    service meshagent onestop >/dev/null 2>&1
+  fi
+  ka_i=0
+  for ka_p in $(kept_units); do
+    ka_i=$((ka_i + 1))
+    if [ -e "$ka_p" ] && ! cp -p "$ka_p" "${oldAgent}/${ka_i}"; then
+      rm -f "${oldAgent}/${ka_i}"
+      die "cannot copy ${ka_p} aside"
+    fi
+  done
+  for ka_p in $(kept_files); do
+    ka_i=$((ka_i + 1))
+    if [ -e "$ka_p" ] && ! mv -f "$ka_p" "${oldAgent}/${ka_i}"; then
+      # a move across file systems that failed leaves the source
+      [ ! -e "$ka_p" ] || rm -rf "${oldAgent:?}/${ka_i}"
+      die "cannot move ${ka_p} aside"
+    fi
+  done
+  keptAll=true
+}
+
+restore_agent() {
+  [ -n "$oldAgent" ] && [ -d "$oldAgent" ] || return 0
+  echo "Restoring the previous agent..." >&2
+  # the new agent and a mesh agent its install left behind
+  if [ "$keptAll" = true ]; then
+    [ ! -f "$rcScript" ] || service "$rcName" onestop >/dev/null 2>&1
+    remove_mesh
+  fi
+  # what the new agent wrote goes, what keep_agent did not reach stays
+  ra_i=0
+  for ra_p in $(kept_units) $(kept_files); do
+    ra_i=$((ra_i + 1))
+    if [ "$keptAll" = true ] || [ -e "${oldAgent}/${ra_i}" ]; then
+      rm -rf "$ra_p"
+    fi
+  done
+  ra_i=0
+  for ra_p in $(kept_units) $(kept_files); do
+    ra_i=$((ra_i + 1))
+    if [ -e "${oldAgent}/${ra_i}" ]; then
+      mkdir -p "${ra_p%/*}" && mv -f "${oldAgent}/${ra_i}" "$ra_p"
+    fi
+  done
+  if [ -f "$rcScript" ]; then
+    sysrc "${rcName}_enable=YES" >/dev/null
+    service "$rcName" start
+  fi
+  if [ -f "$meshRc" ]; then
+    sysrc meshagent_enable=YES >/dev/null
+    service meshagent start
+  fi
+  rmdir "$oldAgent" 2>/dev/null || echo "Not all of the previous agent could be put back, the rest is in ${oldAgent}" >&2
 }
 
 self_delete() {
@@ -180,11 +259,13 @@ Usually DNS, a proxy or a firewall on this machine answers instead of the server
   fi
 }
 
+[ -n "$agentSha256" ] || die "this installer carries no sha256 of the agent, download it again"
 echo "Downloading the UniversalLocal RMM agent..."
 mkdir -p "${agentBin%/*}"
 fetch_binary "agent" "$agentDL" "${agentBin}.new" "$agentSha256"
 rm -f "$caFile"
 
+keep_agent
 remove_agent
 if [ "$nomesh" != true ] && [ -f "$meshBin" ]; then
   remove_mesh
@@ -217,6 +298,8 @@ if ! "$agentBin" "$@"; then
   rm -f "$agentBin" "$authFile"
   die "the agent install failed (see above)"
 fi
+trap - EXIT
+rm -rf "$oldAgent"
 rm -f "$authFile"
 # the script holds the installer token
 self_delete
