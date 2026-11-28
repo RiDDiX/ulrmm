@@ -1,12 +1,79 @@
 # Windows system images
 
-Use the **Backups** tab of the enrolled Windows device. The Windows agent reports its current readiness, selected disk, capture scope and recovery procedure. Request a backup there, or give the device a schedule in the tab or a backup policy ([schedules](CLIENT_IMAGING.md#schedules)). Capture uses Microsoft Windows Backup with VSS copy semantics and all boot-critical volumes. The agent requires stable VSS writers before and after the backup, including the System Writer and Registry Writer, and checks for a Windows Backup catalog version before uploading. The server verifies the complete TAR stream. Each point carries its own Windows catalog and can be staged on a new disk on its own. The storage profile controls transfer compression. [Windows VSS writer identities](https://learn.microsoft.com/en-us/windows/win32/vss/in-box-vss-writers)
+Use the **Backups** tab of the enrolled Windows device. The agent takes its own VSS snapshot and sends the Windows system disk with all its partitions, and the other volumes you select by drive letter, to the server. It needs no staging disk, no registry value and no Windows Server Backup feature. Request a backup in the tab, or give the device a schedule in the tab or a backup policy ([schedules](CLIENT_IMAGING.md#schedules)). A point is restored with the ULRMM recovery helper to a blank disk. Points made with Windows Server Backup by earlier agents stay restorable through WinRE, see [Windows Server Backup points](#windows-server-backup-points). [Microsoft VSS](https://learn.microsoft.com/en-us/windows/win32/vss/the-vss-model)
+
+## Requirements
+
+- Windows 11 or Windows Server 2025, build 26100 or later. Builds 26100 and 26200 of Windows 11 and build 26100 of Windows Server pass the check `win.os_family`. On a later build, such as 26300, backups run and the check shows a manual step: "Windows build <n> has no recorded lab proof yet; every backup is checked against the snapshot's own file table." An older build is not ready: "Windows build <n> is older than the first supported build 26100."
+- The 64-bit agent on 64-bit Windows. A 32-bit agent on 64-bit Windows needs a reinstall with the 64-bit agent.
+- UEFI firmware and a GPT system disk with an EFI system partition, and an NTFS Windows volume. A BIOS or MBR system is not ready and says why.
+- BitLocker off on every volume that is backed up. A BitLocker volume needs backup encryption, which follows in a later release. Protection on a volume of the system disk makes the device not ready ("BitLocker protects <volume>. Backups of BitLocker volumes need backup encryption, which follows in a later release. Fully decrypt the volume to back it up."); a protected volume on another disk cannot be selected and shows the same text. A fully decrypted volume is fine, for example after `manage-bde -off D:` has finished.
+- The Volume Shadow Copy and Microsoft Software Shadow Copy provider services may not be disabled.
+
+Other fixed volumes with a drive letter can be selected in the volume picker, for example `D:`. A volume without a drive letter, a volume on an MBR disk, a spanned or Storage Spaces volume and a removable volume cannot be selected and the picker shows why.
+
+## Readiness checks and fixes
+
+| Check | Passes when | Automatic setup |
+| --- | --- | --- |
+| `method.windows-vss-volumes-v1` | The capture method is ready; otherwise the detail gives the reason. While this method is not ready, the agent also reports `method.windows-wbadmin-tar-v1`; only the check of the method in use blocks | None |
+| `win.vss_service`, `win.swprv_service` | The start type of the VSS or swprv service is not Disabled | **Apply safe fixes** and **Apply all fixes** run `C:\Windows\System32\sc.exe config VSS start= demand` (or `swprv`) and report the check as fixed; **Only report what is missing** reports "Set the VSS service start type to Manual." |
+| `win.native_arch` | The agent is not a 32-bit build on 64-bit Windows | None; install the 64-bit agent |
+| `win.os_family` | The Windows build is one of the builds listed above. A later build is a manual step and does not block | None |
+| `win.bitlocker` | No volume of the system disk is BitLocker protected | None; "Fully decrypt the volume, or wait for backup encryption." |
+| `win.bitlocker_provider` | Windows Server only: the BitLocker WMI provider is installed. Without it the agent reads the volume signature instead and the check is a manual step that does not block | None |
+| `win.shadow_storage` | Each backed-up NTFS volume has no shadow storage limit, or a limit of at least 15 % of the volume and at least 5 GiB | The safe and all fixes run `C:\Windows\System32\vssadmin.exe resize shadowstorage /For=<volume> /On=<volume> /MaxSize=<n>MB` and read the limit again; off reports the command |
+| `smart.source` | No disk reports a health or SMART warning; it blocks only when the SMART check is set to abort | None |
+
+A snapshot that outgrows its shadow storage is deleted by Windows; the run then fails with "The snapshot of <volume> was lost; the shadow storage is too small. Raise its limit."
+
+Two settings in the **Windows** group of the device and policy settings apply to this method. **Leave out pagefile.sys, hiberfil.sys and swapfile.sys** (on by default) stores those files as zeros. The rule goes by name: a plain file with one of these names in the root of any included NTFS volume is stored as zeros, also when it is a file of your own; a link with such a name is backed up as usual. **When a VSS writer fails** (Warn by default) either adds a warning and keeps the crash-consistent point, or fails the run with "VSS writer <name> failed: <state>.". The priority setting **Background** runs the snapshot reader in background mode, with lower CPU and I/O priority.
+
+## Hooks
+
+Hooks run as SYSTEM. Before-the-snapshot hooks run before the agent starts the snapshot. After-the-snapshot hooks run once the snapshot exists, before the agent reads it. No hook runs while the snapshot set is being created. After-the-backup hooks always run. See [Hooks](CLIENT_IMAGING.md#hooks) for the rules.
+
+## What a point holds
+
+A point is read from one VSS snapshot of all included volumes. It holds the first MiB and the backup partition table of each captured disk, every partition of the system disk (the MSR is recorded but not read) and the selected volumes of other disks, each as long as its partition. Free clusters of NTFS volumes and, by default, the paging and hibernation files are read as zeros. Blocks that are all zero are not stored, and new blocks are stored with zstd level 3, or uncompressed when the compression setting is **None**; the gzip level of the settings does not apply. The second point of a device sends only the blocks that changed.
+
+The server checks every stored block and the seal of the point, then the partition table of each disk against the recorded layout, the boot sectors of the NTFS and FAT32 volumes, and 32 files that the server chose at the start of the run: their content in the snapshot must equal the stored blocks. A failed check fails the point with its reason. The point row shows the recorded layout. WOF-compressed system files, NTFS-compressed files and EFS-encrypted files are never among the chosen files; their blocks are still covered by the block and seal checks. A restored system boots on the same kind of storage controller it was captured on; a change between SATA and NVMe is not prepared by the backup, because Windows resets the needed driver setting at each boot.
+
+## Restore with the recovery helper
+
+The restore grant chooses what is restored: the system disk, or one volume of another disk. A system restore rebuilds the system disk only; extra volumes stay in the point.
+
+1. Prepare a blank target disk with the source's logical sector size. For the system disk it must hold at least the size shown in the restore dialog; for a volume at least the volume plus 2 MiB. Keep the original disk detached while the restored disk is in use: the restored disk carries the same identifiers.
+2. Boot the target machine into the ULRMM recovery media in UEFI mode with `ulrmm.recovery=1`. Run `--identify restore --disk-id "$target_disk_id"` and note the size and sector size.
+3. Open **Restore** on the point. Under **Restore** keep **System disk** or choose **Volume D:**. Enter the target device, its DMI UUID, the disk ID, the size and the sector size, and complete the two-factor prompt.
+4. Run the recovery command from [Linux whole-disk restore](CLIENT_IMAGING.md#linux-whole-disk-restore) without `--staging-dir`. The helper checks the part list of the point and that the target is blank, then asks for the phrase `RESTORE <transfer> <disk>`. For the system disk it writes the recorded partition table, adjusted to the size of the target, and every partition; for a volume it writes a new partition table with the volume as its only partition. Zero areas are cleared on the target. It reads the written blocks back and compares them with the point before it reports completion.
+5. Boot the restored system disk, or attach the restored volume to the machine that needs it.
+
+The helper refuses a target that is not blank and never wipes a disk itself.
+
+## Repeat the acceptance test
+
+Run it on disposable lab guests: the Windows 11 test VM and a Windows Server 2025 guest.
+
+1. Make two points of the Windows 11 VM. The second must send less than 5 % of the read non-zero blocks as new blocks. Both points must verify and show the number of checked files in the point row.
+2. Compare the SHA-256 of the last 512 bytes of the C: partition in the point with the partition's last sector read from `\\.\PhysicalDrive0`.
+3. Restore a point to a blank disk that is 8 GiB larger, in an OVMF VM. Windows must boot to the logon screen and the agent must start. Restore once onto a disk filled from `/dev/urandom` and read 256 zero areas back as zeros.
+4. During the transfer step stop the agent's `imaging-stream` process with `taskkill /F`, and in a second run the agent service. No `imaging-stream` process may remain after 5 seconds and the snapshot count must return to its earlier value within 8 minutes. A cancel from the dashboard must leave no snapshot within 10 seconds.
+5. On the Windows Server 2025 guest, capture and verify one point and read the writer list of its report.
+6. Protect a test volume with BitLocker and check that the device shows the reason. Lower the shadow storage of C: to 320 MB: with automatic setup **Apply safe fixes** the check must end as fixed with an audit row; with **Only report what is missing** it must show the command.
+7. On a device that used Windows Server Backup, with no staging volume and no registry value, the device must become ready, its waiting point must be replaced by a point of the new method and both steps must be audited.
+
+## Windows Server Backup points
+
+Agents before this release captured Windows with Windows Server Backup and a dedicated staging disk, method `windows-wbadmin-tar-v1`. A device whose agent reports the new method switches to it and writes "Backup method switched from windows-wbadmin-tar-v1 to windows-vss-volumes-v1." to the audit log; a waiting point of the old method is replaced. The points of the old method stay and restore through WinRE as described below. A device that cannot use the new method and has Windows Server Backup set up keeps using it.
+
+Capture with this method uses Microsoft Windows Backup with VSS copy semantics and all boot-critical volumes. The agent requires stable VSS writers before and after the backup, including the System Writer and Registry Writer, and checks for a Windows Backup catalog version before uploading. The server verifies the complete TAR stream. Each point carries its own Windows catalog and can be staged on a new disk on its own. The storage profile controls transfer compression. [Windows VSS writer identities](https://learn.microsoft.com/en-us/windows/win32/vss/in-box-vss-writers)
 
 The initial layout is x64 Windows 11 24H2 or Windows Server 2025 and later builds, UEFI, one GPT boot disk, an EFI system partition and MSR, one NTFS Windows partition with BitLocker fully decrypted, and Windows RE registered on the same disk's recovery partition. Extra partitions on the OS disk, legacy BIOS, encrypted Windows volumes and cross-hardware migration require separate procedures. Application data or operating-system components on other disks are outside this capture scope. The capability is probed on the device. The supported-layout gate checks technical eligibility. See the acceptance status below for evidence on specific versions and hardware. [Microsoft VSS](https://learn.microsoft.com/en-us/windows/win32/vss/the-vss-model) · [Windows Backup capture](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/wbadmin-start-backup) · [Windows RE deployment](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/deploy-windows-re)
 
 Microsoft lists the Windows client System Image Backup feature as deprecated. The reference uses the current Windows Server Backup feature on Server 2025. Windows 11 capture depends on the native command and recovery tools continuing to be available on the exact client release. [Windows client feature deprecations](https://learn.microsoft.com/en-us/windows/whats-new/deprecated-features)
 
-## Prepare the capture agent
+### Prepare the capture agent
 
 1. Deploy an imaging-aware ULRMM agent. On Windows Server, install Windows Server Backup from elevated PowerShell. Install the BitLocker feature and restart if the Windows BitLocker WMI provider is absent. ULRMM reads the provider to confirm that the system volume is fully decrypted. The feature itself is independent of volume encryption.
 
@@ -32,7 +99,7 @@ Microsoft lists the Windows client System Image Backup feature as deprecated. Th
 
 4. For an internal-only policy, provision the official Windows WireGuard client and set `ULRMM_IMAGING_INTERFACE` in the ULRMM agent service environment to the running tunnel's adapter alias. Restart the agent service after setting it. The Windows agent binds outbound transfer sockets to the corresponding active WireGuardNT adapter. The server must also validate ingress on its dedicated VPN listener and write to the approved storage. Use the internal topology described in the main runbook. Transfer authentication uses the enrolled agent. Windows Backup stages on local NTFS before ULRMM sends any backup bytes. Local staging and server copies contain sensitive data and need their own protection independently of source-volume encryption. [Client imaging infrastructure](CLIENT_IMAGING.md) · [WireGuard for Windows tunnel service](https://git.zx2c4.com/wireguard-windows/tree/tunnel/service.go)
 
-## Hooks and readiness
+### Hooks and readiness
 
 Hooks run as SYSTEM. Before-the-snapshot hooks run right before the agent starts Windows Backup. After-the-snapshot hooks run when Windows Backup has finished staging on the local NTFS volume, before ULRMM uploads the set; services stopped for the backup can start again there. After-the-backup hooks always run. See [Hooks](CLIENT_IMAGING.md#hooks) for the rules.
 
@@ -45,7 +112,7 @@ Hooks run as SYSTEM. Before-the-snapshot hooks run right before the agent starts
 
 The priority setting has no effect on Windows.
 
-## Restore a selected Windows image
+### Restore a selected Windows image
 
 Use separate Windows recovery media matching the OS generation and x64/UEFI configuration. Keep the source offline and detach its disk throughout recovery. Use a replacement system disk and a separate dedicated NTFS staging disk. Use a trusted recovery or staging workstation to run the bundle download using the restore grant. The original agent is unnecessary for retrieval.
 
@@ -89,7 +156,7 @@ Use separate Windows recovery media matching the OS generation and x64/UEFI conf
 
 6. Detach both the staging disk and recovery media and boot from the restored disk with networking disabled. Verify login, Windows RE using `reagentc /info`, the data and access rules. From ULRMM's **Agent certificate…** dialog, quarantine the old identity to revoke the restored copy's token and certificates. Keep the old device record while its imaging points are needed. Use the authorized local uninstall on the restored target if the old agent is present. Enroll with a fresh site installer over the trusted recovery network and verify the new online identity before normal network access.
 
-## Disposable VM acceptance
+### Disposable VM acceptance
 
 The accepted reference is Microsoft Windows Server 2025 Datacenter Evaluation x64, en-US, build 26100.1742, on QEMU q35 with OVMF and software CPU emulation. The disposable copy of Microsoft's published VHDX had a 68,719,476,736-byte GPT SATA disk with 512-byte logical sectors, a 200 MiB ESP, a 128 MiB MSR, a 67,268,130,304-byte NTFS Windows partition and a 1 GiB NTFS recovery partition. BitLocker was off. Capture used a dedicated 96 GiB NTFS SATA staging disk. The external recovery environment came from the Windows Server 2025 evaluation ISO 26100.32230 and reported WinRE build 26100.1. Both fresh 64 GiB restore targets had distinct SATA serials. [Microsoft evaluation media](https://www.microsoft.com/en-us/evalcenter/download-windows-server-2025)
 

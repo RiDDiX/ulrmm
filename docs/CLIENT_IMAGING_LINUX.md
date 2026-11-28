@@ -7,13 +7,19 @@ The Linux agent detects the system disk and reports the source disk identifier, 
 
 ## Live backup
 
-Requirements: x86-64 or arm64 Linux, UEFI boot, GPT system disk, a valid DMI product UUID, and only ext4, FAT and swap on the system disk. LVM, Btrfs, XFS and LUKS system disks have no supported backup yet, with either method. Restoring needs x86-64 recovery media; arm64 backups are stored and verified, and arm64 recovery media follows in a later release.
+Requirements: x86-64 or arm64 Linux with only ext4, FAT and swap on the system disk, and one of these boot setups:
+
+- **UEFI**: GPT system disk, FAT EFI system partition and a valid DMI product UUID.
+- **BIOS** (x86-64): GPT or MBR system disk with a valid DMI product UUID. MBR disks may use primary partitions only. GRUB in the gap after the MBR or in a BIOS boot partition is supported.
+- **Device-tree firmware** (arm64 boards with u-boot, such as the Radxa ROCK 5B+): a serial number in `/proc/device-tree/serial-number`. Boards have no DMI, so the device UUID is derived from that serial number. The system disk must be NVMe, SATA or USB; boards whose system disk is an SD card or eMMC are not supported yet.
+
+Outside UEFI the backup also holds the disk area before the first partition, where the boot code lives, and every system disk partition without a file system, such as a BIOS boot partition. Together they may hold at most 64 MiB. A GPT system disk needs the standard table: entries at LBA 2, at most 16 KiB of them. LVM, Btrfs, XFS and LUKS system disks have no supported backup yet, with either method. Restoring needs x86-64 recovery media: UEFI arm64 backups are stored and verified, and arm64 recovery media follows in a later release; BIOS and device-tree board backups restore with the x86-64 media.
 
 The device tab lists every volume:
 
 | Kind | Backup |
 | --- | --- |
-| System, always included | Every local file system on the disk that holds `/`, `/boot` and the EFI partition. |
+| System, always included | Every local file system on the disk that holds `/`, `/boot` and the EFI partition. An `x-systemd.automount` entry such as `/boot/efi` or `/config` is mounted for the backup. |
 | Extra volume | Other local disks, for example `/media/frigate`. Tick them in **Back up** to include them. Each backup reads every ticked volume in full, so a multi-terabyte recordings disk means a full read every day. |
 | Not mounted | A local fstab entry that is not mounted right now. It can be ticked; a backup then fails until it is mounted. |
 | Network storage, not backed up | CIFS, NFS and other network shares. Back them up on the server that holds them. |
@@ -54,7 +60,7 @@ The file reader always uses the idle I/O class, and with priority **Background**
 | LVM and LUKS | No supported capture. |
 | XFS and Btrfs | No supported capture. |
 | RAID and multiple disks | RAID across disks has no supported coordinated capture. Only the system disk is imaged: mounts on other local disks, network shares and swap on other disks are left out and listed as "Not included" in the device's backup scope. `/`, a separate `/boot` and the EFI partition must be on the system disk. The check resolves `UUID=`, `PARTUUID=`, `LABEL=` and `PARTLABEL=` sources and their `/dev/disk/by-*` links, accepts swap files, skips bind mounts and `noauto` entries without `x-systemd.automount`, such as the installer's optical drive. A label that several partitions share is refused. Data on the left-out disks needs its own backup. On other hardware, attach those disks or mark their fstab entries `nofail` from the recovery media before the first boot; without `nofail` the system stops in emergency mode, and `x-systemd.device-timeout=10s` shortens the 90-second wait for each missing disk. |
-| BIOS, Secure Boot and physical hardware | The native reference path is UEFI. Secure Boot and physical hardware need acceptance on the actual configuration. |
+| BIOS, Secure Boot and physical hardware | The offline method needs UEFI; live backup also covers BIOS machines and device-tree boards. Secure Boot and physical hardware need acceptance on the actual configuration. |
 
 A disk image includes unallocated blocks and may expose remnants of deleted data. Network transport uses HTTPS. Verify the encryption configuration at the backup destination before enabling the policy. A clean offline reboot gives a filesystem-consistent disk, with application consistency depending on each application's shutdown behavior.
 
@@ -77,6 +83,26 @@ python3 /usr/lib/ulrmm/ulrmm_image_recovery.py --identify capture --disk-id "$di
 5. Boot the restored disk. Extra volumes are kept in the backup but are not written by a disk restore; restoring files and folders from a point follows in a later release.
 
 The helper refuses a target that is not blank and never wipes a disk itself. If a restore stops part-way, the target already holds partitions with the source's IDs: clear only that target with `wipefs -a /dev/disk/by-id/<target disk id>` before you start again.
+
+### BIOS machines
+
+Follow the steps above; the recovery media may boot in BIOS or UEFI mode. After it recreates the partitions, the helper writes the recorded boot area: the disk area before the first partition, except the new partition table, and the partitions without a file system. It reads both back and compares them, then restores the files. It runs no `grub-install` and creates no firmware boot entry, because the disk boots through its own boot loader.
+
+After a BIOS restore on Debian or Ubuntu, `grub-pc/install_devices` in debconf still names the old disk, so a later `grub-pc` upgrade may not reinstall the boot code. Run `dpkg-reconfigure grub-pc` once on the restored system and select the new disk.
+
+### Device-tree boards
+
+A board restore runs on an x86-64 machine with the board's disk attached; no arm64 recovery media is needed.
+
+1. Power off the board and take out its disk. Restore onto a blank disk of at least the size shown in the restore dialog with the same logical sector size, for example the board's own disk once it is cleared with `wipefs -a`.
+2. Attach the disk to an x86-64 machine, in an M.2 slot or a USB adapter, and boot that machine from the recovery media with `ulrmm.recovery=1`. Attach only this one disk with the board's IDs. A USB adapter that reports 4096-byte sectors for a 512-byte source is refused.
+3. In **Restore**, choose the board's point and the x86-64 machine as the target device, with that machine's DMI UUID and the disk ID. Complete the two-factor prompt.
+4. Run the recovery command as above. The helper writes the recorded disk head, including the boot loader copy some boards keep there, and restores the files.
+5. Put the disk back into the same board and power it on.
+
+The boot loader in the board's SPI flash is firmware; it is not part of the backup and stays on the board. Boards installed from the same image carry the same disk and file system IDs: a restored disk also boots in a twin board and brings the other board's host name and agent identity with it, so always put it back into the same board.
+
+Recovery media older than this release stops before it writes anything, with "Boot the recovery media in UEFI mode." or "The point layout has an unsupported format." Rebuild the media from the current bundle to restore BIOS and board points.
 
 ## Capture and restore with the offline method
 
