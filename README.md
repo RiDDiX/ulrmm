@@ -344,10 +344,12 @@ bash ulrmm/install.sh
 
 The server needs a VM or physical host (no LXC) with Debian 12, Debian 13,
 Ubuntu 22.04 or Ubuntu 24.04, x86_64 or aarch64, at least 4 GB of RAM, a normal
-user with sudo, a UTF-8 locale, three DNS names under one root domain (API,
-dashboard, MeshCentral) and a certificate (Let's Encrypt wildcard, your own, or
-self-signed). The full list is under [Server requirements](#server-requirements),
-every option under [Installation](#installation).
+user with sudo, a UTF-8 locale, three host names (not IP addresses) under one
+root domain (API, dashboard, MeshCentral) and a certificate (Let's Encrypt
+wildcard, your own, or self-signed). The full list is under [Server requirements](#server-requirements),
+every option under [Installation](#installation). On an internal network
+without DNS, [IP mode](#ip-mode-internal-no-dns) runs the server on one IPv4
+address instead of the names.
 
 Then open `https://<frontend domain>` and log in with the user from the
 installation ([First login](#first-login)), and install the first agent from
@@ -373,7 +375,8 @@ with them.
 
 Prerequisites: Docker Engine 29 or newer with Compose v2, the three DNS names
 (API, dashboard, MeshCentral) under one root domain pointing at the host, and
-a certificate for them. `ULRMM_TLS=own` mounts your `fullchain.pem` and
+a certificate for them, or one IPv4 address of the host in
+[IP mode](#ip-mode-internal-no-dns) (`SERVER_IP` and `compose.ip.yml`). `ULRMM_TLS=own` mounts your `fullchain.pem` and
 `privkey.pem`; `ULRMM_TLS=selfsigned` lets nginx create a wildcard
 certificate for the root domain on the first start, as `install.sh --insecure`
 does. The repositories `ulrmm-web`, `ulrmm-scripts` and `ulrmm-agent` must be
@@ -501,17 +504,32 @@ copies disagree. Release procedure: [docs/VERSIONING_AND_RELEASES.md](docs/VERSI
 - A UTF-8 locale (`sudo dpkg-reconfigure locales`, then log in again).
 - Three DNS names under one root domain, for the API, the dashboard and
   MeshCentral, e.g. `api.example.com`, `rmm.example.com` and `mesh.example.com`.
-  Agents need to reach the API and MeshCentral names on TCP 443; port 80 only
-  redirects to 443.
+  They have to be host names, not IP addresses: nginx, MeshCentral and the
+  login cookie tell the three apart by name. Agents need to reach the API and
+  MeshCentral names on TCP 443; port 80 only redirects to 443. Without names,
+  use [IP mode](#ip-mode-internal-no-dns).
 - A certificate, one of:
   - a Let's Encrypt wildcard certificate for `*.<root domain>`, requested by
-    `install.sh` with certbot's manual DNS challenge (you add a TXT record while
-    it waits, so this only works interactively);
+    `install.sh` with certbot's manual DNS challenge. The root domain needs a
+    public DNS zone where you can add a TXT record while certbot waits, so this
+    only works interactively. After a failed try it asks whether to try again,
+    at most 5 times;
   - your own `fullchain.pem` and `privkey.pem` (`--use-own-cert`, `--cert`, `--key`);
   - a self-signed certificate (`--insecure`). The agents get it with every
     install command and verify the server against it; there is no agent mode
     without certificate checks.
 - Read access to the three repositories: a token if they are private.
+
+For a test VM or a LAN without a public DNS zone there are two ways:
+
+1. Recommended: make up three names under one root, e.g. `api.rmm.lan`,
+   `rmm.rmm.lan` and `mesh.rmm.lan` under `rmm.lan`, choose the self-signed
+   certificate (`--insecure`), and add one wildcard record `*.rmm.lan` pointing
+   at the server's IP to your local DNS (router, Pi-hole, AdGuard Home, dnsmasq).
+   That is one record, not one per name. Without a local DNS server, the three
+   names go into the hosts file of every admin PC and every agent machine.
+2. [IP mode](#ip-mode-internal-no-dns): no names at all, the server runs on one
+   IPv4 address with one port per service.
 
 ## Installation
 
@@ -525,11 +543,13 @@ bash ulrmm/install.sh
 
 `install.sh` has to run from a clone of this repository; it loads
 `riddix/scripts/install_lib.sh` from there. Without options it asks for
-everything it needs: source and repository names, branch and token, the three
-subdomains, the root domain, an e-mail address, an optional RustDesk host, and
-finally the name and password of the first dashboard user.
+everything it needs: the three subdomains, the root domain, the certificate
+(Let's Encrypt, self-signed or your own), an e-mail address, an optional
+RustDesk host, source and repository names, branch and token, and finally the
+name and password of the first dashboard user.
 
-Before it changes anything on the host it fetches the target branch and checks
+It checks the host and the names before it changes anything. After the base
+packages (git, curl, jq and a few more) it fetches the target branch and checks
 that the running `install.sh`, `install_lib.sh`, `go_toolchain.sh`, `go.mod` and
 `go.sum` are exactly the ones on that branch and that the branch has a `VERSION`
 file. If the clone is behind, it stops and asks for a `git pull`.
@@ -556,6 +576,7 @@ file. If the clone is behind, it stops and asks for a `git pull`.
 | `--frontend-domain NAME` | dashboard subdomain, e.g. `rmm.example.com` |
 | `--mesh-domain NAME` | MeshCentral subdomain, e.g. `mesh.example.com` |
 | `--root-domain NAME` | e.g. `example.com` |
+| `--ip ADDRESS` | [IP mode](#ip-mode-internal-no-dns) instead of the names: an IPv4 address of this server, self-signed certificate |
 | `--email ADDRESS` | for Django, MeshCentral and Let's Encrypt |
 | `--insecure` | self-signed certificate |
 | `--use-own-cert`, `--cert PATH`, `--key PATH` | your own `fullchain.pem` and `privkey.pem` |
@@ -568,7 +589,8 @@ file. If the clone is behind, it stops and asks for a `git pull`.
 
 With `--non-interactive` the three subdomains, `--root-domain`, `--email`,
 `--admin-user`, a readable `--admin-password-file` and either `--insecure` or
-`--use-own-cert` with existing `--cert`/`--key` files are required. Without a
+`--use-own-cert` with existing `--cert`/`--key` files are required. `--ip`
+replaces the subdomains, `--root-domain` and the certificate options. Without a
 token option it installs from public repositories.
 
 ```bash
@@ -584,6 +606,97 @@ bash ulrmm/install.sh --non-interactive \
 The token is stored in `/rmm/api/ulrmm/ulrmm/local_settings.py` (mode 0600),
 where `update.sh` and `build_agents.sh` read it. The scripts do not put it into
 a URL, `.git/config` or the log.
+
+### IP mode (internal, no DNS)
+
+For an internal network without DNS the server can run on one IPv4 address
+instead of three names. Each service gets its own HTTPS port on that address:
+
+| Service | Address |
+|---|---|
+| API (agents, NATS over wss) | `https://<ip>` (443) |
+| Dashboard | `https://<ip>:8443` |
+| MeshCentral | `https://<ip>:4443` |
+| Port 80 | redirects to `https://<ip>:8443` |
+
+A browser that opens `https://<ip>/` is sent on to the dashboard; agents and
+other tools get the API's answer there as with names (`{"status":"ok"}`).
+
+The certificate is self-signed for that address (`subjectAltName=IP:<ip>`,
+valid for 10 years), as with `--insecure`. It is a server certificate, not a CA
+(`CA:FALSE`): importing it trusts this server and nothing else. The agents get
+it with every install command and pin it.
+
+With `install.sh`:
+
+```bash
+bash ulrmm/install.sh --ip 192.168.1.10
+```
+
+`--ip` takes no `--backend-domain`, `--frontend-domain`, `--mesh-domain`,
+`--root-domain`, `--use-own-cert`, `--cert` or `--key`, and implies `--insecure`.
+The address must be assigned to this host (`ip -4 -o addr`); `0.x`, loopback,
+link-local, multicast and reserved addresses are refused. Interactively, an IP
+address typed at the first name prompt gets the question whether to use IP mode
+instead. The certificate is `/etc/ssl/ulrmm/cert.pem` (key `key.pem`), and the
+firewall also opens 8443 and 4443. The installer prints the three addresses and
+the certificate path at the end.
+
+With Docker: leave `API_DOMAIN`, `APP_DOMAIN`, `MESH_DOMAIN` and `ROOT_DOMAIN`
+in `.env` empty, set `SERVER_IP` to an IPv4 address of the host, and start with
+the overlay file. It publishes nginx on 80, 443, 8443 and 4443; `HTTP_PORT` and
+`HTTPS_PORT` do not apply in IP mode, the agents expect the API on 443:
+
+```bash
+docker compose -f compose.yml -f compose.ip.yml up -d
+```
+
+Every later `docker compose` command needs both files (or
+`COMPOSE_FILE=compose.yml:compose.ip.yml` in `.env`). nginx creates the
+certificate for `SERVER_IP` on the first start; copy it out with
+`docker compose cp nginx:/certs/fullchain.pem ulrmm.pem`. IP mode is set when
+`init` first writes `local_settings.py`; an existing stack does not switch
+between names and IP mode.
+
+Before you choose it:
+
+- The address has to be static (fixed in the host's network configuration or a
+  DHCP reservation). Agents pin the address and its certificate; a new IP means
+  reinstalling every agent.
+- A restore needs a host with the same IP. `restore.sh` refuses a backup made in
+  IP mode on a host that does not own that address.
+- Import the certificate on every admin PC as a trusted root, or the browser
+  warns on each of the three ports. It cannot sign other certificates, so it
+  vouches only for this server. Windows (as administrator):
+  `certutil -addstore -f Root cert.pem`; macOS:
+  `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain cert.pem`;
+  Debian/Ubuntu: copy it to `/usr/local/share/ca-certificates/ulrmm.crt` and
+  run `sudo update-ca-certificates`. Firefox keeps its own certificate store.
+- IPv4 only.
+
+What works in IP mode:
+
+| | Feature | Notes |
+|---|---|---|
+| works | Dashboard login and 2FA | tested with install.sh and Docker |
+| works | Agents on Linux | pinned certificate; tested with install.sh and Docker. Without the certificate the install is refused |
+| works | Agents on macOS, Windows and FreeBSD | same pinned certificate path; not tested in IP mode yet |
+| works | NATS over wss on 443 | tested: agent online, commands run |
+| works | Scripts, checks and tasks | a command run is tested; checks and tasks use the same channel |
+| works | MeshCentral remote control, terminal and files | the Mesh agent connects on 4443 (tested); the sessions themselves are not tested in IP mode yet |
+| works | RustDesk with the IP as host | not tested in IP mode yet |
+| works | Backups and imaging over the pinned API | not tested in IP mode yet |
+| works | update.sh, backup.sh and restore.sh on the same address | tested; a restore onto another address is refused |
+| limited | Browser trust | import the certificate, or accept it once per port (three origins) |
+| limited | Cookies | browsers share cookies across the three ports of one address: the dashboard login token stays per origin (sessionStorage), but pages on the MeshCentral port can read the `csrftoken` cookie |
+| limited | Update Center, app updates, vulnerability feeds | need outbound internet access |
+| limited | RustDesk client install by the server scripts | no `--cacert` yet, the same as `--insecure` |
+| limited | SSO | identity providers that refuse IP addresses in redirect URIs do not work |
+| unavailable | Let's Encrypt | needs a DNS name |
+| unavailable | Deployment builder, importer send | refused with a self-signed certificate |
+| unavailable | IPv6-only hosts | IPv4 only |
+| unavailable | Changing the IP after the installation | reinstall the agents |
+| unavailable | Restore onto another IP | the agents are pinned to the old one |
 
 ### What the installer leaves behind
 
@@ -611,8 +724,8 @@ a URL, `.git/config` or the log.
   `local_settings.py`.
 - On a private network the installer adds a note: if your router does not do
   hairpin NAT, the three names have to resolve to the server's LAN address for
-  browsers and agents inside that network, and TCP 443 has to be forwarded to
-  the server.
+  browsers and agents inside that network (local DNS or hosts file), and TCP 443
+  has to be forwarded to the server.
 
 ## First login
 
@@ -1176,7 +1289,8 @@ renamed when complete; only one backup runs at a time.
 ## Restore
 
 On a clean server that meets the [requirements](#server-requirements), with the
-same DNS names pointing at it:
+same DNS names pointing at it (in [IP mode](#ip-mode-internal-no-dns): with the
+same IP address):
 
 ```bash
 sudo apt install -y git
