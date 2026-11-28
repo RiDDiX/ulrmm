@@ -785,6 +785,8 @@ class TestIpMode(Base):
         # sha256 of these renders before IP mode existed; any change to a
         # default install's nginx sites or MeshCentral config shows up here
         sites = (
+            # the curve list follows the host's OpenSSL
+            "nginx_ecdh_curve() { echo X25519:prime256v1:secp384r1; }\n"
             "nginx_to_https api.example.com\n"
             "rmm_nginx_conf api.example.com rmm.example.com /c/cert.pem /c/key.pem\n"
             "mesh_nginx_conf mesh.example.com /c/cert.pem /c/key.pem\n"
