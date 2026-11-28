@@ -1,5 +1,28 @@
 # Server changelog
 
+## 1.28.11.2026 (2026-11-28)
+
+- agents update to 1.28.11.2026
+- backups, Windows: new backup method without a staging disk. A Windows 11 or Server 2025 device (build 26100 or newer, GPT and UEFI) is backed up live from a VSS snapshot of its system disk and the selected volumes of other disks; nothing has to be set up on the device. The older method with a staging volume stays for devices that are not ready for the new one. Details and limits are in `docs/CLIENT_IMAGING_WINDOWS.md`
+- backups, Windows: a device that becomes ready for the new method switches to it on its next poll; a waiting or uploading point of the older method is replaced by a point of the new one and the switch is audited
+- backups, Windows: the server checks every point of the new method: all blocks and the seal, the partition table of each disk against the recorded layout, the boot sectors of the NTFS and FAT32 volumes and 32 files chosen at the start of the run
+- backups, Windows: device and policy settings get a Windows group: leave out pagefile.sys, hiberfil.sys and swapfile.sys (on by default) and what happens when a VSS writer fails (warn or fail)
+- backups, Windows: readiness checks for the VSS services, the shadow storage, BitLocker and the Windows build; automatic setup `safe` sets the shadow storage when it is missing or too small
+- restore, Windows: the recovery helper restores a point of the new method to a blank disk of the same or a larger size, or one volume of another disk as the only partition of a blank disk; the volume is chosen in the restore approval
+- backups, Linux: live backup of devices that boot without UEFI: BIOS with MBR or GPT, and boards that boot from firmware such as the ROCK 5B+. The boot area in front of the first partition and raw boot partitions are stored with the point and written back by the recovery helper
+- backup store: blocks are compressed with zstd, empty ranges of a volume take no block, and the recovery helper asks for the block list of a point in pages
+- a live backup whose agent stopped (crash, power loss) fails on the agent's next poll with "The agent stopped during the backup." and the device is free for the next backup at once; before, the point stayed uploading and held off new backups for up to 45 minutes
+- **Cancel run** for a run whose agent no longer holds it ends the run at once or on the agent's next poll; before, it answered and changed nothing
+- the recovery helper keeps a restore approval alive while it zeroes long empty ranges and writes the partition table last, so a restore that stops part-way leaves a disk without a table
+- restore, Linux: an MBR disk whose last partition ends at the disk end can be restored to a disk of the same size
+- new dependency: zstandard 0.25.0
+
+### Changes in behaviour
+
+- a file of your own named pagefile.sys, hiberfil.sys or swapfile.sys in the root of an NTFS volume is stored as zeros by the new Windows method while the setting is on
+- volumes protected by BitLocker are refused by the new Windows method
+- points of the new Windows method cannot be restored to a machine with a different disk controller type (SATA to NVMe or back) yet
+
 ## 1.24.11.2026 (2026-11-24)
 
 - agents update to 1.24.11.2026
