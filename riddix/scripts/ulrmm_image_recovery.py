@@ -5,6 +5,8 @@
 """Capture or recover a Linux system disk with a ULRMM transfer."""
 
 import argparse
+import array
+import bisect
 import contextlib
 import decimal
 import errno
@@ -78,6 +80,18 @@ MEMBER_TYPES = (
     tarfile.FIFOTYPE,
 )
 GPT_ATTRS = {0: "RequiredPartition", 1: "NoBlockIOProtocol", 2: "LegacyBIOSBootable"}
+# The disk head and the partitions without a file system of a point that does
+# not boot through UEFI.
+BOOT_MAX = 64 << 20
+SHA256_TEXT = re.compile("[0-9a-f]{64}")
+VSS_METHOD = "windows-vss-volumes-v1"
+MSR_TYPE = "e3c9e316-0b5c-4db8-817d-f92df00215ae"
+PARTS_PAGE = 2048
+KEEPALIVE = 600
+SEAL_V2 = b"ulrmm-seal-2\n"
+MIB = 1 << 20
+BLKZEROOUT = 0x127F
+BLKRRPART = 0x125F
 ZERO_PAGE = bytes(4096)
 BY_ID = Path("/dev/disk/by-id")
 # Every transfer request is retried after a network error or a reply from a
@@ -183,10 +197,26 @@ class Transfer:
         self.opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), NoRedirect(), https
         )
+        self.last = time.monotonic()
+
+    def keepalive(self, parts):
+        """Renew a restore grant during long local work: the server extends it an
+        hour per request, so after 10 quiet minutes ask for an empty part page."""
+        last = self.last
+        if time.monotonic() - last > KEEPALIVE:
+            indices = parts[0]
+            try:
+                self.request(
+                    "GET", f"parts/list/?after={indices[-1] if indices else -1}"
+                )
+            except (OSError, http.client.HTTPException, RecoveryError):
+                # local work needs no server; the next real request reports a dead grant
+                self.last = last
 
     def request(
         self, method, endpoint="", payload=None, limit=64 * 1024, committed=None
     ):
+        self.last = time.monotonic()
         headers = {
             "Authorization": f"Bearer {self.token}",
             "Accept-Encoding": "identity",
@@ -744,18 +774,32 @@ def run(*command, stdin=None):
 
 
 class BlockReader:
-    """The point stream, fetched block by block, with its block-list digest."""
+    """The point stream, fetched block by block, with its block-list digest.
 
-    def __init__(self, transfer, size):
+    With the part map of a sparse point, a block without a part is zeros made
+    here and a fetched block must carry its listed id. So is a block wholly
+    inside skip, the data range of a member that is read through."""
+
+    def __init__(self, transfer, size, parts=None):
         self.transfer = transfer
         self.size = size
         self.offset = 0
         self.block = b""
         self.position = 0
         self.digest = hashlib.sha256()
+        self.parts = parts
+        self.skip = (0, 0)
 
     def fetch(self):
         expected = min(NATIVE_CHUNK, self.size - self.offset)
+        known = None
+        if self.parts is not None:
+            known = part_id(self.parts, self.offset // NATIVE_CHUNK)
+            start, end = self.skip
+            if known is None or start <= self.offset and self.offset + expected <= end:
+                self.transfer.keepalive(self.parts)
+                self.offset += expected
+                return bytes(expected)
         try:
             block = self.transfer.request(
                 "GET", f"data/?offset={self.offset}", limit=expected
@@ -766,7 +810,10 @@ class BlockReader:
             raise
         if len(block) != expected:
             raise ImageIntegrityError("Server returned an incomplete image chunk")
-        self.digest.update(hashlib.sha256(block).digest())
+        block_id = hashlib.sha256(block).digest()
+        if known is not None and block_id != known:
+            raise ImageIntegrityError("A block of this point is damaged")
+        self.digest.update(block_id)
         self.offset += expected
         return block
 
@@ -825,20 +872,40 @@ def check_layout(layout, native):
         need(type(value) is int and 0 < value < 2**63)
         return value
 
+    uefi = layout["format"] == 1
     disk = layout["disk"]
+    dos = not uefi and disk["pttype"] == "dos"
     need(
-        disk["pttype"] == "gpt"
+        disk["pttype"] in (("gpt",) if uefi else ("gpt", "dos"))
         and disk["sector_size"] == native["sector_size"]
         and isinstance(disk["id"], str)
         and disk["id"]
-        and UUID_TEXT.fullmatch(disk["ptuuid"])
+        and (
+            re.fullmatch("[0-9a-f]{8}", disk["ptuuid"])
+            if dos
+            else UUID_TEXT.fullmatch(disk["ptuuid"])
+        )
     )
     parts = {}
     for part in disk["partitions"]:
         number(part["start"])
         number(part["size"])
-        need(number(part["number"]) <= 128 and part["number"] not in parts)
-        need(UUID_TEXT.fullmatch(part["type"]) and UUID_TEXT.fullmatch(part["uuid"]))
+        need(
+            number(part["number"]) <= (4 if dos else 128)
+            and part["number"] not in parts
+        )
+        if dos:
+            # primary partitions only: no extended container
+            need(
+                re.fullmatch("0x[0-9a-f]{1,2}", part["type"])
+                and part["type"] not in ("0x5", "0xf", "0x85")
+                and part["uuid"] == f"{disk['ptuuid']}-{part['number']:02x}"
+                and part["attrs"] in ("0x0", "0x80")
+            )
+        else:
+            need(
+                UUID_TEXT.fullmatch(part["type"]) and UUID_TEXT.fullmatch(part["uuid"])
+            )
         need(isinstance(part["name"], str))
         # sfdisk script syntax: no quote, backslash or control character; GPT
         # names hold 36 UTF-16 units
@@ -890,12 +957,36 @@ def check_layout(layout, native):
         need(isinstance(swap["label"], str))
         used.add(swap["partition"])
     need(restored.get("root", {}).get("fs") == "ext4")
-    need(restored.get("esp", {}).get("fs") == "vfat")
+    need(not uefi or restored.get("esp", {}).get("fs") == "vfat")
     for swap in layout["swap_files"]:
         need(swap["key"] in restored and restored[swap["key"]]["fs"] == "ext4")
         need(safe_path(swap["path"]) and number(swap["size"]))
         need(not swap["uuid"] or UUID_TEXT.fullmatch(swap["uuid"]))
         need(isinstance(swap["label"], str))
+    if not uefi:
+        boot, sector = layout["boot"], disk["sector_size"]
+        head = boot["head"]
+        # the head ends where the first partition starts
+        start = min(part["start"] for part in parts.values())
+        need(
+            number(head["size"]) == start * sector
+            and SHA256_TEXT.fullmatch(head["sha256"])
+        )
+        total = head["size"]
+        for raw in boot["raw"]:
+            need(raw["partition"] in parts and raw["partition"] not in used)
+            used.add(raw["partition"])
+            size = parts[raw["partition"]]["size"] * sector
+            need(number(raw["size"]) == size and SHA256_TEXT.fullmatch(raw["sha256"]))
+            total += size
+        need(total <= BOOT_MAX and isinstance(boot["loader"], str))
+        need(type(boot["pmbr_active"]) is bool and not (dos and boot["pmbr_active"]))
+        if not dos:
+            first = boot["first_lba"]
+            need(
+                type(first) is int
+                and 2 * sector + 16384 <= first * sector <= head["size"]
+            )
     return list(restored.values())
 
 
@@ -910,13 +1001,23 @@ def files_layout(tar, native, host):
         raise RecoveryError("The point stream does not start with its layout")
     layout = json.loads(tar.extractfile(first).read())
     tar.members.clear()
+    # format 2: a point that boots through BIOS or device-tree firmware
     if (
         not isinstance(layout, dict)
-        or layout.get("format") != 1
+        or layout.get("format") not in (1, 2)
         or layout.get("method") != FILES_METHOD
     ):
-        raise RecoveryError("The point layout has an unsupported format")
-    if layout.get("arch") != host["architecture"]:
+        raise RecoveryError(
+            "The point layout has an unsupported format. "
+            "Use current ULRMM recovery media."
+        )
+    mode = layout.get("boot_mode")
+    if mode != native.get("boot_mode") or mode not in (
+        ("uefi",) if layout["format"] == 1 else ("bios", "firmware")
+    ):
+        raise RecoveryError("The point layout is invalid")
+    # only the EFI loader depends on the architecture
+    if mode == "uefi" and layout.get("arch") != host["architecture"]:
         raise RecoveryError(
             f"The point was captured on {str(layout.get('arch'))[:32]}. "
             "Boot recovery media for that architecture."
@@ -925,6 +1026,34 @@ def files_layout(tar, native, host):
         return layout, check_layout(layout, native)
     except (KeyError, TypeError, AttributeError, ValueError) as exc:
         raise RecoveryError("The point layout is invalid") from exc
+
+
+def boot_members(tar, layout):
+    """Read the boot area members that follow a format 2 layout and check them."""
+    if layout["format"] == 1:
+        return None
+    boot = layout["boot"]
+    wanted = [(".ulrmm/boot/head.bin", boot["head"])]
+    wanted += [(f".ulrmm/boot/part-{raw['partition']}.bin", raw) for raw in boot["raw"]]
+    found = []
+    for name, item in wanted:
+        member = tar.next()
+        tar.members.clear()
+        if (
+            member is None
+            or member.name != name
+            or member.type not in REGULAR
+            or member.size != item["size"]
+        ):
+            raise RecoveryError("The point stream does not hold its boot area")
+        data = tar.extractfile(member).read()
+        if hashlib.sha256(data).hexdigest() != item["sha256"]:
+            raise RecoveryError("The boot area in the point does not match its layout")
+        found.append(data)
+    return {
+        "head": found[0],
+        "raw": {raw["partition"]: data for raw, data in zip(boot["raw"], found[1:])},
+    }
 
 
 def ext4_options(item):
@@ -962,13 +1091,24 @@ def gpt_attrs(value):
 def partition(device, layout):
     disk = layout["disk"]
     separator = "p" if device[-1].isdigit() else ""
-    script = ["label: gpt", f"label-id: {disk['ptuuid']}", "unit: sectors"]
+    dos = disk["pttype"] == "dos"
+    if dos:
+        script = ["label: dos", f"label-id: 0x{disk['ptuuid']}", "unit: sectors"]
+    else:
+        script = ["label: gpt", f"label-id: {disk['ptuuid']}", "unit: sectors"]
+    if layout["format"] == 2 and not dos:
+        # sfdisk otherwise starts at 2048 and refuses a boot loader partition below it
+        script.append(f"first-lba: {layout['boot']['first_lba']}")
     for part in disk["partitions"]:
         line = (
             f"{device}{separator}{part['number']} : start={part['start']}, "
-            f"size={part['size']}, type={part['type']}, uuid={part['uuid']}, "
-            f'name="{part["name"]}"'
+            f"size={part['size']}, "
         )
+        if dos:
+            bootable = ", bootable" if part["attrs"] == "0x80" else ""
+            script.append(line + f"type={part['type'][2:]}" + bootable)
+            continue
+        line += f'type={part["type"]}, uuid={part["uuid"]}, name="{part["name"]}"'
         attrs = gpt_attrs(part["attrs"])
         script.append(line + (f', attrs="{attrs}"' if attrs else ""))
     run(
@@ -998,6 +1138,32 @@ def partition(device, layout):
             raise RecoveryError("The new partitions did not appear on the target")
         nodes[part["number"]] = found[0]
     return nodes
+
+
+def write_boot(device, layout, boot, nodes):
+    """Write the recorded boot area around the new partition table and read it back."""
+    sector = layout["disk"]["sector_size"]
+    head = boot["head"]
+    # the new table stays: MBR entries from byte 440, and for GPT header and entries
+    keep = 2 * sector + 16384 if layout["disk"]["pttype"] == "gpt" else 512
+    writes = {nodes[number]: [(0, data)] for number, data in boot["raw"].items()}
+    # the whole disk last: closing it makes udev re-read the table and drop the nodes
+    writes[device] = [(0, head[:440]), (keep, head[keep:])]
+    if layout["boot"]["pmbr_active"]:
+        writes[device].append((446, b"\x80"))
+    for path, pieces in writes.items():
+        fd = os.open(path, os.O_RDWR | os.O_EXCL | os.O_CLOEXEC)
+        try:
+            for offset, data in pieces:
+                if os.pwrite(fd, data, offset) != len(data):
+                    raise RecoveryError("Short write while restoring the boot area")
+            os.fsync(fd)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            if any(os.pread(fd, len(data), offset) != data for offset, data in pieces):
+                raise RecoveryError("The restored boot area failed its readback check")
+        finally:
+            os.close(fd)
+    run("udevadm", "settle")
 
 
 def member_path(name, keys, roots):
@@ -1259,7 +1425,8 @@ def finish_files(layout, restored):
                 fstab.seek(0)
                 fstab.write(changed)
                 fstab.truncate()
-    fallback_loader(roots["esp"], layout)
+    if layout["format"] == 1:
+        fallback_loader(roots["esp"], layout)
 
 
 def restore_files(transfer, manifest, args, host, verify, confirm):
@@ -1272,7 +1439,11 @@ def restore_files(transfer, manifest, args, host, verify, confirm):
         or not re.fullmatch("[a-f0-9]{64}", str(manifest["raw_sha256"]))
     ):
         raise RecoveryError("The selected point is not a live Linux file backup")
-    if host["boot_mode"] != "uefi":
+    # a point that boots through BIOS or the board's firmware needs no EFI step
+    if (
+        native.get("boot_mode") not in ("bios", "firmware")
+        and host["boot_mode"] != "uefi"
+    ):
         raise RecoveryError("Boot the recovery media in UEFI mode.")
     for tool in RESTORE_TOOLS:
         if not shutil.which(tool):
@@ -1285,10 +1456,14 @@ def restore_files(transfer, manifest, args, host, verify, confirm):
             fileobj=reader, mode="r|", encoding="utf-8", errors="surrogateescape"
         ) as tar:
             layout, restored = files_layout(tar, native, host)
+            boot = boot_members(tar, layout)
             sector = layout["disk"]["sector_size"]
             parts = layout["disk"]["partitions"]
             end = max(part["start"] + part["size"] for part in parts) * sector
-            if geometry["raw_size"] < end + 16384 + sector:
+            # only GPT keeps a backup table at the end of the disk
+            if layout["disk"]["pttype"] == "gpt":
+                end += 16384 + sector
+            if geometry["raw_size"] < end:
                 raise RecoveryError(
                     "Restore target is smaller than the recorded partitions."
                 )
@@ -1320,6 +1495,8 @@ def restore_files(transfer, manifest, args, host, verify, confirm):
                 raise RecoveryError("Selected disk changed while opening it")
             # Nothing touches the target before this point.
             nodes = partition(device, layout)
+            if boot:
+                write_boot(device, layout, boot, nodes)
             for item in restored:
                 node = nodes[item["partition"]]
                 label = item["label"]
@@ -1370,7 +1547,8 @@ def restore_files(transfer, manifest, args, host, verify, confirm):
             run("e2fsck", "-fn", node)
         else:
             run("fsck.vfat", "-n", node)
-    entry = efi_entry(layout) if shutil.which("efibootmgr") else None
+    uefi = layout["format"] == 1
+    entry = efi_entry(layout) if uefi and shutil.which("efibootmgr") else None
     if entry:
         esp = next(item for item in restored if item["key"] == "esp")
         try:
@@ -1389,7 +1567,11 @@ def restore_files(transfer, manifest, args, host, verify, confirm):
         except RecoveryError as exc:
             print(exc)
             entry = None
-    if not entry:
+    if not uefi:
+        print(
+            "The disk boots through its own boot loader; no firmware entry is needed."
+        )
+    elif not entry:
         print(
             "Firmware boot entry not created; "
             "the disk boots through EFI/BOOT/BOOTX64.EFI."
@@ -1400,6 +1582,631 @@ def restore_files(transfer, manifest, args, host, verify, confirm):
         raise RecoveryError(
             f"The disk was restored, but ULRMM could not record completion. {exc}"
         ) from exc
+
+
+def part_list(transfer, manifest):
+    """Every page of parts/list/, checked against the seal: (indices, ids)."""
+    raw_size, seal = manifest["raw_size"], manifest["raw_sha256"]
+    indices, ids = array.array("Q"), bytearray()
+    digest, count, after = None, None, -1
+
+    def refuse(why):
+        raise RecoveryError(f"The part list of this point is invalid: {why}.")
+
+    try:
+        while True:
+            page = json.loads(
+                transfer.request("GET", f"parts/list/?after={after}", limit=1 << 20)
+            )
+            if digest is None:
+                count = page["parts_count"]
+                digest = hashlib.sha256(SEAL_V2 + struct.pack(">QQ", raw_size, count))
+            if (
+                page["raw_size"] != raw_size
+                or page["seal"] != seal
+                or page["parts_count"] != count
+            ):
+                refuse("it describes another point")
+            if len(page["parts"]) > PARTS_PAGE:
+                refuse("a page holds too many entries")
+            for part in page["parts"]:
+                i, size, block = part["i"], part["size"], bytes.fromhex(part["id"])
+                if type(i) is not int or i <= (indices[-1] if indices else -1):
+                    refuse("the indices do not rise")
+                if type(size) is not int or size <= 0 or len(block) != 32:
+                    refuse("an entry is malformed")
+                if i * NATIVE_CHUNK + size > raw_size:
+                    refuse("an entry lies beyond the point")
+                if size != NATIVE_CHUNK and i * NATIVE_CHUNK + size != raw_size:
+                    refuse("a block other than the last is short")
+                indices.append(i)
+                ids += block
+                digest.update(struct.pack(">Q", i) + block)
+            if page["next"] is None:
+                break
+            if not page["parts"] or page["next"] != indices[-1]:
+                refuse("the pages do not follow each other")
+            after = page["next"]
+    except (KeyError, TypeError, ValueError, struct.error) as exc:
+        raise RecoveryError("The part list of this point is invalid.") from exc
+    if len(indices) != count:
+        refuse("the number of parts differs from the sealed count")
+    if digest.hexdigest() != seal:
+        refuse("the seal digest differs")
+    return indices, ids
+
+
+def part_id(parts, index):
+    """The id of the part at a stream block index, or None for a gap."""
+    indices, ids = parts
+    k = bisect.bisect_left(indices, index)
+    if k < len(indices) and indices[k] == index:
+        return bytes(ids[32 * k : 32 * k + 32])
+    return None
+
+
+def zero_out(fd, start, length):
+    fcntl.ioctl(fd, BLKZEROOUT, struct.pack("QQ", start, length))
+
+
+def reread(fd):
+    fcntl.ioctl(fd, BLKRRPART)
+
+
+def pieces(offset, size):
+    """(member offset, length, stream block) of member data at a stream offset,
+    cut at the block grid."""
+    k = 0
+    while k < size:
+        n = min(NATIVE_CHUNK - (offset + k) % NATIVE_CHUNK, size - k)
+        yield k, n, (offset + k) // NATIVE_CHUNK
+        k += n
+
+
+def gap_piece(parts, index, at, length, sector):
+    # a gap piece off the sector grid is written as zeros instead
+    return part_id(parts, index) is None and not (at | length) % sector
+
+
+def vss_layout(data, native):
+    """The layout.json of a Windows point; returns it and its system disk."""
+
+    def need(condition, rule):
+        if not condition:
+            raise RecoveryError(f"The point layout is invalid: {rule}.")
+
+    try:
+        layout = json.loads(data)
+    except ValueError as exc:
+        raise RecoveryError("The point layout is invalid: it is not JSON.") from exc
+    if not isinstance(layout, dict) or layout.get("format") != 1:
+        raise RecoveryError(
+            "The point layout has an unsupported format. "
+            "Use current ULRMM recovery media."
+        )
+    try:
+        need(layout["method"] == VSS_METHOD, "it belongs to another method")
+        disks = layout["disks"]
+        need(isinstance(disks, list) and 0 < len(disks) <= 8, "it has 1 to 8 disks")
+        keys = set()
+        for disk in disks:
+            key, sector, size, gpt = (
+                disk["key"],
+                disk["sector_size"],
+                disk["size"],
+                disk["gpt"],
+            )
+            need(
+                UUID_TEXT.fullmatch(key) and key == disk["guid"] and key not in keys,
+                "a disk key is not its GPT GUID",
+            )
+            keys.add(key)
+            need(
+                sector in (512, 4096)
+                and type(size) is int
+                and 0 < size
+                and size % sector == 0,
+                "a disk geometry is invalid",
+            )
+            entries, entry_size = gpt["entries"], gpt["entry_size"]
+            need(
+                type(entries) is int
+                and type(entry_size) is int
+                and 0 < entries
+                and 128 <= entry_size
+                and entry_size % 8 == 0
+                # gpt-backup.raw holds at most 33 sectors of 4096 bytes
+                and (1 - (-entries * entry_size // sector)) * sector <= 33 * 4096,
+                "a partition table size is invalid",
+            )
+            parts = disk["partitions"]
+            need(
+                isinstance(parts, list) and len(parts) <= 128,
+                "a disk has too many partitions",
+            )
+            numbers = set()
+            for part in parts:
+                number, offset, length = part["number"], part["offset"], part["length"]
+                need(
+                    type(number) is int
+                    and 0 < number <= entries
+                    and number not in numbers,
+                    "a partition number is invalid",
+                )
+                numbers.add(number)
+                need(
+                    type(offset) is int
+                    and type(length) is int
+                    and 0 < offset
+                    and 0 < length
+                    and not (offset | length) % sector
+                    and offset + length <= size,
+                    "a partition lies outside its disk",
+                )
+                need(
+                    UUID_TEXT.fullmatch(part["type"])
+                    and UUID_TEXT.fullmatch(part["id"])
+                    and type(part["attributes"]) is int
+                    and 0 <= part["attributes"] < 1 << 64
+                    and isinstance(part["name"], str)
+                    and len(part["name"]) <= 36
+                    and isinstance(part["mount"], str),
+                    "a partition entry is invalid",
+                )
+                need(
+                    part["member"]
+                    == (None if part["read"] == "none" else f"p/{key}/{number}.raw")
+                    and part["read"] in ("shadow", "raw-double", "raw", "none"),
+                    "a partition member is invalid",
+                )
+        system = [disk for disk in disks if disk["system"] is True]
+        need(len(system) == 1, "it has not exactly one system disk")
+        (system,) = system
+        need(system["style"] == "gpt", "the system disk does not use GPT")
+        for part in system["partitions"]:
+            need(
+                part["member"] or part["type"] == MSR_TYPE,
+                f"partition {part['number']} of the system disk has no member",
+            )
+        need(
+            sum(part["role"] == "esp" for part in system["partitions"]) == 1,
+            "the system disk has no single EFI system partition",
+        )
+        need(
+            system["size"] == native["size"]
+            and system["sector_size"] == native["sector_size"],
+            "the system disk differs from the approved one",
+        )
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise RecoveryError(
+            "The point layout is invalid: a field is missing or has the wrong type."
+        ) from exc
+    return layout, system
+
+
+def gpt_crc(header):
+    header = bytearray(header)
+    header[16:20] = bytes(4)
+    header[16:20] = struct.pack("<I", zlib.crc32(header))
+    return bytes(header)
+
+
+def gpt_backup(primary, last, sectors):
+    """The backup header of a primary GPT header on a disk whose last LBA is last."""
+    backup = bytearray(primary)
+    struct.pack_into("<QQ", backup, 24, last, 1)
+    struct.pack_into("<Q", backup, 72, last - sectors)
+    return gpt_crc(backup)
+
+
+def gpt_restore(disk, head, backup, target):
+    """The recorded GPT moved to a target of target bytes: the head with its new
+    protective MBR and primary header, and the backup area with its offset."""
+    sector, key = disk["sector_size"], disk["key"]
+
+    def need(condition):
+        if not condition:
+            raise RecoveryError(
+                f"The partition table of disk {key} does not match the layout."
+            )
+
+    header = head[sector : 2 * sector]
+    size, crc = struct.unpack_from("<II", header, 12)
+    need(header[:8] == b"EFI PART" and 92 <= size <= sector)
+    need(zlib.crc32(header[:16] + bytes(4) + header[20:size]) == crc)
+    first, last = struct.unpack_from("<QQ", header, 40)
+    at, count, entry_size, entries_crc = struct.unpack_from("<QIII", header, 72)
+    gpt = disk["gpt"]
+    need(
+        struct.unpack_from("<Q", header, 24)[0] == 1
+        and str(uuid.UUID(bytes_le=header[56:72])) == key
+        and (count, entry_size, first, last)
+        == (gpt["entries"], gpt["entry_size"], gpt["first_usable"], gpt["last_usable"])
+    )
+    sectors = -(-count * entry_size // sector)
+    need(2 <= at and (at + sectors) * sector <= len(head))
+    entries = head[at * sector : at * sector + count * entry_size]
+    need(zlib.crc32(entries) == entries_crc)
+    found = set()
+    for k in range(count):
+        entry = entries[k * entry_size : k * entry_size + 128]
+        if any(entry[:16]):
+            low, high = struct.unpack_from("<QQ", entry, 32)
+            kind, ident = uuid.UUID(bytes_le=entry[:16]), uuid.UUID(
+                bytes_le=entry[16:32]
+            )
+            found.add(
+                (k + 1, str(kind), str(ident), low * sector, (high - low + 1) * sector)
+            )
+    need(
+        found
+        == {
+            (p["number"], p["type"], p["id"], p["offset"], p["length"])
+            for p in disk["partitions"]
+        }
+    )
+    need(head[450] == 0xEE and head[510:512] == b"\x55\xaa")
+    end = target // sector - 1
+    usable = end - sectors - 1
+    if any(
+        (p["offset"] + p["length"]) // sector - 1 > usable for p in disk["partitions"]
+    ):
+        raise RecoveryError(
+            "A partition ends beyond the last usable sector of the target disk."
+        )
+    primary = bytearray(header[:size])
+    struct.pack_into("<Q", primary, 32, end)
+    struct.pack_into("<Q", primary, 48, usable)
+    tail = header[size:]
+    area = (
+        head[at * sector : (at + sectors) * sector]
+        + gpt_backup(primary, end, sectors)
+        + tail
+    )
+    # a disk grown without moving its table holds no backup header at its end
+    mine = backup[-sector:]
+    length, check = struct.unpack_from("<II", mine, 12)
+    recorded = (
+        mine[:8] == b"EFI PART"
+        and 92 <= length <= sector
+        and zlib.crc32(mine[:16] + bytes(4) + mine[20:length]) == check
+        and struct.unpack_from("<QQ", mine, 24) == (disk["size"] // sector - 1, 1)
+    )
+    if target == disk["size"] and recorded and area != backup:
+        raise RecoveryError("The backup partition table differs from the recorded one.")
+    mbr = bytearray(head[:sector])
+    struct.pack_into("<I", mbr, 458, min(end, 0xFFFFFFFF))
+    return (
+        bytes(mbr) + gpt_crc(primary) + tail + head[2 * sector :],
+        area,
+        (end - sectors) * sector,
+    )
+
+
+def gpt_single(disk, part, target):
+    """Protective MBR, GPT and backup GPT of a disk that holds only part, at 1 MiB."""
+    sector = disk["sector_size"]
+    sectors = 16384 // sector
+    end = target // sector - 1
+    first = MIB // sector
+    entry = (
+        uuid.UUID(part["type"]).bytes_le
+        + uuid.UUID(part["id"]).bytes_le
+        + struct.pack(
+            "<QQQ", first, first + part["length"] // sector - 1, part["attributes"]
+        )
+        + part["name"].encode("utf-16-le")[:72].ljust(72, b"\0")
+    )
+    entries = entry.ljust(16384, b"\0")
+    header = struct.pack(
+        "<8sIIIIQQQQ16sQIII",
+        b"EFI PART",
+        0x10000,
+        92,
+        0,
+        0,
+        1,
+        end,
+        2 + sectors,
+        end - sectors - 1,
+        uuid.UUID(disk["guid"]).bytes_le,
+        2,
+        128,
+        128,
+        zlib.crc32(entries),
+    )
+    mbr = bytearray(sector)
+    struct.pack_into(
+        "<B3sB3sII", mbr, 446, 0, b"\0\2\0", 0xEE, b"\xff" * 3, 1, min(end, 0xFFFFFFFF)
+    )
+    mbr[510:512] = b"\x55\xaa"
+    pad = bytes(sector - 92)
+    return [
+        (0, bytes(mbr) + gpt_crc(header) + pad + entries),
+        ((end - sectors) * sector, entries + gpt_backup(header, end, sectors) + pad),
+    ]
+
+
+def write_at(fd, data, offset):
+    if os.pwrite(fd, data, offset) != len(data):
+        raise RecoveryError("Short write while restoring the disk")
+
+
+def write_member(transfer, tar, member, fd, start, parts, sector):
+    """Write a member's data from start; a gap piece is zeroed, not written.
+    Returns the SHA-256 of every written piece that is not a whole block."""
+    source = tar.extractfile(member)
+    partial = {}
+    for k, n, index in pieces(member.offset_data, member.size):
+        # a stream that ends inside the member raises tarfile.ReadError here
+        data = source.read(n)
+        if gap_piece(parts, index, start + k, n, sector):
+            transfer.keepalive(parts)
+            zero_out(fd, start + k, n)
+            continue
+        write_at(fd, data, start + k)
+        if n != NATIVE_CHUNK:
+            partial[start + k] = hashlib.sha256(data).digest()
+    return partial
+
+
+def read_back(transfer, fd, parts, written, sector):
+    """Every written piece against its id or hash, and up to 64 zeroed gap pieces
+    spread over the gaps, as zeros."""
+
+    def walk():
+        for start, offset, size, partial in written:
+            for k, n, index in pieces(offset, size):
+                yield start + k, n, index, partial
+
+    total = sum(gap_piece(parts, index, at, n, sector) for at, n, index, _ in walk())
+    sample = min(total, 64)
+    chosen = {j * total // sample for j in range(sample)}
+    seen = 0
+    for at, n, index, partial in walk():
+        transfer.keepalive(parts)
+        if gap_piece(parts, index, at, n, sector):
+            if seen in chosen and any(os.pread(fd, n, at)):
+                return False
+            seen += 1
+        elif hashlib.sha256(os.pread(fd, n, at)).digest() != (
+            partial.get(at) or part_id(parts, index)
+        ):
+            return False
+    return True
+
+
+def vss_stream(transfer, manifest, parts, fd, geometry, volume):
+    """Walk a Windows point and write the target; returns the written members and
+    the first two sectors, which the caller writes last."""
+    native, target = manifest["native"], geometry["raw_size"]
+    reader = BlockReader(transfer, manifest["raw_size"], parts)
+    seen, written, gpt, wanted = {}, [], {}, {}
+    order, report, first = [".ulrmm/layout.json"], None, None
+
+    def unexpected(name):
+        raise RecoveryError(f"The point holds an unexpected member {name[:300]}.")
+
+    with tarfile.open(
+        fileobj=reader, mode="r|", encoding="utf-8", errors="surrogateescape"
+    ) as tar:
+        while (member := tar.next()) is not None:
+            tar.members.clear()
+            name = member.name
+            if (
+                len(seen) == len(order)
+                or name != order[len(seen)]
+                or member.type not in REGULAR
+            ):
+                unexpected(name)
+            seen[name] = (member.offset_data, member.size)
+            kind, _, rest = name.partition("/")
+            if name == ".ulrmm/layout.json":
+                if member.size > MIB:
+                    raise RecoveryError("The point layout is invalid: it is too large.")
+                layout, system = vss_layout(tar.extractfile(member).read(), native)
+                disks = {disk["key"]: disk for disk in layout["disks"]}
+                members = {
+                    p["member"]: (disk, p)
+                    for disk in layout["disks"]
+                    for p in disk["partitions"]
+                    if p["member"]
+                }
+                # per disk, the system disk first: head, backup GPT, partitions
+                others = sorted(set(disks) - {system["key"]})
+                for key in (system["key"], *others):
+                    order += [f"d/{key}/head.raw", f"d/{key}/gpt-backup.raw"]
+                    order += [
+                        p["member"]
+                        for p in sorted(
+                            disks[key]["partitions"], key=lambda p: p["offset"]
+                        )
+                        if p["member"]
+                    ]
+                order += [".ulrmm/filecheck.json", ".ulrmm/report.json"]
+                if not volume:
+                    wanted = {
+                        p["member"]: p["offset"]
+                        for p in system["partitions"]
+                        if p["member"]
+                    }
+                    continue
+                disk, part = next(
+                    (
+                        (disk, p)
+                        for disk, p in members.values()
+                        if not disk["system"] and p["mount"] == volume
+                    ),
+                    (None, None),
+                )
+                if part is None:
+                    raise RecoveryError(
+                        f"This point holds no backed-up volume {volume} "
+                        "on another disk."
+                    )
+                sector = disk["sector_size"]
+                if sector != geometry["sector_size"]:
+                    raise RecoveryError(
+                        "Restore target sector size differs from the source."
+                    )
+                if target < MIB + part["length"] + 16384 + sector:
+                    raise RecoveryError(
+                        f"The target disk is too small for volume {volume}."
+                    )
+                (_, head), (at, area) = gpt_single(disk, part, target)
+                write_at(fd, head[2 * sector :], 2 * sector)
+                write_at(fd, area, at)
+                first = head[: 2 * sector]
+                wanted = {part["member"]: MIB}
+            elif kind == "d":
+                key, item = rest.split("/")
+                disk = disks[key]
+                sector, table = disk["sector_size"], disk["gpt"]
+                entries = -(-table["entries"] * table["entry_size"] // sector)
+                if member.size != (
+                    MIB if item == "head.raw" else (1 + entries) * sector
+                ):
+                    unexpected(name)
+                if volume or key != system["key"]:
+                    continue
+                gpt[item] = tar.extractfile(member).read()
+                if len(gpt) < 2:
+                    continue
+                head, area, at = gpt_restore(
+                    system, gpt["head.raw"], gpt["gpt-backup.raw"], target
+                )
+                # MBR and primary header last: a half-written disk shows no table
+                write_at(fd, head[2 * sector :], 2 * sector)
+                write_at(fd, area, at)
+                first = head[: 2 * sector]
+                # the MSR holds no data and is not in the point
+                for p in system["partitions"]:
+                    if not p["member"]:
+                        zero_out(fd, p["offset"], p["length"])
+            elif kind == "p":
+                disk, part = members[name]
+                if member.size != part["length"]:
+                    unexpected(name)
+                if name not in wanted:
+                    reader.skip = (member.offset_data, member.offset_data + member.size)
+                    continue
+                start = wanted[name]
+                partial = write_member(
+                    transfer, tar, member, fd, start, parts, disk["sector_size"]
+                )
+                written.append((start, member.offset_data, member.size, partial))
+            elif member.size > (256 << 10 if rest == "report.json" else MIB):
+                unexpected(name)
+            elif rest == "report.json":
+                report = tar.extractfile(member).read()
+    if len(seen) < len(order):
+        raise RecoveryError(f"The point stream lacks {order[len(seen)]}.")
+    try:
+        report = json.loads(report)
+        listed = {(m["name"], m["offset"], m["size"]) for m in report["members"]}
+        ok = report["format"] == 1 and len(report["members"]) <= 1040
+    except (ValueError, KeyError, TypeError) as exc:
+        raise RecoveryError("The report of this point is invalid.") from exc
+    del seen[".ulrmm/report.json"]
+    if not ok or listed != {(n, *at) for n, at in seen.items()}:
+        raise RecoveryError("The report of this point does not match its stream.")
+    return written, first
+
+
+def restore_windows(transfer, manifest, args, host, verify, confirm):
+    """Restore a Windows point: its system disk, or the grant's volume as the only
+    partition of a blank disk."""
+    native, raw_size = manifest["native"], manifest["raw_size"]
+    volume = manifest.get("volume") or ""
+    if (
+        native["method"] != VSS_METHOD
+        or manifest["compression"] != "none"
+        or type(raw_size) is not int
+        or raw_size <= 0
+        or not re.fullmatch("[a-f0-9]{64}", str(manifest["raw_sha256"]))
+    ):
+        raise RecoveryError("The selected point is not a Windows volume backup")
+    target = native
+    if volume:
+        # the server's summary of the layout; the stream's layout is checked again
+        found = [
+            (disk, p)
+            for disk in (native.get("layout_summary") or {}).get("disks", [])
+            if not disk["system"]
+            for p in disk["partitions"]
+            if p["imaged"] and p["mount"] == volume
+        ]
+        if not found:
+            raise RecoveryError(
+                f"This point holds no backed-up volume {volume} on another disk."
+            )
+        disk, part = found[0]
+        target = {"sector_size": disk["sector_size"], "min_target_size": 0}
+        minimum = MIB + part["length"] + 16384 + disk["sector_size"]
+    elif host["boot_mode"] != "uefi":
+        raise RecoveryError("Boot the recovery media in UEFI mode.")
+    parts = part_list(transfer, manifest)
+    device, geometry = blank_target(verify, args.disk_id, target)
+    if volume and geometry["raw_size"] < minimum:
+        raise RecoveryError(f"The target disk is too small for volume {volume}.")
+    if not confirm():
+        raise RecoveryError("Restore confirmation does not match")
+    current = json.loads(transfer.request("GET"))
+    if (
+        any(current[field] != manifest[field] for field in APPROVED)
+        or (current.get("volume") or "") != volume
+    ):
+        raise RecoveryError("Restore approval changed during verification")
+    if blank_target(verify, args.disk_id, target) != (device, geometry):
+        raise RecoveryError("Selected disk changed while opening it")
+    try:
+        with verify(args.disk_id, writable=True) as (disk, opened):
+            if opened != geometry:
+                raise RecoveryError("Selected disk changed while opening it")
+            fd = disk.fileno()
+            written, first = vss_stream(
+                transfer, manifest, parts, fd, geometry, volume
+            )
+            os.fsync(fd)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            if not read_back(transfer, fd, parts, written, geometry["sector_size"]):
+                raise RecoveryError("Restored disk failed read-back verification.")
+            write_at(fd, first, 0)
+            os.fsync(fd)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            if os.pread(fd, len(first), 0) != first:
+                raise RecoveryError("Restored disk failed read-back verification.")
+            # the written disk does not depend on the kernel's view of it
+            with contextlib.suppress(OSError):
+                reread(fd)
+    except ImageIntegrityError as exc:
+        with contextlib.suppress(RecoveryError, OSError, http.client.HTTPException):
+            transfer.request("POST", "integrity-failed/", {})
+        raise RecoveryError(
+            "Restore stopped: the point failed its integrity check."
+        ) from exc
+    except tarfile.TarError as exc:
+        raise RecoveryError(f"The point stream is not a valid backup: {exc}") from exc
+    try:
+        transfer.request("POST", "complete/", {"raw_sha256": manifest["raw_sha256"]})
+    except (RecoveryError, OSError, http.client.HTTPException) as exc:
+        raise RecoveryError(
+            f"The disk was restored, but ULRMM could not record completion. {exc}"
+        ) from exc
+    if volume:
+        return f"Volume {volume} was restored to {device} as its only partition."
+    return (
+        "Restore completed. Keep the original disk detached: "
+        "the restored disk carries the same disk and partition GUIDs."
+    )
+
+
+def restorer(manifest):
+    """The restore of a transfer's point by its method."""
+    method = (manifest.get("native") or {}).get("method")
+    return {FILES_METHOD: restore_files, VSS_METHOD: restore_windows}.get(
+        method, restore
+    )
 
 
 def poll_capture(args, token):
@@ -1550,13 +2357,15 @@ def main():
             capture(transfer, manifest, disk, geometry | host)
         print("Upload accepted. Check image verification in ULRMM.")
     elif manifest["direction"] == "restore" and not args.poll_url:
-        files = (manifest.get("native") or {}).get("method") == FILES_METHOD
-        if not files and not args.staging_dir:
+        method = restorer(manifest)
+        if method is restore and not args.staging_dir:
             raise RecoveryError(
                 "Restore requires --staging-dir on a separate filesystem"
             )
         phrase = f"RESTORE {transfer_id} {args.disk_id}"
-        action = "Partition and write blank disk" if files else "Overwrite disk"
+        action = (
+            "Overwrite disk" if method is restore else "Partition and write blank disk"
+        )
 
         def confirm():
             with open("/dev/tty", "w") as terminal:
@@ -1568,10 +2377,15 @@ def main():
             with open("/dev/tty") as confirmation:
                 return confirmation.readline(4096).rstrip("\n") == phrase
 
-        if files:
+        if method is restore_windows:
+            print(restore_windows(transfer, manifest, args, host, open_disk, confirm))
+        elif method is restore_files:
             restore_files(transfer, manifest, args, host, open_disk, confirm)
+            board = manifest["native"].get("boot_mode") == "firmware"
             print(
-                "Restore completed. Keep the original disk detached: "
+                "Restore completed. "
+                + ("Put the disk into the same board. " if board else "")
+                + "Keep the original disk detached: "
                 "the restored disk carries the same UUIDs."
             )
         else:

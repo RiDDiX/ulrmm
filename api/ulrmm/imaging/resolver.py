@@ -64,6 +64,8 @@ DEFAULTS = {
     "keep_awake": True,
     "priority": "background",
     "smart": "warn",
+    "exclude_paging_files": True,
+    "vss_writer_failure": "warn",
     "rpo_hours": 0,
     "alert_failures": 3,
 }

@@ -22,6 +22,7 @@ from . import resolver
 from .models import (
     LINUX_FILES_METHOD,
     SELECTABLE_KINDS,
+    WINDOWS_VSS_METHOD,
     BackupPolicy,
     DeviceBackupState,
     PolicyScope,
@@ -192,7 +193,7 @@ def hook_rights(request, old, new):
 
 def _warning(agent, selectors):
     native = capability(agent).get("native") or {}
-    if native.get("method") != LINUX_FILES_METHOD:
+    if native.get("method") not in (LINUX_FILES_METHOD, WINDOWS_VSS_METHOD):
         return None
     kinds = {v["mount"]: v["kind"] for v in native.get("volumes", [])}
     unmatched = [s for s in selectors if s not in kinds]

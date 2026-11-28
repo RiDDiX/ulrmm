@@ -28,13 +28,16 @@ WINDOWS_METHOD = "windows-wbadmin-tar-v1"
 LINUX_OFFLINE_METHOD = "linux-offline-disk-v1"
 LINUX_FILES_METHOD = "linux-files-v1"
 MACOS_METHOD = "macos-timemachine-disk-v1"
+WINDOWS_VSS_METHOD = "windows-vss-volumes-v1"
 METHODS = {
-    "windows": {WINDOWS_METHOD},
+    "windows": {WINDOWS_METHOD, WINDOWS_VSS_METHOD},
     "linux": {LINUX_OFFLINE_METHOD, LINUX_FILES_METHOD},
     "darwin": {MACOS_METHOD},
 }
-# wbadmin and the files method: stream length is not the disk size
-STREAM_METHODS = {WINDOWS_METHOD, LINUX_FILES_METHOD}
+# wbadmin and the volume methods: stream length is not the disk size
+STREAM_METHODS = {WINDOWS_METHOD, LINUX_FILES_METHOD, WINDOWS_VSS_METHOD}
+# all-zero blocks are not sent: part indices may skip
+SPARSE_METHODS = {WINDOWS_VSS_METHOD}
 VOLUME_KINDS = ("system", "extra", "network", "unsupported", "unmounted")
 SELECTABLE_KINDS = ("extra", "unmounted")
 
@@ -218,6 +221,7 @@ class Image(models.Model):
     )
     snapshot_at = models.DateTimeField(null=True)
     protected = models.BooleanField(default=False)
+    sealed_parts = models.PositiveIntegerField(null=True)
 
     class Meta:
         constraints = [
@@ -265,6 +269,8 @@ class Transfer(models.Model):
     policy = models.ForeignKey("BackupPolicy", null=True, on_delete=models.SET_NULL)
     config_version = models.PositiveIntegerField(null=True)
     run = models.ForeignKey("BackupRun", null=True, on_delete=models.SET_NULL)
+    # the database default keeps inserts of older code and migrations working
+    volume = models.CharField(max_length=2, blank=True, default="", db_default="")
 
 
 class NativeInventory(models.Model):
@@ -466,6 +472,8 @@ class ImageBlock(models.Model):
     digest = models.CharField(max_length=64)
     size = models.PositiveIntegerField()
     stored_size = models.PositiveIntegerField()
+    # empty: the compression of the image that stored it
+    codec = models.CharField(max_length=4, blank=True, default="", db_default="")
 
     class Meta:
         constraints = [

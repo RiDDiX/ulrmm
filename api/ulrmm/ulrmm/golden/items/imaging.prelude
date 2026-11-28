@@ -58,3 +58,102 @@ for days in (1, 2, 9):
                          destination=profile.destination, target=profile.target, client=nordwind,
                          network_mode="internet", compression="gzip", compression_level=6,
                          native={"method": "windows-wbadmin-tar-v1"})
+
+# --- one protocol-2 Windows device on the VSS method, wbadmin not ready, with one sealed sparse point
+import hashlib
+import uuid
+import zstandard
+from accounts.models import User
+from imaging.blocks import BLOCK, _namespace, seal_hasher
+from imaging.models import ImageBlock, ImagePart, Transfer
+from imaging.views import _token_digest
+from rest_framework.authtoken.models import Token
+
+fs = Agent.objects.get(hostname="NW-FS01")
+disk = "6f1d2c3b-4a59-4e8d-9c7b-1a2b3c4d5e6f"
+vss = {"method": "windows-vss-volumes-v1", "ready": True,
+       "scope": "The Windows system disk with all its partitions and the selected volumes, read from one VSS snapshot.",
+       "recovery": "Boot the ULRMM recovery media and restore the system disk to a blank disk with the same sector size and at least the shown size.",
+       "reason": "The Windows UEFI layout passed preflight; volumes are read from a VSS snapshot.",
+       "encryption": "unencrypted", "source_id": disk, "device_uuid": "3f0c9a52-7d1e-4b6a-9c2f-5e8d7a6b4c3d",
+       "boot_mode": "uefi", "size": 68719476736, "sector_size": 512, "min_target_size": 68718444544,
+       "volumes": [
+           {"id": "\\\\?\\Volume{a1b2c3d4-0000-4000-8000-000000000003}\\", "mount": "C:", "fs": "NTFS", "kind": "system",
+            "disk": disk, "size": 67268130304, "used": 21474836480, "consistency": "vss-snapshot", "reason": ""},
+           {"id": "\\\\?\\Volume{a1b2c3d4-0000-4000-8000-000000000001}\\", "mount": "", "fs": "FAT32", "kind": "system",
+            "disk": disk, "size": 209715200, "used": 33554432, "consistency": "vss-snapshot", "reason": ""},
+           {"id": "\\\\?\\Volume{a1b2c3d4-0000-4000-8000-000000000009}\\", "mount": "D:", "fs": "NTFS", "kind": "extra",
+            "disk": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", "size": 107374182400, "used": 1073741824,
+            "consistency": "vss-snapshot", "reason": ""},
+           {"id": "\\\\?\\Volume{a1b2c3d4-0000-4000-8000-00000000000b}\\", "mount": "E:", "fs": "NTFS", "kind": "unsupported",
+            "disk": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", "size": 1073741824, "used": 0, "consistency": "",
+            "reason": "BitLocker protects E:. Backups of BitLocker volumes need backup encryption, which follows in a later release. Fully decrypt the volume to back it up."}]}
+wbadmin = {"method": "windows-wbadmin-tar-v1", "ready": False, "scope": "Critical volumes", "recovery": "WinRE",
+           "reason": "Windows Server Backup needs a dedicated staging volume.", "encryption": "unencrypted source",
+           "source_id": disk, "device_uuid": vss["device_uuid"], "boot_mode": "uefi", "size": vss["size"],
+           "sector_size": 512, "volumes": [], "min_target_size": 0}
+
+
+def check(check_id, state="ok", blocking=True, detail=""):
+    return {"id": check_id, "state": state, "blocking": blocking, "detail": detail, "fix": "", "fix_argv": [],
+            "fixed_at": None, "observed_at": 1760767200000}
+
+
+NativeInventory.objects.update_or_create(agent=fs, defaults={"capability": vss})
+windows = BackupPolicy.objects.create(name="Windows volumes", scope="assigned",
+                                      config={"exclude_paging_files": False, "vss_writer_failure": "fail"})
+Profile.objects.filter(agent=fs).update(policy=windows)
+resolver.resolve_now([fs.pk], cause="enrol")
+state = DeviceBackupState.objects.get(agent=fs)
+DeviceBackupState.objects.filter(pk=state.pk).update(
+    protocol=2, sealed=True, ready=True, acked_version=state.config_version, acked_hash=state.config_hash,
+    ack_status="applied", acked_at=timezone.now(), pending_since=None, capabilities=[vss, wbadmin],
+    checks=[check("method.windows-vss-volumes-v1"),
+            check("method.windows-wbadmin-tar-v1", "missing", False, wbadmin["reason"]),
+            check("win.vss_service"), check("win.swprv_service"), check("win.native_arch"), check("win.os_family"),
+            check("win.bitlocker"), check("win.shadow_storage", blocking=False),
+            check("win.boot_drivers", "manual", False,
+                  "Boot-start of storahci and stornvme is changed after a lab proof; nothing was changed.")],
+    checks_at=timezone.now())
+user = User.objects.create(username=fs.agent_id, agent=fs)
+print("PARITY_VAR vss_agent_token", Token.objects.create(user=user).key)
+
+# three stored blocks at 0, 2 and 4 of a 4-block stream with a short end; 1 and 3 are gaps
+fs_profile = Profile.objects.get(agent=fs)
+point = Image.objects.create(
+    id=uuid.UUID("7d3e9b1c-2a4f-4c6d-8e0f-1a2b3c4d5e6f"), agent=fs, status="verified", verified_at=timezone.now(),
+    snapshot_at=timezone.now(), reason="", destination=fs_profile.destination, target=fs_profile.target,
+    client=fs.site.client, network_mode="internet", compression="zstd", compression_level=3,
+    raw_size=4 * BLOCK + 4096, sealed_parts=3,
+    native={**vss, "storage_encryption": "No application-layer encryption. Encryption of this backup volume is unconfirmed.",
+            "include": [v["id"] for v in vss["volumes"][:3]], "missing": [], "stream_limit": 68719476736 + 107374182400,
+            "file_check_seed": "00112233445566778899aabbccddeeff",
+            "members": {"layout": {"offset": 512, "size": 3100}, "filecheck": {"offset": 4 * BLOCK + 512, "size": 1800},
+                        "report": {"offset": 4 * BLOCK + 2560, "size": 1400}},
+            "file_check": {"files": 32, "eligible": 1234},
+            "layout_summary": {"firmware": "uefi", "disks": [
+                {"guid": disk, "system": True, "style": "gpt", "size": 68719476736, "sector_size": 512, "partitions": [
+                    {"number": 1, "role": "esp", "fs": "FAT32", "mount": "", "length": 209715200, "imaged": True},
+                    {"number": 2, "role": "msr", "fs": "", "mount": "", "length": 134217728, "imaged": False},
+                    {"number": 3, "role": "windows", "fs": "NTFS", "mount": "C:", "length": 67268130304, "imaged": True},
+                    {"number": 4, "role": "recovery", "fs": "NTFS", "mount": "", "length": 1073741824, "imaged": True}]},
+                {"guid": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", "system": False, "style": "gpt", "size": 214748364800,
+                 "sector_size": 512, "partitions": [
+                     {"number": 1, "role": "msr", "fs": "", "mount": "", "length": 16777216, "imaged": False},
+                     {"number": 2, "role": "data", "fs": "NTFS", "mount": "D:", "length": 107374182400, "imaged": True}]}]}})
+seal = seal_hasher(point.raw_size, 3)
+stored = 0
+for index, raw in ((0, b"\x01" * BLOCK), (2, b"\x02" * BLOCK), (4, b"\x04" * 4096)):
+    frame = zstandard.ZstdCompressor(level=3).compress(raw)
+    block = ImageBlock.objects.create(namespace=_namespace(point), destination=point.destination,
+                                      digest=hashlib.sha256(raw).hexdigest(), size=len(raw), stored_size=len(frame),
+                                      codec="zstd")
+    ImagePart.objects.create(image=point, index=index, block=block)
+    seal.update(index.to_bytes(8, "big") + hashlib.sha256(raw).digest())
+    stored += len(frame)
+Image.objects.filter(pk=point.pk).update(size=stored, sha256=seal.hexdigest(), raw_sha256=seal.hexdigest())
+Transfer.objects.create(
+    id=uuid.UUID("5c4b3a29-1807-4f6e-9d5c-4b3a29180706"), image=point, direction="restore", target=fs,
+    user=User.objects.get(username="admin"), device_uuid=vss["device_uuid"], disk_id="nvme-Golden_Target_0001",
+    token_digest=_token_digest("golden-restore-grant-of-the-sparse-vss-poin"),
+    expires_at=timezone.now() + dt.timedelta(hours=2), renew_until=timezone.now() + dt.timedelta(days=7))

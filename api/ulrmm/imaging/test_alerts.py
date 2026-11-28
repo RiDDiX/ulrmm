@@ -39,7 +39,7 @@ class TestBackupAlerts(RunBase):
         image.status = "verifying"
         image.save(update_fields=["status"])
         with (
-            patch("imaging.tasks.verify_point", return_value=True),
+            patch("imaging.tasks.verify_point", return_value=(True, None)),
             self.captureOnCommitCallbacks(execute=True),
         ):
             from .tasks import verify_image

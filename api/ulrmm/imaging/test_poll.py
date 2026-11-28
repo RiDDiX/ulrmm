@@ -132,6 +132,11 @@ class TestPoll(PollBase):
             (run.status, run.step, run.agent_protocol), ("running", "snapshot", 0)
         )
         self.assertEqual(Transfer.objects.get().run, run)
+        checks = {c["id"]: c for c in self.client.get(self.uri).data["checks"]}
+        self.assertEqual(
+            (checks["agent.config"]["state"], checks["agent.config"]["fix"]),
+            ("manual", "Update the agent."),
+        )
 
     def test_protocol2_claim_sealed(self):
         self.identity()
@@ -310,15 +315,23 @@ class TestPoll(PollBase):
         self.assertEqual(BackupRun.objects.get().status, "interrupted")
 
     def test_capability_list_must_name_method(self):
-        other = {**self.cap, "method": "macos-timemachine-disk-v1"}
-        r = self.worker.post(
-            self.url,
-            {"capability": self.cap, "protocol": 2, "capabilities": [other]},
-            format="json",
-            secure=True,
-        )
-        self.assertEqual(r.status_code, 400)
-        self.assertIn("The capability list must name the reported method.", str(r.data))
+        other = {**self.cap, "method": "windows-vss-volumes-v1", "ready": False}
+        foreign = {**self.cap, "method": "macos-timemachine-disk-v1"}
+        for capabilities, text in (
+            ([other], "The capability list must name the reported method."),
+            (
+                [self.cap, foreign],
+                "The capture method belongs to a different platform.",
+            ),
+        ):
+            r = self.worker.post(
+                self.url,
+                {"capability": self.cap, "protocol": 2, "capabilities": capabilities},
+                format="json",
+                secure=True,
+            )
+            self.assertEqual(r.status_code, 400)
+            self.assertIn(text, str(r.data))
 
     def test_check_on_legacy_agent_409(self):
         url = self.uri + "check/"

@@ -609,6 +609,48 @@ class LinuxFilesTests(ULRMMTestCase):
         image.refresh_from_db()
         self.assertEqual(image.status, ImageStatus.VERIFIED)
 
+    def test_device_tree_board_point_restores_through_an_x86_target(self):
+        # an arm64 board without EFI or DMI: the agent derives the device UUID
+        type(self.agent).objects.filter(pk=self.agent.pk).update(goarch="arm64")
+        self.cap = {
+            **CAP,
+            "boot_mode": "firmware",
+            "device_uuid": "2db9b862-9fc3-5bc8-88a7-88ea37941576",
+            "recovery": "Restore with x86-64 ULRMM recovery media: attach a blank disk with the same logical sector size that holds the recorded partitions to that machine, restore, and put the disk into the same board.",
+        }
+        self.assertEqual(self.report().status_code, 204)
+        self.assertTrue(capability(self.agent)["supported"])
+        image = self.point([b"A" * BLOCK, b"tail"])
+        self.assertEqual(image.native["boot_mode"], "firmware")
+        target = baker.make(
+            "agents.Agent",
+            agent_id="test-files-x86",
+            plat="linux",
+            goarch="amd64",
+            time_zone="UTC",
+        )
+        confirmation = {
+            "device_uuid": "4c4c4544-0042-3510-8051-b4c04f565432",
+            "disk_id": "nvme-Target_Disk",
+            "target_agent_id": target.agent_id,
+            "confirmed": True,
+            "raw_size": CAP["min_target_size"],
+            "sector_size": 512,
+        }
+        url = self.uri + f"images/{image.pk}/restore-access/"
+        with patch("imaging.views.stepup_denied", return_value=None):
+            grant = self.client.post(url, confirmation, format="json")
+        self.assertEqual(grant.status_code, 201, grant.data)
+        # the recovery helper reads the boot mode of the point from this manifest
+        client = APIClient(HTTP_AUTHORIZATION="Bearer " + grant.data["token"])
+        manifest = client.get(urlsplit(grant.data["url"]).path, **self.transport)
+        self.assertEqual(manifest.status_code, 200, manifest.data)
+        self.assertEqual(
+            (manifest.data["native"]["boot_mode"], manifest.data["agent_id"]),
+            ("firmware", target.agent_id),
+        )
+        self.assertEqual(manifest.data["device_uuid"], confirmation["device_uuid"])
+
     def test_recheck_queues_a_full_check_of_verified_points(self):
         image = self.point([b"old"])
         url = self.uri + f"images/{image.pk}/recheck/"

@@ -26,6 +26,7 @@ from .models import (
     LINUX_FILES_METHOD,
     LINUX_OFFLINE_METHOD,
     SELECTABLE_KINDS,
+    WINDOWS_VSS_METHOD,
     BackupPolicy,
     DeviceBackupState,
     Image,
@@ -497,7 +498,12 @@ def queue_capture(profile, username, operator=None, trigger=Trigger.MANUAL):
 
         level = effective(profile.agent)["fields"]["volumes"]["origin"]["level"]
         volumes_from_policy = level != "device"
-    if native and native["method"] == LINUX_FILES_METHOD:
+    compression = (profile.compression, profile.compression_level)
+    vss = bool(native) and native["method"] == WINDOWS_VSS_METHOD
+    if vss:
+        # the profile's gzip level does not apply: Windows points store zstd level 3
+        compression = ("none", 0) if profile.compression == "none" else ("zstd", 3)
+    if native and native["method"] in (LINUX_FILES_METHOD, WINDOWS_VSS_METHOD):
         volumes = native.get("volumes", [])
         by_mount = {v["mount"]: v for v in volumes}
         include = [v["id"] for v in volumes if v["kind"] == "system"]
@@ -508,10 +514,16 @@ def queue_capture(profile, username, operator=None, trigger=Trigger.MANUAL):
                 include.append(v["id"])
             elif not v or v["kind"] != "system":
                 missing.append(selector)
+        # the VSS stream holds the whole system disk and the selected extra volumes
         native.update(
             include=include,
             missing=missing,
-            stream_limit=sum(v["size"] for v in volumes if v["id"] in include),
+            stream_limit=(native["size"] if vss else 0)
+            + sum(
+                v["size"]
+                for v in volumes
+                if v["id"] in include and not (vss and v["kind"] == "system")
+            ),
         )
         # a policy's selectors may not exist on every device, the device's own must
         if missing and not volumes_from_policy:
@@ -552,8 +564,8 @@ def queue_capture(profile, username, operator=None, trigger=Trigger.MANUAL):
         client_id=profile.agent.site.client_id,
         trigger=trigger,
         network_mode=profile.network_mode,
-        compression=profile.compression,
-        compression_level=profile.compression_level,
+        compression=compression[0],
+        compression_level=compression[1],
     )
     audit(
         profile.agent,

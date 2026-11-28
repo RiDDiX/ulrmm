@@ -200,11 +200,13 @@ on installed servers and in the `ulrmm-api` image.
 - yarl 1.25.1: Apache-2.0
 - zipp 3.23.0: MIT
 - zopfli 0.4.3: Apache-2.0
+- zstandard 0.25.0: BSD-3-Clause
 
 Some wheels bundle native libraries under their own licenses: numpy
 (OpenBLAS BSD-3-Clause, libgfortran GPL-3.0-or-later WITH GCC-exception-3.1,
 libquadmath LGPL-2.1-or-later), Pillow (FreeType, libjpeg, libpng, libtiff,
-libwebp, HarfBuzz and others), psycopg-binary (libpq, OpenSSL and others).
+libwebp, HarfBuzz and others), psycopg-binary (libpq, OpenSSL and others),
+zstandard (the zstd library, BSD-3-Clause OR GPL-2.0-only).
 Portions of this software are copyright (c) The FreeType Project
 (https://freetype.org). All rights reserved. tldextract ships a copy of the
 Public Suffix List (MPL-2.0). uWSGI is compiled from its source package on

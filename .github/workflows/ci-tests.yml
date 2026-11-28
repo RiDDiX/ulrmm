@@ -115,7 +115,7 @@ jobs:
       - name: Run maintenance script tests
         working-directory: riddix/scripts
         run: |
-          sudo python3 -m unittest -v test_install_lib test_maint_runner test_backup_iso test_build_guard test_check_versions test_docs_site test_ulrmm_image_recovery test_ulrmm_image_recovery_files test_ulrmm_windows_image_stage test_render_settings
+          sudo python3 -m unittest -v test_install_lib test_maint_runner test_backup_iso test_build_guard test_check_versions test_docs_site test_ulrmm_image_recovery test_ulrmm_image_recovery_files test_ulrmm_image_recovery_windows test_ulrmm_windows_image_stage test_render_settings
 
       # recovery uploads bound to a real WireGuard tunnel, in its own network namespace
       - name: Run imaging network test

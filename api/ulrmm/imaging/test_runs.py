@@ -384,7 +384,7 @@ class TestRunStates(RunBase):
         image = self.claim()
         Image.objects.filter(pk=image.pk).update(status=ImageStatus.VERIFYING)
         with (
-            patch("imaging.tasks.verify_point", return_value=True),
+            patch("imaging.tasks.verify_point", return_value=(True, None)),
             self.captureOnCommitCallbacks(execute=True),
         ):
             verify_image(str(image.pk))
@@ -396,7 +396,7 @@ class TestRunStates(RunBase):
         success = state.last_success_at
         # a recheck that fails changes no run and no success time
         with (
-            patch("imaging.tasks.verify_point", return_value=False),
+            patch("imaging.tasks.verify_point", return_value=(False, None)),
             self.captureOnCommitCallbacks(execute=True),
         ):
             verify_image(str(image.pk), recheck=True)
@@ -617,11 +617,17 @@ class TestRunReview(RunBase):
         )
 
     def test_cancel_keeps_the_stale_clock_and_ends_a_stale_run(self):
+        from .models import DeviceBackupState
+
         image = self.claim()
         self.poll(protocol=2)
         old = timezone.now() - timedelta(minutes=50)
         runs = BackupRun.objects.filter(pk=self.run.pk)
         runs.update(agent_protocol=2, updated_at=old)
+        # the agent has not polled since the run's last report
+        DeviceBackupState.objects.filter(agent=self.agent).update(
+            last_poll_at=old - timedelta(minutes=1)
+        )
         self.agent.last_seen = timezone.now()
         self.agent.save(update_fields=["last_seen"])
         with patch("agents.models.Agent.nats_cmd", new_callable=AsyncMock):
@@ -634,6 +640,37 @@ class TestRunReview(RunBase):
         self.assertEqual(
             (image.status, image.reason), ("failed", "Backup cancelled by john.")
         )
+
+    def online(self):
+        self.agent.last_seen = timezone.now()
+        self.agent.save(update_fields=["last_seen"])
+
+    def test_cancel_ends_at_the_next_poll(self):
+        image = self.claim_sealed()
+        self.online()
+        with patch("agents.models.Agent.nats_cmd", new_callable=AsyncMock):
+            self.assertEqual(self.cancel().data["status"], "running")
+        # the agent that polls holds no run, so the cancel takes effect here
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.poll(protocol=2, seal=True).status_code, 204)
+        self.assertEqual(BackupRun.objects.get(pk=self.run.pk).status, "cancelled")
+        image.refresh_from_db()
+        self.assertEqual(
+            (image.status, image.reason), ("failed", "Backup cancelled by john.")
+        )
+
+    def test_cancel_of_a_run_the_agent_no_longer_holds(self):
+        image = self.claim_sealed()
+        self.online()
+        # a restarted agent's poll keeps a resumable run open
+        self.assertEqual(self.poll(protocol=2, seal=True).status_code, 204)
+        self.assertEqual(BackupRun.objects.get(pk=self.run.pk).status, "running")
+        with patch("agents.models.Agent.nats_cmd", new_callable=AsyncMock) as nats:
+            r = self.cancel()
+        self.assertEqual((r.status_code, r.data["status"]), (200, "cancelled"))
+        nats.assert_not_awaited()
+        image.refresh_from_db()
+        self.assertEqual((image.status, image.reason), ("failed", "Capture discarded."))
 
     def test_ended_runs_per_point_are_bounded(self):
         image = self.queue()
@@ -829,7 +866,7 @@ class TestReviewGaps(RunBase):
         image = self.claim()
         Image.objects.filter(pk=image.pk).update(status=ImageStatus.VERIFYING)
         with (
-            patch("imaging.tasks.verify_point", return_value=True),
+            patch("imaging.tasks.verify_point", return_value=(True, None)),
             patch("imaging.tasks.prune_device") as prune,
             self.captureOnCommitCallbacks(execute=True),
         ):
@@ -841,7 +878,7 @@ class TestReviewGaps(RunBase):
         Image.objects.filter(pk=image.pk).update(status=ImageStatus.VERIFYING)
         deferred = BackupRun.objects.create(image=image, trigger="manual")
         with (
-            patch("imaging.tasks.verify_point", return_value=True),
+            patch("imaging.tasks.verify_point", return_value=(True, None)),
             self.captureOnCommitCallbacks(execute=True),
         ):
             verify_image(str(image.pk))

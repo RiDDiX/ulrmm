@@ -56,6 +56,8 @@ weasyprint==70.0
 # iso image building and pe section parsing
 pycdlib==1.22.0
 ocxsect==0.1.5
+# zstd blocks of windows backup points
+zstandard==0.25.0
 # generic helpers pulled in directly
 packaging==25.0
 psutil==7.2.2

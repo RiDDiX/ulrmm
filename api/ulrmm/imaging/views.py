@@ -49,6 +49,7 @@ from .models import (
     RECEIVING_REASON,
     SELECTABLE_KINDS,
     WINDOWS_METHOD,
+    WINDOWS_VSS_METHOD,
     Authority,
     BackupPolicy,
     BackupRun,
@@ -131,6 +132,7 @@ RENEW_LIMIT = timedelta(days=7)
 STORED = Q(offset__gt=0) | Q(status__in=(ImageStatus.VERIFYING, ImageStatus.VERIFIED))
 REPLACED = "The store that held this point was replaced in Global Settings."
 DISCARDABLE = (ImageStatus.WAITING, ImageStatus.UPLOADING, ImageStatus.FAILED)
+NO_VOLUME = "Choose a backed-up volume of another disk."
 
 
 class ImageBusy(APIException):
@@ -1171,6 +1173,31 @@ def access(request, agent_id, image_id, direction):
                 "The selected target has no compatible recovery workflow."
             )
         method = (image.native or {}).get("method")
+        volume = confirmation.get("volume", "")
+        if volume:
+            # one backed-up volume of another disk, written as the target's only partition
+            disk, part = next(
+                (
+                    (d, p)
+                    for d in ((image.native or {}).get("layout_summary") or {}).get(
+                        "disks", []
+                    )
+                    if not d["system"]
+                    for p in d["partitions"]
+                    if p["imaged"] and p["mount"] == volume
+                ),
+                (None, None),
+            )
+            if part is None:
+                raise ValidationError({"volume": [NO_VOLUME]})
+            minimum = part["length"] + 2 * 1024**2
+            if (
+                confirmation.get("raw_size", 0) < minimum
+                or confirmation.get("sector_size") != disk["sector_size"]
+            ):
+                raise ValidationError(
+                    f"The target disk must hold at least {minimum} bytes and use the sector size of the volume's disk."
+                )
         # Windows Recovery recreates the source partitions on the target.
         if method == WINDOWS_METHOD and (
             confirmation.get("raw_size", 0) < image.native["size"]
@@ -1180,9 +1207,13 @@ def access(request, agent_id, image_id, direction):
                 "The target disk must be at least as large as the source disk and use its sector size."
             )
         # The recovery helper recreates the recorded partitions on the target.
-        if method == LINUX_FILES_METHOD and (
-            confirmation.get("raw_size", 0) < image.native["min_target_size"]
-            or confirmation.get("sector_size") != image.native["sector_size"]
+        if (
+            method in (LINUX_FILES_METHOD, WINDOWS_VSS_METHOD)
+            and not volume
+            and (
+                confirmation.get("raw_size", 0) < image.native["min_target_size"]
+                or confirmation.get("sector_size") != image.native["sector_size"]
+            )
         ):
             raise ValidationError(
                 "The target disk must be at least as large as the recorded partitions and use the source sector size."
@@ -1194,7 +1225,7 @@ def access(request, agent_id, image_id, direction):
         # The files restore writes before the whole stream is checked.
         # shortcut: one fstat per block, a point with a million blocks makes
         # this request slow; batch the lookups when such points are common.
-        if method == LINUX_FILES_METHOD:
+        if method in (LINUX_FILES_METHOD, WINDOWS_VSS_METHOD):
             try:
                 for part in image.parts.select_related("block").iterator(
                     chunk_size=256
@@ -1249,11 +1280,13 @@ def access(request, agent_id, image_id, direction):
         token_digest=_token_digest(secret),
         expires_at=now + timedelta(hours=6 if direction == CAPTURE else 2),
         renew_until=now + RENEW_LIMIT,
+        volume=confirmation.get("volume", ""),
     )
     audit(
         agent,
         request.user.username,
-        f"Client imaging {direction} access granted for image {image.id}, target {selected.agent_id}, transfer {grant.id}.",
+        f"Client imaging {direction} access granted for image {image.id}, target {selected.agent_id}, transfer {grant.id}"
+        + (f", volume {grant.volume}." if grant.volume else "."),
     )
     return _grant_response(grant, secret, status=201)
 
@@ -1321,7 +1354,11 @@ def run_cancel(request, agent_id, run_id):
     if image.status == ImageStatus.VERIFYING:
         return _problem("The backup is sealed and being verified.", 409)
     _, state = resolver.rows(agent)
-    online = state.protocol and agent.is_online and run.status in OPEN_RUNS
+    # a protocol-2 agent that polled after the run's last report no longer holds it
+    held = run.agent_protocol != 2 or not (
+        state.last_poll_at and state.last_poll_at > run.updated_at
+    )
+    online = state.protocol and agent.is_online and run.status in OPEN_RUNS and held
     if not online and image.status not in DISCARDABLE:
         return _problem(
             "Only pending, interrupted or failed captures can be discarded.", 409
@@ -1626,13 +1663,15 @@ def transfer(request, transfer_id, operation=""):
     if metadata:
         return _transfer_metadata(grant, image)
     response = _operate(request, grant, image, operation)
-    if operation in ("data", "part", "parts") and response.status_code in (200, 204):
+    renewing = operation in ("data", "part", "parts", "parts/list")
+    if renewing and response.status_code in (200, 204):
         window = timedelta(hours=1)
         total = image.raw_size if image.native else image.size
         # After the last chunk the client still writes and reads back the disk
         # before it reports completion.
         if (
             grant.direction == RECOVERY
+            and operation == "data"
             and _offset(request) + len(response.content) >= total
         ):
             window = timedelta(hours=24)
@@ -1641,6 +1680,16 @@ def transfer(request, transfer_id, operation=""):
 
 
 def _operate(request, grant, image, operation):
+    if operation == "parts/list":
+        if (
+            request.method == "GET"
+            and grant.direction == RECOVERY
+            and image.native
+            and image.status == ImageStatus.VERIFIED
+            and not grant.completed_at
+        ):
+            return blocks.part_list(request, image)
+        return _problem("This operation is unavailable for this transfer.", 409)
     if grant.direction == CAPTURE:
         if image.native:
             return blocks.capture(request, image, operation)
@@ -1691,6 +1740,7 @@ def _transfer_metadata(grant, image):
         agent_id=grant.target.agent_id,
         direction=grant.direction,
         completed_at=grant.completed_at,
+        volume=grant.volume,
     )
     response = Response(data)
     response["Cache-Control"] = "no-store"

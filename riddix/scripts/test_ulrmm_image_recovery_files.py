@@ -127,6 +127,179 @@ FSTAB = (
 )
 
 
+LINUX = "0fc63daf-8483-4772-8e79-3d69d8477de4"
+# rock1: u-boot in SPI flash, a loader copy in the NVMe head, GPT first-lba 34
+ROCK_HEAD = bytearray(16 << 20)
+ROCK_HEAD[0:440] = b"\x11" * 440
+ROCK_HEAD[510:512] = b"\x55\xaa"
+ROCK_HEAD[512:520] = b"EFI PART"
+ROCK_HEAD[64 * 512 : 64 * 512 + 4] = b"RKNS"
+ROCK_HEAD[16384 * 512 : 16384 * 512 + 4] = b"\xd0\x0d\xfe\xed"
+ROCK_HEAD = bytes(ROCK_HEAD)
+ROCK_FSTAB = (
+    "UUID=4A1E-CFB0 /config vfat defaults,x-systemd.automount 0 2\n"
+    "UUID=4A20-2011 /boot/efi vfat defaults,x-systemd.automount 0 2\n"
+    "UUID=132943e9-493c-4393-8a92-35608dc6c145 / ext4 defaults 0 1\n"
+)
+ROCK = {
+    "format": 2,
+    "method": "linux-files-v1",
+    "arch": "aarch64",
+    "boot_mode": "firmware",
+    "model": "Radxa ROCK 5B+",
+    "device_uuid": "2db9b862-9fc3-5bc8-88a7-88ea37941576",
+    "os_id": "debian",
+    "efi_entry": None,
+    "disk": {
+        "id": "nvme-WD_Red_SN700_1000GB_23123K800123",
+        "size": 1000204886016,
+        "sector_size": 512,
+        "pttype": "gpt",
+        "ptuuid": "b969e14a-fca5-4855-b2ee-587e4c95641a",
+        "partitions": [
+            {
+                "number": 1,
+                "start": 32768,
+                "size": 32768,
+                "type": LINUX,
+                "uuid": "c50a15b9-7b80-41b2-adf9-52ed045e4871",
+                "name": "primary",
+                "attrs": "0x0",
+            },
+            {
+                "number": 2,
+                "start": 65536,
+                "size": 614400,
+                "type": LINUX,
+                "uuid": "8c64cddb-0110-4f0d-832f-b6d37ab3707f",
+                "name": "primary",
+                "attrs": "0x4",
+            },
+            {
+                "number": 3,
+                "start": 679936,
+                "size": 1952845199,
+                "type": LINUX,
+                "uuid": "570d33bd-aca3-46c3-b9ff-1cda19982722",
+                "name": "primary",
+                "attrs": "0x4",
+            },
+        ],
+    },
+    "filesystems": [
+        {
+            "key": "root",
+            "mount": "/",
+            "fs": "ext4",
+            "disk": "nvme-WD_Red_SN700_1000GB_23123K800123",
+            "partition": 3,
+            "uuid": "132943e9-493c-4393-8a92-35608dc6c145",
+            "label": "rootfs",
+            "consistency": "live",
+            "ext4": {
+                "block_size": 4096,
+                "inode_size": 256,
+                "inode_count": 61054976,
+                "features": ["has_journal", "extent", "64bit", "metadata_csum"],
+            },
+        },
+        {
+            "key": "esp",
+            "mount": "/boot/efi",
+            "fs": "vfat",
+            "disk": "nvme-WD_Red_SN700_1000GB_23123K800123",
+            "partition": 2,
+            "uuid": "4a20-2011",
+            "label": "efi",
+            "consistency": "live",
+            "vfat": {"fat_bits": 16, "volume_id": "4a202011"},
+        },
+        {
+            "key": "s-4a1e-cfb0",
+            "mount": "/config",
+            "fs": "vfat",
+            "disk": "nvme-WD_Red_SN700_1000GB_23123K800123",
+            "partition": 1,
+            "uuid": "4a1e-cfb0",
+            "label": "config",
+            "consistency": "live",
+            "vfat": {"fat_bits": 16, "volume_id": "4a1ecfb0"},
+        },
+    ],
+    "swap": [],
+    "swap_files": [],
+    "missing": [],
+    "fstab": ROCK_FSTAB,
+    "boot": {
+        "head": {"size": 16 << 20, "sha256": hashlib.sha256(ROCK_HEAD).hexdigest()},
+        "raw": [],
+        "pmbr_active": False,
+        "first_lba": 34,
+        "loader": "spi",
+    },
+}
+# a BIOS install on an MBR disk with GRUB's core.img after the MBR
+MBR = copy.deepcopy(ROCK) | {"format": 2, "arch": "x86_64", "boot_mode": "bios"}
+MBR["disk"] = {
+    "id": DISK,
+    "size": 1000204886016,
+    "sector_size": 512,
+    "pttype": "dos",
+    "ptuuid": "1a2b3c4d",
+    "partitions": [
+        {
+            "number": 1,
+            "start": 2048,
+            "size": 1933596672,
+            "type": "0x83",
+            "uuid": "1a2b3c4d-01",
+            "name": "",
+            "attrs": "0x80",
+        },
+        {
+            "number": 2,
+            "start": 1933598720,
+            "size": 16777216,
+            "type": "0x82",
+            "uuid": "1a2b3c4d-02",
+            "name": "",
+            "attrs": "0x0",
+        },
+    ],
+}
+MBR["filesystems"] = [ROCK["filesystems"][0] | {"disk": DISK, "partition": 1}]
+MBR["swap"] = [{"partition": 2, "uuid": "", "label": "", "size": 16777216 * 512}]
+MBR["model"] = ""
+MBR_HEAD = b"\x22" * (1 << 20)
+MBR["boot"] = {
+    "head": {"size": 1 << 20, "sha256": hashlib.sha256(MBR_HEAD).hexdigest()},
+    "raw": [],
+    "pmbr_active": False,
+    "first_lba": 0,
+    "loader": "",
+}
+# BIOS and GPT: GRUB's core.img in a 1 MiB BIOS boot partition without a file system
+BIOS_GPT = copy.deepcopy(LAYOUT) | {"format": 2, "boot_mode": "bios", "efi_entry": None}
+BIOS_GPT["disk"]["partitions"][0] |= {
+    "type": "21686148-6449-6e6f-744e-656564454649",
+    "size": 2048,
+    "name": "",
+}
+BIOS_GPT["filesystems"] = BIOS_GPT["filesystems"][:1]
+BIOS_GPT["swap_files"] = []
+BIOS_HEAD = b"\x44" * (1 << 20)
+CORE = b"core.img" * (1 << 17)
+BIOS_GPT["boot"] = {
+    "head": {"size": 1 << 20, "sha256": hashlib.sha256(BIOS_HEAD).hexdigest()},
+    "raw": [
+        {"partition": 1, "size": 1 << 20, "sha256": hashlib.sha256(CORE).hexdigest()}
+    ],
+    "pmbr_active": False,
+    "first_lba": 34,
+    "loader": "",
+}
+
+
 def record(key, value):
     body = b" " + key + b"=" + value + b"\n"
     size = len(body)
@@ -185,8 +358,8 @@ class Commands:
 
     writes = ("sfdisk", "blockdev", "mkfs.fat", "mkswap", "mount")
 
-    def __init__(self, device):
-        self.device = device
+    def __init__(self, device, partitions=LAYOUT["disk"]["partitions"]):
+        self.device, self.partitions = device, partitions
         self.children, self.wipefs, self.blkid, self.mke2fs = False, "", 2, 0
         self.calls = []
         self.script = None
@@ -201,7 +374,7 @@ class Commands:
                 target["children"] = [
                     {"name": f"{self.device}p{p['number']}", "partn": p["number"]}
                     | {"partuuid": p["uuid"].upper()}
-                    for p in LAYOUT["disk"]["partitions"]
+                    for p in self.partitions
                 ]
             elif self.children:
                 target["children"] = [{"name": self.device + "p1"}]
@@ -424,15 +597,17 @@ class FilesRestoreTest(unittest.TestCase):
             recovery.open_below(folder / "root", "../real/fstab", os.O_RDONLY)
 
     @contextlib.contextmanager
-    def restore(self, data, geometry=None, native=None, missing=None):
+    def restore(
+        self, data, geometry=None, native=None, missing=None, layout=LAYOUT, host=None
+    ):
         """restore_files with every tool, the disk and the restore root faked."""
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (folder / "nvme0n1").write_bytes(b"")
-        commands = Commands(os.fspath(folder / "nvme0n1"))
+        commands = Commands(os.fspath(folder / "nvme0n1"), layout["disk"]["partitions"])
         digest = block_digest(data)
         transfer = LocalTransfer(
             native={"method": recovery.FILES_METHOD, "sector_size": 512}
-            | {"min_target_size": 1000204157440}
+            | {"min_target_size": 1000204157440, "boot_mode": layout["boot_mode"]}
             | (native or {}),
             compression="none",
             size=len(data),
@@ -462,7 +637,7 @@ class FilesRestoreTest(unittest.TestCase):
                 transfer,
                 dict(transfer.manifest),
                 SimpleNamespace(disk_id=DISK),
-                {"architecture": "x86_64", "boot_mode": "uefi"},
+                host or {"architecture": "x86_64", "boot_mode": "uefi"},
                 verify,
                 confirm,
             ),
@@ -665,6 +840,276 @@ class FilesRestoreTest(unittest.TestCase):
                 for key in ("children", "wipefs", "blkid", "mke2fs"):
                     if key in case:
                         setattr(run.commands, key, case[key])
+                with self.assertRaisesRegex(recovery.RecoveryError, message):
+                    run.call()
+                self.assertEqual(run.commands.written(), [])
+                run.confirm.assert_not_called()
+                self.assertIsNone(run.transfer.completed)
+
+    def rock_point(self, head=ROCK_HEAD):
+        return point(
+            member(b".ulrmm/boot/head.bin", data=head, mode=0o600),
+            directory(b"v/root"),
+            directory(b"v/root/etc"),
+            member(b"v/root/etc/fstab", data=ROCK_FSTAB.encode()),
+            directory(b"v/esp"),
+            directory(b"v/s-4a1e-cfb0"),
+            member(b"v/s-4a1e-cfb0/config.txt", data=b"config"),
+            layout=ROCK,
+        )
+
+    def test_firmware_point_restores_on_x86_without_efi_steps(self):
+        bios = {"architecture": "x86_64", "boot_mode": "bios"}
+        output = io.StringIO()
+        with self.restore(
+            self.rock_point(), layout=ROCK, host=bios
+        ) as run, contextlib.redirect_stdout(output):
+            disk = Path(run.commands.device)
+            # what sfdisk wrote: protective MBR, GPT header and entries
+            table = b"\xee" * 17408
+            disk.write_bytes(table)
+
+            def confirm():
+                self.assertEqual(run.commands.written(), [])
+                self.assertEqual(disk.read_bytes(), table)
+                return True
+
+            run.confirm.side_effect = confirm
+            run.call()
+            device = run.commands.device
+        written = disk.read_bytes()
+        self.assertEqual(len(written), 16 << 20)
+        self.assertEqual(written[:440], ROCK_HEAD[:440])
+        self.assertEqual(written[440:17408], table[440:])
+        self.assertEqual(written[17408:], ROCK_HEAD[17408:])
+        self.assertEqual(written[64 * 512 : 64 * 512 + 4], b"RKNS")
+        self.assertEqual(
+            run.commands.script,
+            "label: gpt\nlabel-id: b969e14a-fca5-4855-b2ee-587e4c95641a\n"
+            "unit: sectors\nfirst-lba: 34\n"
+            f"{device}p1 : start=32768, size=32768, type={LINUX}, "
+            'uuid=c50a15b9-7b80-41b2-adf9-52ed045e4871, name="primary"\n'
+            f"{device}p2 : start=65536, size=614400, type={LINUX}, "
+            'uuid=8c64cddb-0110-4f0d-832f-b6d37ab3707f, name="primary", '
+            'attrs="LegacyBIOSBootable"\n'
+            f"{device}p3 : start=679936, size=1952845199, type={LINUX}, "
+            'uuid=570d33bd-aca3-46c3-b9ff-1cda19982722, name="primary", '
+            'attrs="LegacyBIOSBootable"\n',
+        )
+        calls = run.commands.calls
+        self.assertNotIn("efibootmgr", [c[0] for c in calls])
+        for call in (
+            ["mkfs.fat", "-F", "16", "-i", "4a1ecfb0", "-n", "config", f"{device}p1"],
+            ["mkfs.fat", "-F", "16", "-i", "4a202011", "-n", "efi", f"{device}p2"],
+        ):
+            self.assertIn(call, calls)
+        self.assertIn(
+            "The disk boots through its own boot loader; no firmware entry is needed.",
+            output.getvalue(),
+        )
+        self.assertFalse((run.root / "esp/EFI").exists())
+        self.assertEqual((run.root / "s-4a1e-cfb0/config.txt").read_bytes(), b"config")
+        self.assertIsNotNone(run.transfer.completed)
+
+    def test_damaged_boot_area_stops_before_any_write(self):
+        damaged = ROCK_HEAD[:-1] + b"\x01"
+        for data, message in [
+            (self.rock_point(damaged), "boot area in the point does not match"),
+            (point(directory(b"v/root"), layout=ROCK), "does not hold its boot area"),
+        ]:
+            with self.subTest(message=message), self.restore(data, layout=ROCK) as run:
+                with self.assertRaisesRegex(recovery.RecoveryError, message):
+                    run.call()
+                self.assertEqual(run.commands.written(), [])
+                run.confirm.assert_not_called()
+                self.assertEqual(Path(run.commands.device).read_bytes(), b"")
+                self.assertIsNone(run.transfer.completed)
+
+    def test_mbr_point_recreates_the_dos_table_and_keeps_it(self):
+        fstab = "UUID=132943e9-493c-4393-8a92-35608dc6c145 / ext4 defaults 0 1\n"
+        data = point(
+            member(b".ulrmm/boot/head.bin", data=MBR_HEAD, mode=0o600),
+            directory(b"v/root"),
+            directory(b"v/root/etc"),
+            member(b"v/root/etc/fstab", data=fstab.encode()),
+            layout=MBR,
+        )
+        bios = {"architecture": "x86_64", "boot_mode": "bios"}
+        # no backup table: the last partition may end at the last sector
+        end = (1933598720 + 16777216) * 512
+        size = {"geometry": {"raw_size": end}, "native": {"min_target_size": end}}
+        with self.restore(
+            data, layout=MBR, host=bios, **size
+        ) as run, contextlib.redirect_stdout(io.StringIO()):
+            disk = Path(run.commands.device)
+            disk.write_bytes(b"\xee" * 512)
+            run.call()
+            device = run.commands.device
+        self.assertEqual(
+            run.commands.script,
+            "label: dos\nlabel-id: 0x1a2b3c4d\nunit: sectors\n"
+            f"{device}p1 : start=2048, size=1933596672, type=83, bootable\n"
+            f"{device}p2 : start=1933598720, size=16777216, type=82\n",
+        )
+        written = disk.read_bytes()
+        self.assertEqual(written[:440], MBR_HEAD[:440])
+        self.assertEqual(written[440:512], b"\xee" * 72)
+        self.assertEqual(written[512:], MBR_HEAD[512:])
+        self.assertIn(["mkswap", f"{device}p2"], run.commands.calls)
+        self.assertIsNotNone(run.transfer.completed)
+        size = {"geometry": {"raw_size": end - 512}, "native": {"min_target_size": 1}}
+        with self.restore(data, layout=MBR, host=bios, **size) as run:
+            with self.assertRaisesRegex(recovery.RecoveryError, "smaller than the"):
+                run.call()
+            self.assertEqual(run.commands.written(), [])
+            run.confirm.assert_not_called()
+
+    def bios_point(self, core=CORE):
+        fstab = "UUID=0b6f3d0e-6f1c-4a51-9d0e-2b8a7c1d4e5f / ext4 defaults 0 1\n"
+        return point(
+            member(b".ulrmm/boot/head.bin", data=BIOS_HEAD, mode=0o600),
+            member(b".ulrmm/boot/part-1.bin", data=core, mode=0o600),
+            directory(b"v/root"),
+            directory(b"v/root/etc"),
+            member(b"v/root/etc/fstab", data=fstab.encode()),
+            layout=BIOS_GPT,
+        )
+
+    def test_bios_boot_partition_is_written_raw(self):
+        bios = {"architecture": "x86_64", "boot_mode": "bios"}
+        with self.restore(
+            self.bios_point(), layout=BIOS_GPT, host=bios
+        ) as run, contextlib.redirect_stdout(io.StringIO()):
+            device = run.commands.device
+            node = Path(f"{device}p1")
+            node.write_bytes(bytes(1 << 20))
+            run.call()
+        self.assertEqual(node.read_bytes(), CORE)
+        written = Path(device).read_bytes()
+        self.assertEqual(written[:440], BIOS_HEAD[:440])
+        self.assertEqual(written[17408:], BIOS_HEAD[17408:])
+        self.assertIn(
+            "first-lba: 34\n"
+            f"{device}p1 : start=2048, size=2048, "
+            "type=21686148-6449-6e6f-744e-656564454649, ",
+            run.commands.script,
+        )
+        made = [c[-1] for c in run.commands.written() if c[0].startswith("mkfs")]
+        self.assertEqual(made, [f"{device}p2"])
+        self.assertIsNotNone(run.transfer.completed)
+        # a damaged raw member stops before any write
+        damaged = CORE[:-1] + b"\x01"
+        with self.restore(self.bios_point(damaged), layout=BIOS_GPT, host=bios) as run:
+            with self.assertRaisesRegex(
+                recovery.RecoveryError, "boot area in the point does not match"
+            ):
+                run.call()
+            self.assertEqual(run.commands.written(), [])
+            run.confirm.assert_not_called()
+            self.assertEqual(Path(run.commands.device).read_bytes(), b"")
+            self.assertIsNone(run.transfer.completed)
+
+    def test_write_boot_keeps_the_new_table_and_reads_back(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        disk, part = folder / "sda", folder / "sda1"
+        head = b"\x33" * (1 << 20)
+        core = b"core.img" * (1 << 17)
+        for sector in (512, 4096):
+            with self.subTest(sector=sector):
+                keep = 2 * sector + 16384
+                table = bytes(range(256)) * (keep // 256)
+                disk.write_bytes(table)
+                part.write_bytes(bytes(len(core)))
+                layout = {
+                    "disk": {"sector_size": sector, "pttype": "gpt"},
+                    "boot": {"pmbr_active": True},
+                }
+                boot = {"head": head, "raw": {1: core}}
+                commands, opened, real = Commands(os.fspath(disk)), [], os.open
+
+                def open_(path, *args):
+                    opened.append(path)
+                    return real(path, *args)
+
+                with mock.patch.object(
+                    recovery.subprocess, "run", side_effect=commands
+                ), mock.patch.object(recovery.os, "open", open_):
+                    recovery.write_boot(
+                        os.fspath(disk), layout, boot, {1: os.fspath(part)}
+                    )
+                # the partition node first: closing the disk re-reads its table
+                self.assertEqual(opened, [os.fspath(part), os.fspath(disk)])
+                self.assertEqual(commands.calls, [["udevadm", "settle"]])
+                self.assertEqual(
+                    disk.read_bytes(),
+                    head[:440] + table[440:446] + b"\x80" + table[447:] + head[keep:],
+                )
+                self.assertEqual(part.read_bytes(), core)
+        with mock.patch.object(recovery.os, "pread", return_value=b"\x00"):
+            with self.assertRaisesRegex(recovery.RecoveryError, "readback check"):
+                recovery.write_boot(os.fspath(disk), layout, boot, {1: os.fspath(part)})
+
+    def test_unknown_format_or_boot_mode_is_refused_before_any_write(self):
+        bad = copy.deepcopy(ROCK)
+        bad["boot"]["first_lba"] = 2
+        short = copy.deepcopy(ROCK)
+        short["boot"]["head"]["size"] = 1 << 20
+        formatted = copy.deepcopy(ROCK)
+        formatted["boot"]["raw"] = [{"partition": 3, "size": 1, "sha256": "0" * 64}]
+        uefi_mbr = copy.deepcopy(MBR) | {"format": 1, "boot_mode": "uefi"}
+        bios = {"architecture": "x86_64", "boot_mode": "bios"}
+        invalid = "The point layout is invalid"
+        # head and raw partitions at most 64 MiB: 16 MiB head and a 48 MiB raw one
+        capped = copy.deepcopy(ROCK)
+        capped["disk"]["partitions"].append(
+            ROCK["disk"]["partitions"][0]
+            | {"number": 4, "start": 1953525135, "size": 98304}
+            | {"uuid": "c50a15b9-7b80-41b2-adf9-52ed045e4874"}
+        )
+        capped["boot"]["raw"] = [{"partition": 4, "size": 48 << 20, "sha256": "0" * 64}]
+        native = {"sector_size": 512}
+        self.assertEqual(len(recovery.check_layout(copy.deepcopy(capped), native)), 3)
+        over = copy.deepcopy(capped)
+        over["disk"]["partitions"][3]["size"] += 1
+        over["boot"]["raw"][0]["size"] += 512
+        mbr = []
+        for change in (
+            *({"type": kind} for kind in ("0x5", "0xf", "0x85")),
+            {"number": 5, "uuid": "1a2b3c4d-05"},
+            {"uuid": "1a2b3c4d-2"},
+            {"uuid": "1a2b3c4e-02"},
+        ):
+            layout = copy.deepcopy(MBR)
+            layout["disk"]["partitions"][1] |= change
+            layout["swap"][0]["partition"] = layout["disk"]["partitions"][1]["number"]
+            mbr.append((point(layout=layout), layout, bios, invalid))
+        for data, native, host, message in [
+            *mbr,
+            (point(layout=over), ROCK, None, invalid),
+            (
+                point(layout=ROCK | {"format": 3}),
+                ROCK,
+                None,
+                "unsupported format. Use current",
+            ),
+            (point(layout=LAYOUT | {"format": 2}), LAYOUT, None, invalid),
+            (point(layout=ROCK | {"format": 1}), ROCK, None, invalid),
+            # the manifest says firmware, the stream holds a UEFI point
+            (point(layout=LAYOUT), ROCK, bios, invalid),
+            (point(layout=uefi_mbr), LAYOUT, None, invalid),
+            (point(layout=bad), ROCK, None, invalid),
+            (point(layout=short), ROCK, None, invalid),
+            (point(layout=formatted), ROCK, None, invalid),
+            (
+                self.frigate_point(),
+                LAYOUT,
+                bios,
+                "Boot the recovery media in UEFI mode.",
+            ),
+        ]:
+            with self.subTest(message=message), self.restore(
+                data, layout=native, host=host
+            ) as run:
                 with self.assertRaisesRegex(recovery.RecoveryError, message):
                     run.call()
                 self.assertEqual(run.commands.written(), [])

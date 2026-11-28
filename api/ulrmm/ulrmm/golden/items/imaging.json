@@ -382,5 +382,198 @@
     "x-ulrmm-imaging-config"
    ]
   }
+ },
+ {
+  "id": "imaging-D-vss",
+  "desc": "device answer of a Windows device on the VSS method: checks, capabilities, volumes and the layout summary of its sparse point",
+  "token": "admin",
+  "method": "GET",
+  "path": "/imaging/agents/demo01xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/",
+  "compare": {
+   "status": true,
+   "body": "json",
+   "mask": [
+    "\"(created_at|updated_at|pending_since|acked_at|observed_at|last_poll_at|hooks_approved_at|next_run|snapshot_at|verified_at|started_at|ended_at|last_verified_at|expires_at|alert_time)\": (\"(?:[^\"\\\\]|\\\\.)*\"|[-\\d.]+|null)"
+   ]
+  }
+ },
+ {
+  "id": "imaging-E-vss",
+  "desc": "effective view with the two Windows settings from an assigned policy",
+  "token": "admin",
+  "method": "GET",
+  "path": "/imaging/agents/demo01xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/effective/",
+  "compare": {
+   "status": true,
+   "body": "json",
+   "mask": [
+    "\"(created_at|updated_at|pending_since|acked_at|observed_at|last_poll_at|hooks_approved_at|next_run|snapshot_at|verified_at|started_at|ended_at|last_verified_at|expires_at|alert_time)\": (\"(?:[^\"\\\\]|\\\\.)*\"|[-\\d.]+|null)"
+   ]
+  }
+ },
+ {
+  "id": "imaging-A-vss",
+  "desc": "protocol-2 poll with a ready VSS capability and a not-ready wbadmin one, without the seal header",
+  "token": "none",
+  "settings": {
+   "SECURE_PROXY_SSL_HEADER": [
+    "HTTP_X_FORWARDED_PROTO",
+    "https"
+   ]
+  },
+  "headers": {
+   "Authorization": "Token {{VAR:vss_agent_token}}",
+   "X-Forwarded-Proto": "https"
+  },
+  "method": "POST",
+  "path": "/api/v3/demo01xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/imaging/",
+  "body": {
+   "protocol": 2,
+   "capability": {
+    "method": "windows-vss-volumes-v1",
+    "ready": true,
+    "scope": "The Windows system disk with all its partitions and the selected volumes, read from one VSS snapshot.",
+    "recovery": "Boot the ULRMM recovery media and restore the system disk to a blank disk with the same sector size and at least the shown size.",
+    "reason": "The Windows UEFI layout passed preflight; volumes are read from a VSS snapshot.",
+    "encryption": "unencrypted",
+    "source_id": "6f1d2c3b-4a59-4e8d-9c7b-1a2b3c4d5e6f",
+    "device_uuid": "3f0c9a52-7d1e-4b6a-9c2f-5e8d7a6b4c3d",
+    "boot_mode": "uefi",
+    "size": 68719476736,
+    "sector_size": 512,
+    "min_target_size": 68718444544,
+    "volumes": [
+     {
+      "id": "\\\\?\\Volume{a1b2c3d4-0000-4000-8000-000000000003}\\",
+      "mount": "C:",
+      "fs": "NTFS",
+      "kind": "system",
+      "disk": "6f1d2c3b-4a59-4e8d-9c7b-1a2b3c4d5e6f",
+      "size": 67268130304,
+      "used": 21474836480,
+      "consistency": "vss-snapshot",
+      "reason": ""
+     },
+     {
+      "id": "\\\\?\\Volume{a1b2c3d4-0000-4000-8000-000000000001}\\",
+      "mount": "",
+      "fs": "FAT32",
+      "kind": "system",
+      "disk": "6f1d2c3b-4a59-4e8d-9c7b-1a2b3c4d5e6f",
+      "size": 209715200,
+      "used": 33554432,
+      "consistency": "vss-snapshot",
+      "reason": ""
+     }
+    ]
+   },
+   "capabilities": [
+    {
+     "method": "windows-vss-volumes-v1",
+     "ready": true,
+     "scope": "The Windows system disk with all its partitions and the selected volumes, read from one VSS snapshot.",
+     "recovery": "Boot the ULRMM recovery media and restore the system disk to a blank disk with the same sector size and at least the shown size.",
+     "reason": "The Windows UEFI layout passed preflight; volumes are read from a VSS snapshot.",
+     "encryption": "unencrypted",
+     "source_id": "6f1d2c3b-4a59-4e8d-9c7b-1a2b3c4d5e6f",
+     "device_uuid": "3f0c9a52-7d1e-4b6a-9c2f-5e8d7a6b4c3d",
+     "boot_mode": "uefi",
+     "size": 68719476736,
+     "sector_size": 512,
+     "min_target_size": 68718444544,
+     "volumes": [
+      {
+       "id": "\\\\?\\Volume{a1b2c3d4-0000-4000-8000-000000000003}\\",
+       "mount": "C:",
+       "fs": "NTFS",
+       "kind": "system",
+       "disk": "6f1d2c3b-4a59-4e8d-9c7b-1a2b3c4d5e6f",
+       "size": 67268130304,
+       "used": 21474836480,
+       "consistency": "vss-snapshot",
+       "reason": ""
+      },
+      {
+       "id": "\\\\?\\Volume{a1b2c3d4-0000-4000-8000-000000000001}\\",
+       "mount": "",
+       "fs": "FAT32",
+       "kind": "system",
+       "disk": "6f1d2c3b-4a59-4e8d-9c7b-1a2b3c4d5e6f",
+       "size": 209715200,
+       "used": 33554432,
+       "consistency": "vss-snapshot",
+       "reason": ""
+      }
+     ]
+    },
+    {
+     "method": "windows-wbadmin-tar-v1",
+     "ready": false,
+     "scope": "Critical volumes",
+     "recovery": "WinRE",
+     "reason": "Windows Server Backup needs a dedicated staging volume.",
+     "encryption": "unencrypted source",
+     "source_id": "6f1d2c3b-4a59-4e8d-9c7b-1a2b3c4d5e6f",
+     "device_uuid": "3f0c9a52-7d1e-4b6a-9c2f-5e8d7a6b4c3d",
+     "boot_mode": "uefi",
+     "size": 68719476736,
+     "sector_size": 512
+    }
+   ],
+   "config": {
+    "version": 0,
+    "hash": "",
+    "status": "none",
+    "errors": []
+   },
+   "checks": [],
+   "checks_at": 0,
+   "conditions": {
+    "on_ac": true,
+    "up_since": 0,
+    "events": []
+   },
+   "deferred": ""
+  },
+  "compare": {
+   "status": true,
+   "body": "json",
+   "mask": [
+    "\"(created_at|updated_at|pending_since|acked_at|observed_at|last_poll_at|hooks_approved_at|next_run|snapshot_at|verified_at|started_at|ended_at|last_verified_at|expires_at|alert_time)\": (\"(?:[^\"\\\\]|\\\\.)*\"|[-\\d.]+|null)"
+   ],
+   "headers": [
+    "x-ulrmm-imaging-config"
+   ]
+  }
+ },
+ {
+  "id": "imaging-L-vss",
+  "desc": "part list of the sparse VSS point through its restore grant",
+  "token": "none",
+  "settings": {
+   "SECURE_PROXY_SSL_HEADER": [
+    "HTTP_X_FORWARDED_PROTO",
+    "https"
+   ],
+   "ULRMM_IMAGING_PUBLIC_ORIGIN": "https://testserver",
+   "ULRMM_IMAGING_ROOT": "{{TMP}}/vss-images"
+  },
+  "setup": "import os\nfrom django.conf import settings\nfrom imaging.models import ImageBlock\nroot = settings.ULRMM_IMAGING_ROOT\nfor block in ImageBlock.objects.all():\n    folder = os.path.join(root, block.destination)\n    os.makedirs(folder, mode=0o700, exist_ok=True)\n    os.chmod(folder, 0o700)\n    with open(os.path.join(folder, str(block.id)), 'wb') as f:\n        f.write(bytes(block.stored_size))\nos.chmod(root, 0o700)\n",
+  "headers": {
+   "Authorization": "Bearer golden-restore-grant-of-the-sparse-vss-poin",
+   "X-Forwarded-Proto": "https"
+  },
+  "method": "GET",
+  "path": "/imaging/transfers/5c4b3a29-1807-4f6e-9d5c-4b3a29180706/parts/list/",
+  "compare": {
+   "status": true,
+   "body": "json",
+   "mask": [
+    "\"(created_at|updated_at|pending_since|acked_at|observed_at|last_poll_at|hooks_approved_at|next_run|snapshot_at|verified_at|started_at|ended_at|last_verified_at|expires_at|alert_time)\": (\"(?:[^\"\\\\]|\\\\.)*\"|[-\\d.]+|null)"
+   ],
+   "headers": [
+    "cache-control"
+   ]
+  }
  }
 ]

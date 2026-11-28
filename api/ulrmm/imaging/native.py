@@ -24,6 +24,7 @@ from .models import (
     MODE_CHANGED,
     OPEN_RUNS,
     VOLUME_KINDS,
+    WINDOWS_VSS_METHOD,
     Authority,
     BackupRun,
     DeviceBackupState,
@@ -53,12 +54,14 @@ from .service import (
     capability,
     clear_alert,
     covers,
+    keep_blocks,
     not_covered,
     origin,
     queue_capture,
     raise_alert,
     script_hash,
     set_status,
+    usage_later,
 )
 from .storage import NO_SPACE, OTHER_STORE, StoreUnavailable
 from .views import (
@@ -82,6 +85,9 @@ NO_AUTHORITY = (
     "The backup schedule that queued this point no longer applies to this device."
 )
 REPLACED_RUN = "Claimed again after the agent went quiet."
+AGENT_STOPPED = (
+    "The agent stopped during the backup. The next backup starts on schedule."
+)
 # three regular poll intervals of a legacy agent
 POLL_GAP = timedelta(minutes=15)
 
@@ -103,7 +109,7 @@ class VolumeSerializer(serializers.Serializer):
     size = serializers.IntegerField(min_value=0, max_value=2**63 - 1)
     used = serializers.IntegerField(min_value=0, max_value=2**63 - 1)
     consistency = serializers.ChoiceField(
-        choices=("", "live", "lvm-snapshot", "btrfs-snapshot")
+        choices=("", "live", "lvm-snapshot", "btrfs-snapshot", "vss-snapshot")
     )
     reason = serializers.CharField(max_length=255, allow_blank=True)
 
@@ -194,7 +200,7 @@ class CapabilitySerializer(serializers.Serializer):
                 )
             )
             or (
-                data["method"] == LINUX_FILES_METHOD
+                data["method"] in (LINUX_FILES_METHOD, WINDOWS_VSS_METHOD)
                 and not (
                     any(v["kind"] == "system" for v in data["volumes"])
                     and 0 < data["min_target_size"] <= data["size"]
@@ -254,13 +260,13 @@ class _Unsealed(Exception):
     """Leaves the claim's atomic block when its answer cannot be sealed."""
 
 
-def _check(check_id, state="ok", detail="", blocking=True):
+def _check(check_id, state="ok", detail="", blocking=True, fix=""):
     return {
         "id": check_id,
         "state": state,
         "blocking": blocking,
         "detail": detail,
-        "fix": "",
+        "fix": fix,
         "fix_argv": [],
         "fixed_at": None,
         "observed_at": int(timezone.now().timestamp() * 1000),
@@ -286,8 +292,9 @@ def server_checks(agent, state, fields, tab):
             _check(
                 "agent.config",
                 "manual",
-                "Older agent: settings apply on the server only. Update the agent.",
+                "Older agent: settings apply on the server only.",
                 blocking=False,
+                fix="Update the agent.",
             )
         ]
     if state.protocol:
@@ -502,7 +509,8 @@ class NativePoll(_ImagingView):
         serializer = CapabilitySerializer(data=request.data.get("capability"))
         serializer.is_valid(raise_exception=True)
         cap = serializer.validated_data
-        if cap["method"] and cap["method"] not in METHODS.get(agent.plat, ()):
+        own = METHODS.get(agent.plat, ())
+        if cap["method"] and cap["method"] not in own:
             raise serializers.ValidationError(
                 "The capture method belongs to a different platform."
             )
@@ -511,24 +519,35 @@ class NativePoll(_ImagingView):
         poll = poll.validated_data
         protocol = PROTOCOL if "protocol" in poll else 0
         capabilities = poll.get("capabilities", [cap]) if protocol else []
-        if any(c["method"] != cap["method"] for c in capabilities):
+        if any(c["method"] and c["method"] not in own for c in capabilities):
+            raise serializers.ValidationError(
+                "The capture method belongs to a different platform."
+            )
+        # the reported capability is the primary entry of the list
+        if capabilities and cap["method"] not in {c["method"] for c in capabilities}:
             raise serializers.ValidationError(
                 "The capability list must name the reported method."
             )
+        stored = (
+            NativeInventory.objects.filter(agent=agent)
+            .values_list("capability", flat=True)
+            .first()
+        )
+        before = stored.get("method") if isinstance(stored, dict) else None
         NativeInventory.objects.update_or_create(
             agent=agent, defaults={"capability": cap}
         )
         profile, state = rows(agent)
         state = DeviceBackupState.objects.select_for_update().get(pk=state.pk)
         response = self._process(
-            request, agent, cap, poll, protocol, capabilities, profile, state
+            request, agent, cap, poll, protocol, capabilities, profile, state, before
         )
         if response.status_code in (200, 204):
             response[CONFIG_HEADER] = str(state.config_version)
         return response
 
     def _process(
-        self, request, agent, cap, poll, protocol, capabilities, profile, state
+        self, request, agent, cap, poll, protocol, capabilities, profile, state, before
     ):
         now = timezone.now()
         previous = {c["id"]: c.get("fixed_at") or 0 for c in state.checks}
@@ -547,6 +566,7 @@ class NativePoll(_ImagingView):
             state.checks = poll.get("checks", []) if protocol else []
             state.checks_at = _ms(poll.get("checks_at"))
             state.capabilities = capabilities
+        _switch(agent, profile, before, cap)
         conditions = poll.get("conditions", {})
         if not protocol:
             # a legacy agent sends no start time: the first poll after a gap is one
@@ -597,10 +617,12 @@ class NativePoll(_ImagingView):
                 and check["fixed_at"]
                 and previous.get(check["id"], 0) < check["fixed_at"] <= now_ms
             ):
+                # a fix through an API has no command line, its text says what changed
+                done = " ".join(check["fix_argv"]) or check["fix"].rstrip(".")
                 audit(
                     agent,
                     "imaging",
-                    f"Backup readiness fix {check['id']} applied: {' '.join(check['fix_argv'])}.",
+                    f"Backup readiness fix {check['id']} applied: {done}.",
                 )
         tab = table()
         view = effective(agent, profile, state)
@@ -686,6 +708,19 @@ class NativePoll(_ImagingView):
                 if run and run.status in OPEN_RUNS:
                     end_quietly(run, image, image.reason)
             return Response(status=204)
+        # a protocol-2 agent polls only between runs: it no longer holds this one
+        if (
+            protocol
+            and run
+            and run.status in OPEN_RUNS
+            and run.agent_protocol == PROTOCOL
+        ):
+            if run.cancel_requested:
+                end_quietly(run, image, AGENT_STOPPED)
+                return Response(status=204)
+            # the snapshot of a live stream ended with the agent's process
+            if image.native.get("method") in (LINUX_FILES_METHOD, WINDOWS_VSS_METHOD):
+                return _fail(image, AGENT_STOPPED)
         if stale:
             refused = sealing_refused(state)
             # the agent cannot fetch the document, so all its polls are stale;
@@ -830,12 +865,20 @@ class NativePoll(_ImagingView):
                                 "keep_awake",
                                 "priority",
                                 "smart",
+                                "exclude_paging_files",
+                                "vss_writer_failure",
                             )
                         },
                         hooks=hooks,
                         nushell_enable_config=settings.NUSHELL_ENABLE_CONFIG,
                         deno_default_permissions=settings.DENO_DEFAULT_PERMISSIONS,
                     )
+                    if image.native.get("method") == WINDOWS_VSS_METHOD:
+                        # drawn per claim: the device learns which files are checked only now
+                        seed = secrets.token_hex(16)
+                        image.native = {**image.native, "file_check_seed": seed}
+                        image.save(update_fields=["native"])
+                        data["file_check_seed"] = seed
                     response = sealed_or_none(agent, request, data)
                     if response is None:
                         raise _Unsealed
@@ -851,6 +894,39 @@ class NativePoll(_ImagingView):
             f"Native agent claimed image {image.id} (authority {authority}, run {run.id}).",
         )
         return _no_cache(response)
+
+
+def _switch(agent, profile, before, cap):
+    """Audit a change of the Windows method and replace the open points of
+    another Windows method once the new one is ready."""
+    windows = METHODS["windows"]
+    method = cap["method"]
+    if method not in windows:
+        return
+    if before in windows and before != method:
+        audit(agent, "imaging", f"Backup method switched from {before} to {method}.")
+    if not cap["ready"]:
+        return
+    # a live capture transfer is deleted with its point, which ends the upload
+    for image in Image.objects.select_for_update().filter(
+        agent=agent,
+        status__in=(ImageStatus.WAITING, ImageStatus.UPLOADING),
+        native__method__in=sorted(windows - {method}),
+    ):
+        old, operator, trigger = image.pk, image.operator, image.trigger
+        keep_blocks(image)
+        image.delete()
+        # an uploading point held parts
+        usage_later(agent.pk)
+        new = queue_capture(
+            profile, "imaging scheduler", operator=operator, trigger=trigger
+        )
+        if new is not None:
+            audit(
+                agent,
+                "imaging scheduler",
+                f"Backup point {old} replaced by {new.id} after the method switch.",
+            )
 
 
 def _events(agent, profile, fields, events):

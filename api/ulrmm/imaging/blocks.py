@@ -9,6 +9,7 @@ import os
 import re
 import zlib
 
+import zstandard
 from django.conf import settings
 from django.db import transaction
 from django.http import HttpResponse
@@ -19,7 +20,9 @@ from rest_framework.response import Response
 from .models import (
     LINUX_FILES_METHOD,
     NATIVE_RECEIVING_REASON,
+    SPARSE_METHODS,
     STREAM_METHODS,
+    WINDOWS_VSS_METHOD,
     Image,
     ImageBlock,
     ImagePart,
@@ -41,11 +44,27 @@ DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 PARTS_MAX = 512
 PARTS_BODY_MAX = 128 * 1024
 BATCH_GAP = "Batch entries must continue at the committed block."
+SHORT_END = "The capture already ended with a short block."
 REPORT = {"entries", "changed", "vanished", "skipped", "reappended", "padding_bytes"}
+MEMBER_CAPS = {"layout": 1024**2, "filecheck": 1024**2, "report": 256 * 1024}
+LOCATIONS = "The stream member locations are invalid."
+SEAL_V2 = b"ulrmm-seal-2\n"
+PARTS_PAGE = 2048
+# one decoder per process: every frame is checked against the caps first
+ZSTD = zstandard.ZstdDecompressor(max_window_size=BLOCK)
 
 
 class CorruptBlock(ValueError):
     pass
+
+
+def _zstd(data, size):
+    """Exactly one frame within the block caps, decoded to at most `size` bytes."""
+    frame = zstandard.get_frame_parameters(data)
+    known = frame.content_size != zstandard.CONTENTSIZE_UNKNOWN
+    if frame.window_size > BLOCK or (known and not 1 <= frame.content_size <= size):
+        raise CorruptBlock
+    return ZSTD.decompress(data, max_output_size=size, allow_extra_data=False)
 
 
 def decode(data, codec, size, digest):
@@ -53,7 +72,9 @@ def decode(data, codec, size, digest):
         if codec == "gzip":
             with gzip.GzipFile(fileobj=io.BytesIO(data)) as file:
                 data = file.read(size + 1)
-    except (EOFError, OSError, zlib.error) as error:
+        elif codec == "zstd":
+            data = _zstd(data, size)
+    except (EOFError, OSError, zlib.error, zstandard.ZstdError) as error:
         raise CorruptBlock from error
     if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
         raise CorruptBlock
@@ -73,7 +94,7 @@ def load_block(image, block):
         raise CorruptBlock from error
     if len(data) != block.stored_size:
         raise CorruptBlock
-    return decode(data, image.compression, block.size, block.digest)
+    return decode(data, block.codec or image.compression, block.size, block.digest)
 
 
 def stored(image, block):
@@ -105,7 +126,19 @@ def report_corrupt_dependency(block):
     transaction.on_commit(invalidate, robust=True)
 
 
+def u64(value):
+    return value.to_bytes(8, "big")
+
+
+def seal_hasher(raw_size, count):
+    """The seal digest of a sparse point: fed u64(index) + raw block id per part."""
+    return hashlib.sha256(SEAL_V2 + u64(raw_size) + u64(count))
+
+
 def verify_point(image):
+    """(ok, reason or None) of the full check of a native point."""
+    if image.native["method"] in SPARSE_METHODS:
+        return _verify_sparse(image)
     digest = hashlib.sha256()
     # the files method seals the digest over the block digests in order
     files = image.native["method"] == LINUX_FILES_METHOD
@@ -114,12 +147,12 @@ def verify_point(image):
         image.parts.select_related("block").order_by("index").iterator(chunk_size=256)
     ):
         if part.index != count or total != count * BLOCK:
-            return False
+            return False, None
         try:
             data = load_block(image, part.block)
         except (CorruptBlock, FileNotFoundError):
             report_corrupt_dependency(part.block)
-            return False
+            return False, None
         digest.update(bytes.fromhex(part.block.digest) if files else data)
         total += len(data)
         stored += part.block.stored_size
@@ -129,7 +162,98 @@ def verify_point(image):
         and total == image.raw_size
         and stored == image.size
         and digest.hexdigest() == image.raw_sha256
+    ), None
+
+
+def _verify_sparse(image):
+    raw_size, sealed = image.raw_size, image.sealed_parts
+    if raw_size is None or sealed is None:
+        return False, None
+    digest = seal_hasher(raw_size, sealed)
+    stored = count = 0
+    previous = -1
+    for part in (
+        image.parts.select_related("block").order_by("index").iterator(chunk_size=256)
+    ):
+        start, size = part.index * BLOCK, part.block.size
+        # a short block only at the very end; gaps between blocks are zeros
+        if (
+            part.index <= previous
+            or start + size > raw_size
+            or (size != BLOCK and start + size != raw_size)
+        ):
+            return False, None
+        try:
+            load_block(image, part.block)
+        except (CorruptBlock, FileNotFoundError):
+            report_corrupt_dependency(part.block)
+            return False, None
+        digest.update(u64(part.index) + bytes.fromhex(part.block.digest))
+        stored += part.block.stored_size
+        count += 1
+        previous = part.index
+    if not (
+        count > 0
+        and count == sealed
+        and stored == image.size
+        and digest.hexdigest() == image.raw_sha256
+    ):
+        return False, None
+    if image.native["method"] == WINDOWS_VSS_METHOD:
+        from .windows import check_point
+
+        return check_point(image)
+    return True, None
+
+
+def _complete(image):
+    """A missing row of a sealed sparse point is a gap only while every sealed part is stored."""
+    return (
+        image.native["method"] in SPARSE_METHODS
+        and image.sealed_parts is not None
+        and image.parts.count() == image.sealed_parts
     )
+
+
+def read_range(image, offset, length, last=None):
+    """Bytes [offset, offset + length) of a point's raw stream with one indexed
+    query; gaps read as zeros, every block decoded and checked against its id.
+    `last` keeps the last decoded block between calls."""
+    if offset < 0 or length < 0 or offset + length > (image.raw_size or 0):
+        raise CorruptBlock
+    if not length:
+        return b""
+    first, end = offset // BLOCK, (offset + length - 1) // BLOCK
+    blocks = {
+        p.index: p.block
+        for p in image.parts.select_related("block").filter(
+            index__gte=first, index__lte=end
+        )
+    }
+    complete = None
+    out = bytearray()
+    for index in range(first, end + 1):
+        if last is not None and last.get("index") == index:
+            data = last["data"]
+        elif index in blocks:
+            try:
+                data = load_block(image, blocks[index])
+            except (CorruptBlock, FileNotFoundError):
+                report_corrupt_dependency(blocks[index])
+                raise CorruptBlock from None
+        else:
+            if complete is None:
+                complete = _complete(image)
+            if not complete:
+                raise CorruptBlock
+            data = bytes(min(BLOCK, image.raw_size - index * BLOCK))
+        if last is not None:
+            last.update(index=index, data=data)
+        base = index * BLOCK
+        out += data[max(offset - base, 0) : offset + length - base]
+    if len(out) != length:
+        raise CorruptBlock
+    return bytes(out)
 
 
 def _refused(image, index, size):
@@ -187,10 +311,19 @@ def append_parts(request, image):
         )
     ):
         raise ValidationError("Send 1-512 entries of block index, length and SHA-256.")
-    if any(b["i"] != a["i"] + 1 for a, b in zip(entries, entries[1:])):
-        raise ValidationError(BATCH_GAP)
-    if entries[0]["i"] != image.offset // BLOCK:
-        return Response({"detail": BATCH_GAP, "offset": image.offset}, status=409)
+    sparse = image.native["method"] in SPARSE_METHODS
+    if sparse:
+        if any(b["i"] <= a["i"] for a, b in zip(entries, entries[1:])):
+            raise ValidationError("Batch indices must rise.")
+        if image.offset % BLOCK:
+            return Response({"detail": SHORT_END, "offset": image.offset}, status=409)
+        if entries[0]["i"] * BLOCK < image.offset:
+            return Response({"detail": BATCH_GAP, "offset": image.offset}, status=409)
+    else:
+        if any(b["i"] != a["i"] + 1 for a, b in zip(entries, entries[1:])):
+            raise ValidationError(BATCH_GAP)
+        if entries[0]["i"] != image.offset // BLOCK:
+            return Response({"detail": BATCH_GAP, "offset": image.offset}, status=409)
     for e in entries:
         refused = _refused(image, e["i"], e["size"])
         if refused:
@@ -207,7 +340,12 @@ def append_parts(request, image):
     attached = []
     for e in entries:
         block = known.get(e["id"])
-        if block is None or e["i"] * BLOCK != image.offset:
+        if block is None or (
+            # a sparse capture skips zero blocks and ends at its first short one
+            e["i"] * BLOCK < image.offset or image.offset % BLOCK
+            if sparse
+            else e["i"] * BLOCK != image.offset
+        ):
             break
         if block.size != e["size"]:
             raise ValidationError("Block length differs.")
@@ -222,7 +360,7 @@ def append_parts(request, image):
         if not present[block.pk]:
             break
         attached.append(ImagePart(image=image, index=e["i"], block=block))
-        image.offset += e["size"]
+        image.offset = e["i"] * BLOCK + e["size"]
         image.size = (image.size or 0) + block.stored_size
     if attached:
         ImagePart.objects.bulk_create(attached)
@@ -253,7 +391,11 @@ def append_part(request, image):
     refused = _refused(image, index, size)
     if refused:
         return refused
-    if index * BLOCK != image.offset:
+    if (
+        index * BLOCK < image.offset or image.offset % BLOCK
+        if image.native["method"] in SPARSE_METHODS
+        else index * BLOCK != image.offset
+    ):
         return Response(
             {"detail": "Block offset differs from the active capture."}, status=409
         )
@@ -299,6 +441,7 @@ def append_part(request, image):
             digest=digest,
             size=size,
             stored_size=len(body),
+            codec=image.compression,
         )
         block.network_mode = image.network_mode
         try:
@@ -318,7 +461,7 @@ def append_part(request, image):
         block.save(force_insert=True)
         image.new_bytes += block.stored_size
     ImagePart.objects.create(image=image, index=index, block=block)
-    image.offset += size
+    image.offset = index * BLOCK + size
     image.size = (image.size or 0) + block.stored_size
     image.reason = NATIVE_RECEIVING_REASON
     image.updated_at = timezone.now()
@@ -348,6 +491,8 @@ def capture(request, image, operation):
         if operation == "parts" and request.method == "POST":
             return append_parts(request, image)
         if operation == "seal" and request.method == "POST":
+            if image.native["method"] in SPARSE_METHODS:
+                return _seal_sparse(request, image)
             size, digest = request.data.get("size"), request.data.get("sha256")
             if (
                 type(size) is not int
@@ -383,30 +528,74 @@ def capture(request, image, operation):
             image.raw_size = size
             image.sha256 = image.raw_sha256 = digest
             image.save(update_fields=fields)
-            set_status(
-                image,
-                ImageStatus.VERIFYING,
-                "Verifying the full restore point and all block dependencies.",
-            )
-            from .tasks import verify_image
-
-            transaction.on_commit(
-                lambda: verify_image.delay(str(image.pk)), robust=True
-            )
-            return Response(status=202)
+            return _verifying(image)
     return Response(status=409)
+
+
+def _verifying(image):
+    set_status(
+        image,
+        ImageStatus.VERIFYING,
+        "Verifying the full restore point and all block dependencies.",
+    )
+    from .tasks import verify_image
+
+    transaction.on_commit(lambda: verify_image.delay(str(image.pk)), robust=True)
+    return Response(status=202)
+
+
+def _seal_sparse(request, image):
+    body = request.data if isinstance(request.data, dict) else {}
+    size, parts, digest = body.get("size"), body.get("parts"), body.get("sha256")
+    if (
+        type(size) is not int
+        or not image.offset <= size <= settings.ULRMM_IMAGING_MAX_BYTES
+        or (image.offset % BLOCK and size != image.offset)
+        or not isinstance(digest, str)
+        or not DIGEST.fullmatch(digest)
+    ):
+        raise ValidationError("Final length or SHA-256 is invalid.")
+    if type(parts) is not int or parts != image.parts.count():
+        raise ValidationError("The part count differs from the stored parts.")
+    members = {}
+    for name, cap in MEMBER_CAPS.items():
+        loc = body.get(name)
+        if not (
+            isinstance(loc, dict)
+            and set(loc) == {"offset", "size"}
+            and all(type(v) is int for v in loc.values())
+            and loc["offset"] >= 0
+            and 0 < loc["size"] <= cap
+            and loc["offset"] + loc["size"] <= size
+        ):
+            raise ValidationError(LOCATIONS)
+        members[name] = loc
+    image.raw_size = size
+    image.sha256 = image.raw_sha256 = digest
+    image.sealed_parts = parts
+    image.native = {**image.native, "members": members}
+    image.save(
+        update_fields=["raw_size", "sha256", "raw_sha256", "sealed_parts", "native"]
+    )
+    return _verifying(image)
 
 
 def download(image, offset):
     if offset >= image.raw_size:
         return Response(status=416)
+    index = offset // BLOCK
     try:
-        part = image.parts.select_related("block").get(index=offset // BLOCK)
-        try:
-            data = load_block(image, part.block)
-        except (CorruptBlock, FileNotFoundError):
-            report_corrupt_dependency(part.block)
-            raise
+        part = image.parts.select_related("block").filter(index=index).first()
+        if part is None:
+            if not _complete(image):
+                raise ImagePart.DoesNotExist
+            data = bytes(min(BLOCK, image.raw_size - index * BLOCK))
+        else:
+            try:
+                data = load_block(image, part.block)
+            except (CorruptBlock, FileNotFoundError):
+                report_corrupt_dependency(part.block)
+                raise
     except StoreUnavailable:
         return Response({"detail": OTHER_STORE}, status=503)
     except (ImagePart.DoesNotExist, CorruptBlock, FileNotFoundError):
@@ -416,6 +605,41 @@ def download(image, offset):
         return Response({"detail": image.reason}, status=409)
     response = HttpResponse(
         data[offset % BLOCK :], content_type="application/octet-stream"
+    )
+    response["Cache-Control"] = "no-store"
+    return response
+
+
+def part_list(request, image):
+    """GET parts/list/: one page of the stored parts of a verified point."""
+    after = request.query_params.get("after", "-1")
+    if not re.fullmatch(r"(-1|[0-9]{1,10})", after):
+        raise ValidationError("Provide a valid part index.")
+    rows = list(
+        image.parts.filter(index__gt=int(after))
+        .order_by("index")
+        .values_list("index", "block__digest", "block__size", "block__stored_size")[
+            : PARTS_PAGE + 1
+        ]
+    )
+    more = len(rows) > PARTS_PAGE
+    rows = rows[:PARTS_PAGE]
+    response = Response(
+        {
+            "raw_size": image.raw_size,
+            "parts_count": (
+                image.sealed_parts
+                if image.sealed_parts is not None
+                else image.parts.count()
+            ),
+            "seal": image.raw_sha256,
+            "sparse": image.native["method"] in SPARSE_METHODS,
+            "parts": [
+                {"i": i, "id": digest, "size": size, "stored": stored}
+                for i, digest, size, stored in rows
+            ],
+            "next": rows[-1][0] if more else None,
+        }
     )
     response["Cache-Control"] = "no-store"
     return response

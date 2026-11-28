@@ -93,7 +93,9 @@ def verify_image(image_id, *, recheck=False, retried=False):
                 )
             return
         try:
-            verified = verify_point(image) if image.native else verify(image)
+            verified, failure = (
+                verify_point(image) if image.native else (verify(image), None)
+            )
         except OSError as error:
             logger.warning("Imaging verification storage error for image %s", image_id)
             if recheck:
@@ -134,7 +136,9 @@ def verify_image(image_id, *, recheck=False, retried=False):
                     transaction.on_commit(lambda: point_verified(pk), robust=True)
         else:
             set_status(
-                image, ImageStatus.FAILED, "Image size or SHA-256 verification failed."
+                image,
+                ImageStatus.FAILED,
+                failure or "Image size or SHA-256 verification failed.",
             )
             if image.agent_id:
                 from .runs import verify_failed

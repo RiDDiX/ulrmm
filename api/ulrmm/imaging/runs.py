@@ -85,7 +85,7 @@ class CountersSerializer(serializers.Serializer):
 
 
 class WarningSerializer(serializers.Serializer):
-    code = serializers.ChoiceField(choices=("smart", "hook", "window", "other"))
+    code = serializers.ChoiceField(choices=("smart", "hook", "window", "vss", "other"))
     detail = serializers.CharField(max_length=512, allow_blank=True, default="")
 
 

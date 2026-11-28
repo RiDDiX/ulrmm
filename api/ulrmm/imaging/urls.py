@@ -61,5 +61,5 @@ urlpatterns = [
 
 urlpatterns += [
     path("transfers/<uuid:transfer_id>/" + op + "/", views.transfer, {"operation": op})
-    for op in ("begin", "part", "parts", "seal", "progress")
+    for op in ("begin", "part", "parts", "parts/list", "seal", "progress")
 ]

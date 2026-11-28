@@ -285,6 +285,8 @@ class ConfigSerializer(serializers.Serializer):
     keep_awake = serializers.BooleanField()
     priority = serializers.ChoiceField(choices=("background", "normal"))
     smart = serializers.ChoiceField(choices=("warn", "abort", "off"))
+    exclude_paging_files = serializers.BooleanField()
+    vss_writer_failure = serializers.ChoiceField(choices=("warn", "fail"))
     rpo_hours = serializers.IntegerField(min_value=0, max_value=8760)
     alert_failures = serializers.IntegerField(min_value=1, max_value=100)
 
@@ -430,6 +432,13 @@ class CaptureGrantSerializer(serializers.Serializer):
 class RestoreGrantSerializer(CaptureGrantSerializer):
     confirmed = serializers.BooleanField()
     target_agent_id = serializers.CharField(max_length=200)
+    # a drive letter of another disk: that volume instead of the system disk
+    volume = serializers.RegexField(
+        r"\A[A-Z]:\Z",
+        required=False,
+        allow_blank=True,
+        error_messages={"invalid": "Choose a backed-up volume of another disk."},
+    )
 
     def validate_confirmed(self, value):
         if not value:
