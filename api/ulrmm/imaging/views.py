@@ -118,6 +118,7 @@ from .storage import (
     imaging_root,
     newest_files,
     remove_image_file,
+    unavailable,
 )
 from .tasks import verify_image
 
@@ -1235,10 +1236,9 @@ def access(request, agent_id, image_id, direction):
                             "A block of this point is missing from the image store. Check the point again before restoring.",
                             409,
                         )
-            except StoreUnavailable:
-                return _problem(OTHER_STORE, 503)
-            except OSError:
-                return _problem("Imaging storage is unavailable.", 503)
+            # 409, not 503: the dashboard reads 503 as a lost server
+            except OSError as error:
+                return _problem(unavailable(error), 409)
     else:
         if image.status not in (ImageStatus.WAITING, ImageStatus.UPLOADING):
             return _problem("This image cannot accept a capture.", 409)
@@ -1308,8 +1308,8 @@ def _discard(request, agent, image):
 
     try:
         remove_image_file(image)
-    except OSError:
-        return _problem("Imaging storage is unavailable.", 503)
+    except OSError as error:
+        return _problem(unavailable(error), 409)
     for run in image.runs.select_for_update().filter(
         status__in=(RunStatus.DEFERRED, *OPEN_RUNS)
     ):
@@ -1529,8 +1529,8 @@ def delete_image(request, agent_id, image_id):
         )
     try:
         remove_image_file(image)
-    except OSError:
-        return _problem("Imaging storage is unavailable.", 503)
+    except OSError as error:
+        return _problem(unavailable(error), 409)
     # Parts and grants cascade; unreferenced blocks go to the orphan cleanup.
     image.delete()
     audit(agent, request.user.username, f"Client image {image_id} deleted.")

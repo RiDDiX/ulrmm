@@ -412,6 +412,27 @@ class ImagingTests(ULRMMTestCase):
         self.assertFalse(Path(self.root, "fleet", image).exists())
         self.assertEqual(capture.get(url, secure=True, **PUBLIC).status_code, 403)
 
+    def test_empty_foreign_destination_is_replaced_and_full_one_refused(self):
+        self.assertEqual(self._config().status_code, 200)
+        image = self._queue()
+        dest = Path(self.root, "fleet")
+        dest.mkdir()
+        os.chmod(dest, 0o755)
+        url, capture = self._issue(image, "capture")
+        self.assertEqual(self._manifest(url, capture, PUBLIC).status_code, 204)
+        self.assertEqual(self._chunk(url, capture, PUBLIC, b"part").status_code, 204)
+        self.assertEqual(dest.stat().st_mode & 0o777, 0o700)
+        os.chmod(dest, 0o755)
+        cancel = self.uri + f"images/{image}/cancel/"
+        response = self.client.post(cancel)
+        # 409, not 503: the dashboard shows the reason instead of "server lost"
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("mode 0700", response.json()["detail"])
+        self.assertTrue(Path(dest, image).exists())
+        os.chmod(dest, 0o700)
+        self.assertEqual(self.client.post(cancel).status_code, 204)
+        self.assertFalse(Path(dest, image).exists())
+
     def test_grant_rejects_wrong_disk_and_expired_credentials(self):
         self.assertEqual(self._config().status_code, 200)
         image = self._queue()

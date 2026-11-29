@@ -598,7 +598,7 @@ class LinuxFilesTests(ULRMMTestCase):
                 "imaging.blocks.stored", side_effect=StoreUnavailable(OTHER_STORE)
             ):
                 response = self.client.post(url, confirmation, format="json")
-            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.status_code, 409)
             self.assertEqual(response.json(), {"detail": OTHER_STORE})
             response = self.client.post(url, confirmation, format="json")
             self.assertEqual(response.status_code, 201, response.data)

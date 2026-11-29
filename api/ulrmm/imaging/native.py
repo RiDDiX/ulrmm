@@ -63,7 +63,7 @@ from .service import (
     set_status,
     usage_later,
 )
-from .storage import NO_SPACE, OTHER_STORE, StoreUnavailable
+from .storage import NO_SPACE, OTHER_STORE, StoreUnavailable, unavailable
 from .views import (
     RENEW_LIMIT,
     _check_storage,
@@ -1040,6 +1040,6 @@ def _deferral(agent, image, poll, state, fields, now):
         _check_storage(image)
     except StoreUnavailable:
         return ("store", OTHER_STORE), None
-    except OSError:
-        return ("store", "Imaging storage is unavailable."), None
+    except OSError as error:
+        return ("store", unavailable(error)), None
     return None, stop_at

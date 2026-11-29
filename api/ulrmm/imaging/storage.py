@@ -295,7 +295,12 @@ def directory(destination=None, *, create=False, internal=False):
                 pass
         fd = os.open(destination, flags, dir_fd=root_fd)
         try:
-            _private(fd)
+            try:
+                _private(fd)
+            except OSError:
+                fresh = _reclaim(root_fd, destination, fd, flags)
+                os.close(fd)
+                fd = fresh
             if internal:
                 _local_disk(fd)
             yield fd
@@ -303,6 +308,38 @@ def directory(destination=None, *, create=False, internal=False):
             os.close(fd)
     finally:
         os.close(root_fd)
+
+
+def _reclaim(root_fd, destination, fd, flags):
+    """An empty destination made by another user (a root shell, the NAS host)
+    is replaced by a private one; one that holds files stays refused."""
+    try:
+        empty = not os.listdir(fd)
+    except OSError:
+        empty = False
+    if not empty:
+        raise OSError(
+            f"Imaging folder {destination} must belong to the backend service user with mode 0700"
+        )
+    with suppress(FileNotFoundError):
+        os.rmdir(destination, dir_fd=root_fd)
+    with suppress(FileExistsError):
+        os.mkdir(destination, mode=0o700, dir_fd=root_fd)
+    os.fsync(root_fd)
+    fresh = os.open(destination, flags, dir_fd=root_fd)
+    try:
+        _private(fresh)
+    except OSError:
+        os.close(fresh)
+        raise
+    return fresh
+
+
+def unavailable(error):
+    """One dashboard sentence for a store that cannot be opened."""
+    if isinstance(error, (StoreUnavailable, UnconfirmedStorage)):
+        return str(error)
+    return f"Imaging storage is unavailable: {error}"[:255]
 
 
 def _name(lookup, number):
