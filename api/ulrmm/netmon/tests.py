@@ -266,6 +266,9 @@ class TestSnmp(ULRMMTestCase):
 
     @patch("netmon.probe.SNMP_RETRIES", 0)
     @patch("netmon.probe.SNMP_TIMEOUT", 0.5)
+    # the in-process responder needs up to a second for a page under coverage
+    @patch("netmon.probe.SNMP_LIMIT", 300)
+    @patch("netmon.probe.IF_SECONDS", 300)
     def test_round_trip(self):
         r = asyncio.run(self._poll(version="v2c", secret={"community": "c0mmunity"}))
         self.assertIn("PySNMP", r["sys_descr"])
