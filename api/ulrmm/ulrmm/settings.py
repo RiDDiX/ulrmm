@@ -280,6 +280,13 @@ if in_ci:
     REDIS_HOST = "localhost"
     ENROLL_SIGNING_KEY = "dWxybW0tdGVzdC1lbnJvbGwtc2lnbmluZy1rZXktMzI="
 
+for _key in ("ALLOWED_HOSTS", "CORS_ORIGIN_WHITELIST"):
+    if not globals()[_key]:
+        raise ImproperlyConfigured(
+            f"{_key} is empty. Set it in {Path(__file__).parent / 'local_settings.py'}: "
+            "ALLOWED_HOSTS = ['<api name>'], CORS_ORIGIN_WHITELIST = ['https://<dashboard name>']."
+        )
+
 
 def imaging_public_origin(hosts, port=None):
     # internet transfers default to the API host, nginx serves /imaging/transfers/ there

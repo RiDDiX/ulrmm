@@ -3,6 +3,7 @@
 
 import importlib.util
 import json
+import os
 import sys
 import types
 from pathlib import Path
@@ -11,6 +12,7 @@ from unittest.mock import PropertyMock, patch
 
 from django.conf import settings
 from django.core.cache import cache
+from django.core.exceptions import ImproperlyConfigured
 from django.db import connection
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
@@ -403,6 +405,29 @@ class TestRedisPassword(ULRMMTestCase):
         self.assertEqual(conf.REDIS_URL, f"redis://{conf.REDIS_HOST}:6379")
         self.assertEqual(celery_app.conf.broker_url, settings.REDIS_URL)
         self.assertEqual(celery_app.conf.result_backend, settings.REDIS_URL)
+
+
+class TestSettingsNames(ULRMMTestCase):
+    def test_empty_names_name_the_key(self):
+        path = Path(settings.BASE_DIR) / "ulrmm" / "settings.py"
+        for key in ("ALLOWED_HOSTS", "CORS_ORIGIN_WHITELIST"):
+            local = types.ModuleType("ulrmm.local_settings")
+            local.ALLOWED_HOSTS = ["api.example.com"]
+            local.CORS_ORIGIN_WHITELIST = ["https://rmm.example.com"]
+            setattr(local, key, [])
+            spec = importlib.util.spec_from_file_location("ulrmm.settings_copy", path)
+            module = importlib.util.module_from_spec(spec)
+            with (
+                patch.dict(sys.modules, {"ulrmm.local_settings": local}),
+                # CI fills both lists in after local_settings
+                patch.dict(os.environ),
+                self.assertRaisesRegex(
+                    ImproperlyConfigured,
+                    rf"^{key} is empty\. Set it in .*local_settings\.py",
+                ),
+            ):
+                os.environ.pop("GHACTIONS", None)
+                spec.loader.exec_module(module)
 
 
 class TestSmsTest(ULRMMTestCase):
