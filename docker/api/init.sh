@@ -79,7 +79,14 @@ manage collectstatic --no-input
 set_admin False
 trap - EXIT
 log "initial_db_setup"
-manage initial_db_setup
+mesh_renames=${LS%.py}.mesh-renames
+if [ -s "$mesh_renames" ]; then
+  mapfile -t previous_sites <"$mesh_renames"
+  manage initial_db_setup --previous-mesh-sites "${previous_sites[@]}"
+  rm -- "$mesh_renames"
+else
+  manage initial_db_setup
+fi
 
 if manage shell -c 'import sys; from accounts.models import User; sys.exit(0 if User.objects.filter(is_superuser=True).exists() else 1)'; then
   log "superuser exists"

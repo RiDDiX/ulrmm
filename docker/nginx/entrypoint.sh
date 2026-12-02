@@ -29,16 +29,14 @@ if [ -n "${SERVER_IP:-}" ]; then
 else
   : "${API_DOMAIN:?}" "${APP_DOMAIN:?}" "${MESH_DOMAIN:?}" "${ROOT_DOMAIN:?}"
   api=$API_DOMAIN app=$APP_DOMAIN mesh=$MESH_DOMAIN
-fi
-
-if [ ! -f "$cert" ] || [ ! -f "$key" ]; then
-  if [ "$ULRMM_TLS" != selfsigned ]; then
+  if [ "$ULRMM_TLS" = selfsigned ]; then
+    ensure_names_cert "$cert" "$key" "$ROOT_DOMAIN" "$api" "$app" "$mesh" ||
+      lib_die "could not create the self-signed certificate."
+    [ "$NAMES_CERT_ISSUED" = false ] ||
+      lib_warn "Self-signed: open https://${api}, https://${app} and https://${mesh} once in every admin browser and accept the certificate (or import it: docker compose cp nginx:${cert} ulrmm.pem); all three names have to resolve to this host on admin PCs and agent machines."
+  elif [ ! -f "$cert" ] || [ ! -f "$key" ]; then
     lib_die "ULRMM_TLS=${ULRMM_TLS} but ${cert} or ${key} is missing. Mount them or set ULRMM_TLS=selfsigned."
   fi
-  lib_info "Creating a self-signed certificate for ${ROOT_DOMAIN} and *.${ROOT_DOMAIN}"
-  self_cert -newkey rsa:4096 -nodes -keyout "$key" -out "$cert" -subj "/CN=${ROOT_DOMAIN}" \
-    -addext "subjectAltName=DNS:${ROOT_DOMAIN},DNS:*.${ROOT_DOMAIN}" ||
-    lib_die "could not create the self-signed certificate."
 fi
 
 # sockets and loopback ports of the native install become service names

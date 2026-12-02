@@ -4,21 +4,26 @@
 
 """Writes /settings/local_settings.py for the compose stack from the
 environment, the way install.sh and the install_lib ensure_* helpers do.
-An existing file only gets the keys it lacks appended; values are never
-rewritten (a new pepper or field key would lock agents and columns out)."""
+An existing file gets the keys it lacks appended. Of the values it has, only
+the ones derived from the names (NAMED) follow .env on every start, like the
+nginx sites do; the others are never rewritten (a new pepper or field key
+would lock agents and columns out)."""
 
+import ast
 import base64
 import ipaddress
 import json
 import os
-import re
 import secrets
 import string
 import sys
+import tempfile
+from pathlib import Path
 
 PATH = "/settings/local_settings.py"
 TOKEN_FILE = "/mesh-data/ulrmm-logintokenkey"
 ALNUM = string.ascii_letters + string.digits
+NAMED = ("ALLOWED_HOSTS", "CORS_ORIGIN_WHITELIST", "MESH_SITE", "ULRMM_AGENT_PUBIP_URL")
 
 
 def rand(n: int) -> str:
@@ -107,26 +112,121 @@ def entries() -> list[tuple[str, str]]:
     return out
 
 
+def write_settings(path: Path, text: str) -> None:
+    fh = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False)
+    try:
+        with fh:
+            fh.write(text)
+        os.replace(fh.name, path)
+    finally:
+        Path(fh.name).unlink(missing_ok=True)
+
+
 def main() -> None:
-    existing = ""
-    if os.path.exists(PATH):
-        with open(PATH) as fh:
-            existing = fh.read()
-    else:
-        with open(PATH, "w") as fh:
-            fh.write(
-                "# SPDX-FileCopyrightText: 2026 RiDDiX / Maximilian Hammerschmid\n"
-                "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
-            )
-    os.chmod(PATH, 0o600)
-    added = []
-    with open(PATH, "a") as fh:
-        for key, literal in entries():
-            if re.search(rf"^{key}\s*=", existing, re.M):
-                continue
-            fh.write(f"\n{key} = {literal}\n")
+    path = Path(PATH)
+    text = (
+        path.read_text()
+        if path.exists()
+        else (
+            "# SPDX-FileCopyrightText: 2026 RiDDiX / Maximilian Hammerschmid\n"
+            "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
+        )
+    )
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as e:
+        sys.exit(
+            f"render_settings: {PATH} line {e.lineno}: {e.msg}. Django cannot import it either, fix it by hand"
+        )
+    assignments = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    assignments[target.id] = stmt
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.value
+        ):
+            assignments[stmt.target.id] = stmt
+
+    added, updated, edits = [], [], []
+    previous_mesh = None
+    for key, literal in entries():
+        if key not in assignments:
+            text += f"\n{key} = {literal}\n"
             added.append(key)
-    print(f"render_settings: {PATH} " + (", ".join(added) or "unchanged"))
+            continue
+        if key not in NAMED:
+            continue
+        stmt = assignments[key]
+        node = stmt.value
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) != 1:
+            sys.exit(f"render_settings: put {key} in its own assignment in {PATH}")
+        if key in ("ALLOWED_HOSTS", "CORS_ORIGIN_WHITELIST"):
+            if not isinstance(node, ast.List):
+                print(
+                    f"render_settings: WARNING: {key} in {PATH} is not a list, left as is",
+                    file=sys.stderr,
+                )
+                continue
+            if node.elts:
+                # The first entry is generated. Keep aliases and comments verbatim.
+                node = node.elts[0]
+                literal = s(ast.literal_eval(literal)[0])
+        try:
+            old = ast.literal_eval(node)
+        except (ValueError, SyntaxError):
+            # computed by the operator, e.g. from os.environ
+            print(
+                f"render_settings: WARNING: {key} in {PATH} is not a literal, left as is",
+                file=sys.stderr,
+            )
+            continue
+        if key == "ALLOWED_HOSTS" and isinstance(old, str):
+            try:
+                ipaddress.IPv4Address(old)
+                was_ip = True
+            except ValueError:
+                was_ip = False
+            if was_ip != bool(os.environ.get("SERVER_IP")):
+                sys.exit(
+                    "render_settings: cannot switch an existing stack between DNS and IP mode"
+                )
+        if old == ast.literal_eval(literal):
+            continue
+        if key == "MESH_SITE" and old:
+            previous_mesh = old
+        edits.append(
+            (
+                node.lineno,
+                node.col_offset,
+                node.end_lineno,
+                node.end_col_offset,
+                literal,
+            )
+        )
+        updated.append(f"{key} to {literal}")
+
+    # AST columns count UTF-8 bytes. Apply edits backwards to keep offsets valid.
+    lines = text.encode().splitlines(keepends=True)
+    for start, col, end, end_col, literal in sorted(edits, reverse=True):
+        lines[start - 1 : end] = [
+            lines[start - 1][:col] + literal.encode() + lines[end - 1][end_col:]
+        ]
+    if previous_mesh:
+        # Keep the comparison values across failed init runs, including later renames.
+        pending = path.with_suffix(".mesh-renames")
+        names = pending.read_text().splitlines() if pending.exists() else []
+        if previous_mesh not in names:
+            write_settings(pending, "\n".join([*names, previous_mesh]) + "\n")
+    if added or updated or not path.exists():
+        write_settings(path, b"".join(lines).decode())
+    os.chmod(path, 0o600)
+    parts = [", ".join(added)] if added else []
+    parts += [f"updated {u}" for u in updated]
+    print(f"render_settings: {PATH} " + ("; ".join(parts) or "unchanged"))
 
 
 if __name__ == "__main__":

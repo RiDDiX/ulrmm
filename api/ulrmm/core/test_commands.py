@@ -13,7 +13,7 @@ from django.core.management import call_command
 from django.test import SimpleTestCase, override_settings
 from model_bakery import baker
 
-from ulrmm.test import ULRMMTestCase
+from ulrmm.test import LOCMEM_CACHE, ULRMMTestCase
 
 
 def run(*args) -> str:
@@ -25,6 +25,22 @@ def run(*args) -> str:
 class TestCoreCommands(ULRMMTestCase):
     def setUp(self):
         self.setup_coresettings()
+
+    @override_settings(CACHES=LOCMEM_CACHE)
+    def test_initial_db_setup_moves_only_previous_generated_mesh_sites(self):
+        from core.utils import get_core_settings
+
+        old = settings.MESH_SITE
+        self.assertEqual(get_core_settings().mesh_site, old)
+        with override_settings(MESH_SITE="https://mesh.new.lan"):
+            run("initial_db_setup", "--previous-mesh-sites", old)
+            self.assertEqual(get_core_settings().mesh_site, settings.MESH_SITE)
+            self.coresettings.mesh_site = "https://external.example.com"
+            self.coresettings.save(update_fields=["mesh_site"])
+            run("initial_db_setup", "--previous-mesh-sites", old)
+            self.assertEqual(
+                get_core_settings().mesh_site, "https://external.example.com"
+            )
 
     def test_get_config_prints_one_value(self):
         self.assertEqual(run("get_config", "api"), settings.ALLOWED_HOSTS[0] + "\n")
