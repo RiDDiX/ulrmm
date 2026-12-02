@@ -7,7 +7,7 @@
 #
 #   bash ulrmm/install.sh [options]        (--help lists them)
 
-SCRIPT_VERSION="104"
+SCRIPT_VERSION="105"
 
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 GREEN='\033[0;32m'

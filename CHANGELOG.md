@@ -1,5 +1,24 @@
 # Server changelog
 
+## 1.02.12.2026 (2026-12-02)
+
+- network devices: every device has a type (printer, switch, router, firewall, access point, NAS, UPS, other); devices that already had a printer monitor become printers
+- network devices: VLANs per site with VLAN ID, name, subnets and the device and agent types allowed in them, typed in or imported from the UniFi and OPNsense integrations. A device in a VLAN its type is not allowed in turns degraded and alerts through its network alert. An agent (server or workstation) in such a VLAN raises a VLAN alert; agents are checked every 15 minutes and notification routes get the source "vlan". For agents only addresses inside the site's VLAN subnets count, so laptops away from the site and container networks raise nothing
+- printers: the printer monitor reads colour, type and class of every supply, the printer status and its error states (paper jam, no paper, door open, offline, service requested and others), model, serial number and the page counter (only when the printer counts in pages). Errors that stop printing count as an error, low supplies and warning states as a warning
+- printers: one reading per supply and day is kept for 400 days; the supplies view shows the last 90 days, the last cartridge change, pages per day and an estimate of the days left
+- printers: a printer that reports its levels only as "some left" no longer raises an error alert
+- printers: table columns are read one at a time, so printers that answer only one value per request (seen on an HP OfficeJet Pro 9010) are read completely; before, they showed no supplies
+- switches: the up/down port count covers all interfaces up to 512 per device; before, only the first 64 were counted
+- installer: the self-signed certificate covers the dashboard, API and Mesh names and is reused only when it covers all of them; a check after the install tests the login path, and the summary names every address whose certificate the browser has to accept
+- Docker: the names from `.env` reach `local_settings.py` and the Mesh site without touching other settings; self-signed certificates cover all three names; `HTTPS_PORT` works behind a reverse proxy
+- settings: an empty `ALLOWED_HOSTS` or `CORS_ORIGIN_WHITELIST` stops the server with a message that names `local_settings.py`
+- backups: an empty store folder created by another user (for example from a root shell) is replaced by a private one; a refused folder answers 409 with the reason instead of a 503, which the dashboard showed as a lost server
+- README: accepting the self-signed certificate per name, the limits of `HTTPS_PORT` and a troubleshooting entry for "The server cannot be reached"
+
+### Changes in behaviour
+
+- a printer monitor also reacts to the printer's own error states: a printer that reports "service requested", "no paper" or a paper jam raises an error alert even when its supplies are fine
+
 ## 1.28.11.2026 (2026-11-28)
 
 - agents update to 1.28.11.2026
