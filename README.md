@@ -377,9 +377,21 @@ Prerequisites: Docker Engine 29 or newer with Compose v2, the three DNS names
 (API, dashboard, MeshCentral) under one root domain pointing at the host, and
 a certificate for them, or one IPv4 address of the host in
 [IP mode](#ip-mode-internal-no-dns) (`SERVER_IP` and `compose.ip.yml`). `ULRMM_TLS=own` mounts your `fullchain.pem` and
-`privkey.pem`; `ULRMM_TLS=selfsigned` lets nginx create a wildcard
-certificate for the root domain on the first start, as `install.sh --insecure`
-does. The repositories `ulrmm-web`, `ulrmm-scripts` and `ulrmm-agent` must be
+`privkey.pem`; `ULRMM_TLS=selfsigned` lets nginx create a certificate for the
+root domain, its wildcard and the three names on the first start, as
+`install.sh --insecure` does (accept it once per name, see
+[Server requirements](#server-requirements)). nginx publishes `HTTPS_PORT`, but
+the dashboard, CORS and the agents always use `https://<name>` on 443: another
+port only works behind a reverse proxy that serves the three names on 443.
+Changed names in `.env` reach `local_settings.py` (`ALLOWED_HOSTS`,
+`CORS_ORIGIN_WHITELIST`, `MESH_SITE`, `ULRMM_AGENT_PUBIP_URL`) on the next
+`docker compose up -d`. Init updates the primary API host and dashboard origin,
+preserves additional entries, and moves remote-control links that used the old
+generated MeshCentral URL. The init log lists changed settings. If a new name
+falls outside the self-signed certificate, nginx issues a replacement with the
+same key. Import the replacement on admin PCs that trusted the old certificate.
+
+The repositories `ulrmm-web`, `ulrmm-scripts` and `ulrmm-agent` must be
 reachable from the host for `docker compose build`, the script library clone
 in `init` and the agents job, either with access to the default URLs
 (`ULRMM_WEB_TOKEN` and `ULRMM_SCRIPTS_TOKEN` in `.env`, `ULRMM_GIT_TOKEN` in
@@ -528,6 +540,13 @@ For a test VM or a LAN without a public DNS zone there are two ways:
    at the server's IP to your local DNS (router, Pi-hole, AdGuard Home, dnsmasq).
    That is one record, not one per name. Without a local DNS server, the three
    names go into the hosts file of every admin PC and every agent machine.
+   The browser accepts a self-signed certificate per name, and the dashboard
+   loads its data from the API name in the background, where no warning can
+   show: open `https://<api name>`, `https://<dashboard name>` and
+   `https://<mesh name>` once each in every admin browser and accept the
+   certificate, or import it (`/etc/ssl/ulrmm/cert.pem`, commands under
+   [IP mode](#ip-mode-internal-no-dns)). The installer prints the three URLs
+   at the end.
 2. [IP mode](#ip-mode-internal-no-dns): no names at all, the server runs on one
    IPv4 address with one port per service.
 
@@ -1513,6 +1532,15 @@ No script does these:
   update until `bash /rmm/riddix/agents/build_agents.sh` succeeds.
 - Agents on the same LAN as the server cannot connect: see the hairpin NAT note
   under [installation](#what-the-installer-leaves-behind).
+- The login says "The server cannot be reached" while MeshCentral works: open
+  `https://<api name>/core/health/` in the same browser. A certificate warning
+  or no answer means the certificate is not accepted for the API name or the
+  name does not resolve on that PC (see
+  [Server requirements](#server-requirements)). If it answers, open the
+  dashboard only by its configured name, `https://<dashboard name>`: the API
+  lets only that origin in (`CORS_ORIGIN_WHITELIST` in `local_settings.py`), not
+  the IP address or another name by default. The installer checks the login
+  preflight and API health through the local nginx and warns if either fails.
 
 ## Development and gates
 
