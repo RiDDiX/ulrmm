@@ -39,7 +39,7 @@ class PermissionQuerySet(models.QuerySet):
 
         model_name = self.model._meta.label.split(".", 1)[1]
 
-        if model_name in ("Agent", "Deployment", "NetworkDevice"):
+        if model_name in ("Agent", "Deployment", "NetworkDevice", "Vlan"):
             parts = []
             if has_clients:
                 parts.append(Q(site__client__in=can_view_clients))

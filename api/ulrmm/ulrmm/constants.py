@@ -50,6 +50,7 @@ ORPHANED_WIN_TASK_LOCK = "orphaned-win-task-lock-key"
 SYNC_MESH_PERMS_TASK_LOCK = "sync-mesh-perms-lock-key"
 CACHE_DB_FIELDS_TASK_LOCK = "cache-db-fields-task-lock-key"
 NETMON_POLL_LOCK = "netmon-poll-lock-key"
+NETMON_VLAN_LOCK = "netmon-vlan-lock-key"
 SCHED_TASK_RUNNER_LOCK = "sched-task-runner-lock-key"
 
 ULRMM_WS_MAX_SIZE = getattr(settings, "ULRMM_WS_MAX_SIZE", 100 * 2**20)
@@ -238,6 +239,7 @@ class AlertType(models.TextChoices):
     NETWORK = "network", "Network"
     AGENT = "agent", "Agent"
     BACKUP = "backup", "Backup"
+    VLAN = "vlan", "VLAN"
 
 
 class AlertTemplateActionType(models.TextChoices):

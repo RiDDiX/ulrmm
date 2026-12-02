@@ -357,6 +357,27 @@ class TestScanTask(ULRMMTestCase):
             {"sysName": "sw1", "sysDescr": "Switch"},
         )
 
+    @patch("netmon.probe.walk", new_callable=AsyncMock)
+    @patch("netmon.probe.get", new_callable=AsyncMock)
+    def test_snmp_reads_no_interfaces(self, get, walk, *_):
+        from netmon.probe import SYS_DESCR, SYS_NAME, SYS_UPTIME
+
+        get.return_value = ["sw1", 500, "Switch"]
+        scan = self.scan(snmp=True, snmp_community=_encrypted("s3cret"))
+        scan = self.run_scan(scan)
+        self.assertEqual(scan.status, ScanStatus.DONE)
+        # the real snmp_poll: one GET of the system group per host, no walk
+        self.assertTrue(get.await_count)
+        self.assertEqual(
+            {c.args[1:] for c in get.await_args_list},
+            {(SYS_NAME, SYS_UPTIME, SYS_DESCR)},
+        )
+        walk.assert_not_called()
+        self.assertEqual(
+            DiscoveredDevice.objects.get(ip="192.168.178.5").snmp,
+            {"sysName": "sw1", "sysDescr": "Switch"},
+        )
+
     @override_settings(CACHES=LOCMEM_CACHE)
     def test_one_scan_at_a_time(self, ping, *_):
         cache.add(SCAN_LOCK, 1, 60)

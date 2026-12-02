@@ -273,6 +273,9 @@ def dashboard_info(request):
             "can_manage_server_updates": not getattr(settings, "HOSTED", False)
             and _has_perm(request, "can_manage_server_updates"),
             "can_run_autotasks": _has_perm(request, "can_run_autotasks"),
+            "can_manage_network_devices": _has_perm(
+                request, "can_manage_network_devices"
+            ),
             "is_superuser": has_superuser_rights(user),
         }
     )

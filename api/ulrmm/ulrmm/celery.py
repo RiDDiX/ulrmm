@@ -106,6 +106,7 @@ BEAT_TABLE = (
         crontab(minute=40, hour=5),
     ),
     ("netmon-poll", "netmon.tasks.poll_network_devices", every_minute),
+    ("netmon-vlan-agents", "netmon.tasks.check_agent_vlans", crontab(minute="*/15")),
     ("maintenance-schedules", "patches.tasks.maintenance_schedule_task", every_minute),
     (
         "ulrmm-reports-scheduler",

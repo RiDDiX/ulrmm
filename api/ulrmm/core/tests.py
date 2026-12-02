@@ -508,3 +508,13 @@ class TestDashInfoSuperuser(ULRMMTestCase):
             self.client.force_authenticate(user=user)
             r = self.client.get("/core/dashinfo/")
             self.assertIs(r.data["is_superuser"], expected)
+
+    def test_can_manage_network_devices(self):
+        for user, expected in (
+            (self.create_user_with_roles(["can_list_network_devices"]), False),
+            (self.create_user_with_roles(["can_manage_network_devices"]), True),
+            (baker.make("accounts.User", is_superuser=True, role=None), True),
+        ):
+            self.client.force_authenticate(user=user)
+            r = self.client.get("/core/dashinfo/")
+            self.assertIs(r.data["can_manage_network_devices"], expected)

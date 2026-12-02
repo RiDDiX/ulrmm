@@ -20,6 +20,7 @@ SOURCES = (
     "license",
     "laps",
     "backup",
+    "vlan",
 )
 
 

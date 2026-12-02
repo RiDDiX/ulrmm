@@ -220,7 +220,8 @@ class TestSnmp(ULRMMTestCase):
 
     PORT = 16163
 
-    async def _poll(self, **kwargs):
+    async def _poll(self, columns=None, **kwargs):
+        """columns: {column OID: {index: value}} the responder serves too."""
         from pysnmp.carrier.asyncio.dgram import udp
         from pysnmp.entity import config, engine
         from pysnmp.entity.rfc3413 import cmdrsp, context
@@ -243,6 +244,19 @@ class TestSnmp(ULRMMTestCase):
         )
         config.add_vacm_user(eng, 3, "monitor", "authPriv", (1, 3, 6, 1, 2, 1))
         ctx = context.SnmpContext(eng)
+        mibs = ctx.get_mib_instrum().get_mib_builder()
+        scalar, instance = mibs.import_symbols(
+            "SNMPv2-SMI", "MibScalar", "MibScalarInstance"
+        )
+        objects = []
+        for column, cells in (columns or {}).items():
+            oid = tuple(int(p) for p in column.rstrip(".").split("."))
+            objects.append(scalar(oid, next(iter(cells.values())).clone()))
+            for index, value in cells.items():
+                index = tuple(int(p) for p in str(index).split("."))
+                objects.append(instance(oid, index, value))
+        if objects:
+            mibs.export_symbols("__NETMON-TEST-MIB", *objects)
         cmdrsp.GetCommandResponder(eng, ctx)
         cmdrsp.BulkCommandResponder(eng, ctx)
         try:
@@ -267,7 +281,17 @@ class TestSnmp(ULRMMTestCase):
         r = asyncio.run(
             self._poll(version="v2c", secret={"community": "c0mmunity"}, printer=True)
         )
-        self.assertEqual(r["printer"], {"supplies": [], "pages": None})
+        self.assertEqual(
+            r["printer"],
+            {
+                "model": "",
+                "serial": "",
+                "status": "unknown",
+                "errors": [],
+                "pages": None,
+                "supplies": [],
+            },
+        )
 
         with self.assertRaises(probe.ProbeError):
             asyncio.run(self._poll(version="v2c", secret={"community": "wrong"}))
@@ -275,6 +299,407 @@ class TestSnmp(ULRMMTestCase):
         with self.assertRaises(probe.ProbeError) as e:
             asyncio.run(self._poll(version="v3", user="monitor", secret=bad))
         self.assertNotIn("wrong-auth-key", str(e.exception))
+
+    # the in-process responder needs up to a second for a page under coverage
+    @patch("netmon.probe.SNMP_LIMIT", 300)
+    @patch("netmon.probe.IF_SECONDS", 300)
+    @patch("netmon.probe.SNMP_RETRIES", 0)
+    @patch("netmon.probe.SNMP_TIMEOUT", 10)
+    def test_interfaces_are_walked_to_the_end(self):
+        from pysnmp.proto.api import v2c
+
+        def table(rows):
+            admin = {i: v2c.Integer(2 if i % 10 == 0 else 1) for i in range(1, rows)}
+            oper = {i: v2c.Integer(1 if i % 3 else 2) for i in range(1, rows)}
+            return {probe.IF_ADMIN: admin, probe.IF_OPER: oper}
+
+        v2c_secret = {"version": "v2c", "secret": {"community": "c0mmunity"}}
+        # 99 rows, more than one GETBULK page: 90 admin up, 30 of them down
+        r = asyncio.run(self._poll(table(100), **v2c_secret))
+        self.assertEqual((r["if_up"], r["if_down"]), (60, 30))
+        self.assertNotIn("if_truncated", r)
+        # the system group only, as discovery reads it
+        r = asyncio.run(self._poll(table(100), **v2c_secret, interfaces=False))
+        self.assertIn("PySNMP", r["sys_descr"])
+        self.assertNotIn("if_up", r)
+
+        r = asyncio.run(self._poll(table(600), **v2c_secret))
+        admin_up = [i for i in range(1, 513) if i % 10]
+        down = sum(1 for i in admin_up if i % 3 == 0)
+        self.assertEqual((r["if_up"], r["if_down"]), (len(admin_up) - down, down))
+        self.assertIs(r["if_truncated"], True)
+
+    @patch("netmon.probe.SNMP_LIMIT", 300)
+    @patch("netmon.probe.SNMP_RETRIES", 0)
+    @patch("netmon.probe.SNMP_TIMEOUT", 10)
+    def test_printer(self):
+        from pysnmp.proto.api import v2c
+
+        def supply(colorant, cls, kind, name, top, level):
+            return dict(
+                zip((3, 4, 5, 6, 8, 9), (colorant, cls, kind, name, top, level))
+            )
+
+        # the printer is hrDevice 2, its tables are indexed with it; the
+        # address serves a second printer, hrDevice 3
+        rows = {
+            "2.1": supply(1, 3, 3, "Black Toner", 100, 8),
+            "2.2": supply(2, 3, 21, "Cyan Cartridge", -2, -3),
+            "2.3": supply(0, 4, 4, "Waste Toner Box", 1000, 900),
+            "2.4": supply(3, 3, 9, "Imaging Drum", -2, -2),
+            "3.1": supply(1, 3, 3, "Other Black", 100, 1),
+        }
+        columns = {
+            probe.HR_PRINTER_STATUS: {2: v2c.Integer(4), 3: v2c.Integer(3)},
+            probe.HR_PRINTER_ERRORS: {2: v2c.OctetString(b"\x04\x80")},
+            probe.HR_DEVICE_DESCR: {
+                1: v2c.OctetString("CPU"),
+                2: v2c.OctetString("HP LaserJet M404"),
+            },
+            probe.PRT_SERIAL: {2: v2c.OctetString("PHB1234567")},
+            probe.PRT_COLORANT: {
+                "2.1": v2c.OctetString("black"),
+                "2.2": v2c.OctetString("cyan"),
+                "2.3": v2c.OctetString("magenta"),
+                "3.1": v2c.OctetString("yellow"),
+            },
+            # impressions, lines, impressions
+            probe.PRT_UNIT: {
+                "2.1": v2c.Integer(7),
+                "2.2": v2c.Integer(6),
+                "3.1": v2c.Integer(7),
+            },
+            probe.PRT_PAGES: {
+                "2.1": v2c.Counter32(12345),
+                "2.2": v2c.Counter32(99),
+                "3.1": v2c.Counter32(777),
+            },
+        }
+        for c in (3, 4, 5, 8, 9):
+            columns[f"{probe.PRT_SUPPLY}{c}"] = {
+                k: v2c.Integer(row[c]) for k, row in rows.items()
+            }
+        columns[f"{probe.PRT_SUPPLY}6"] = {
+            k: v2c.OctetString(row[6]) for k, row in rows.items()
+        }
+        # a column that ends before the others
+        del columns[f"{probe.PRT_SUPPLY}4"]["2.4"]
+        import pysnmp.hlapi.v3arch.asyncio as hlapi
+
+        identify, names = hlapi.ObjectIdentity, []
+
+        def identity(oid):
+            names.append(oid)
+            return identify(oid)
+
+        with patch.object(
+            hlapi, "bulk_cmd", side_effect=hlapi.bulk_cmd
+        ) as bulk, patch.object(hlapi, "ObjectIdentity", side_effect=identity):
+            r = asyncio.run(
+                self._poll(
+                    columns,
+                    version="v2c",
+                    secret={"community": "c0mmunity"},
+                    printer=True,
+                )
+            )
+        # every column on its own, one varbind per GETBULK; rows of printer 2
+        self.assertEqual({len(c.args[6:]) for c in bulk.await_args_list}, {1})
+        for c in (3, 4, 5, 6, 8, 9):
+            self.assertIn(f"{probe.PRT_SUPPLY}{c}.2", names)
+        printer = r["printer"]
+        self.assertEqual(
+            {k: printer[k] for k in ("model", "serial", "status", "errors", "pages")},
+            {
+                "model": "HP LaserJet M404",
+                "serial": "PHB1234567",
+                "status": "printing",
+                "errors": ["paper jam", "input tray missing"],
+                "pages": 12345,
+            },
+        )
+        self.assertEqual(
+            printer["supplies"],
+            [
+                {
+                    "key": "2.1",
+                    "name": "Black Toner",
+                    "color": "black",
+                    "type": "toner",
+                    "class": "consumed",
+                    "level": 8,
+                    "max": 100,
+                    "percent": 8,
+                    "state": "ok",
+                },
+                {
+                    "key": "2.2",
+                    "name": "Cyan Cartridge",
+                    "color": "cyan",
+                    "type": "toner cartridge",
+                    "class": "consumed",
+                    "level": -3,
+                    "max": -2,
+                    "percent": None,
+                    "state": "some",
+                },
+                {
+                    "key": "2.3",
+                    "name": "Waste Toner Box",
+                    "color": "",
+                    "type": "waste toner",
+                    "class": "receptacle",
+                    "level": 900,
+                    "max": 1000,
+                    "percent": 90,
+                    "state": "ok",
+                },
+                {
+                    "key": "2.4",
+                    "name": "Imaging Drum",
+                    "color": "magenta",
+                    "type": "drum",
+                    "class": "other",
+                    "level": -2,
+                    "max": -2,
+                    "percent": None,
+                    "state": "unknown",
+                },
+            ],
+        )
+        check = probe.printer_check({"type": "printer", "threshold": 15}, printer)
+        self.assertEqual(
+            (check["status"], check["message"]),
+            ("error", "paper jam, input tray missing; low: Black Toner 8%"),
+        )
+
+    def test_one_row_agent(self):
+        """The HP OfficeJet Pro 9010 as measured: a GETBULK with several
+        varbinds gets an empty message, one with a single varbind exactly
+        one row, whatever the repetitions."""
+        from pysnmp.proto import rfc1905
+        from pysnmp.proto.api import v2c
+
+        def key(oid):
+            return tuple(int(p) for p in oid.split("."))
+
+        class OneRowAgent:
+            def __init__(self, table):
+                self.values = table
+                self.rows = sorted(table.items(), key=lambda kv: key(kv[0]))
+                self.bulks = []
+
+            def ContextData(self):
+                return None
+
+            def ObjectIdentity(self, oid):
+                return oid
+
+            def ObjectType(self, identity):
+                return identity
+
+            async def bulk_cmd(self, *args, lookupMib):
+                varbinds = args[6:]
+                self.bulks.append(len(varbinds))
+                if len(varbinds) != 1:
+                    return "Empty SNMP response message", 0, 0, []
+                for oid, value in self.rows:
+                    if key(oid) > key(varbinds[0]):
+                        return None, 0, 0, [(oid, value)]
+                return None, 0, 0, [(varbinds[0], rfc1905.EndOfMibView(""))]
+
+            async def get_cmd(self, *args, lookupMib):
+                missing = rfc1905.NoSuchInstance("")
+                return None, 0, 0, [(o, self.values.get(o, missing)) for o in args[4:]]
+
+        inks = ("cyan", "magenta", "yellow", "black")
+        table = {
+            probe.HR_PRINTER_STATUS + "1": v2c.Integer(1),
+            probe.HR_PRINTER_ERRORS + "1": v2c.OctetString(b"\x01"),
+            probe.HR_DEVICE_DESCR + "1": v2c.OctetString("HP OfficeJet Pro 9010"),
+            probe.PRT_UNIT + "1.1": v2c.Integer(7),
+            probe.PRT_PAGES + "1.1": v2c.Counter32(398),
+        }
+        for i, (ink, level) in enumerate(zip(inks, (0, 11, 7, 51)), 1):
+            supply = {3: i, 4: 3, 5: 5, 6: f"{ink} ink HP 3JA2{i}A", 8: 100, 9: level}
+            for c, value in supply.items():
+                kind = v2c.OctetString if c == 6 else v2c.Integer
+                table[f"{probe.PRT_SUPPLY}{c}.1.{i}"] = kind(value)
+            table[f"{probe.PRT_COLORANT}1.{i}"] = v2c.OctetString(f"{ink} ink")
+        for i, (admin, oper) in enumerate(((1, 1), (1, 2), (1, 1), (2, 2)), 1):
+            table[f"{probe.IF_ADMIN}{i}"] = v2c.Integer(admin)
+            table[f"{probe.IF_OPER}{i}"] = v2c.Integer(oper)
+        agent = OneRowAgent(table)
+        snmp = (agent, None, None, None)
+
+        block = {}
+        asyncio.run(probe.printer_poll(snmp, block))
+        self.assertEqual(
+            {k: block[k] for k in ("model", "status", "errors", "pages")},
+            {
+                "model": "HP OfficeJet Pro 9010",
+                "status": "other",
+                "errors": ["service requested"],
+                "pages": 398,
+            },
+        )
+        self.assertNotIn("error", block)
+        self.assertEqual(
+            [
+                (s["name"], s["color"], s["type"], s["percent"])
+                for s in block["supplies"]
+            ],
+            [
+                ("cyan ink HP 3JA21A", "cyan ink", "ink", 0),
+                ("magenta ink HP 3JA22A", "magenta ink", "ink", 11),
+                ("yellow ink HP 3JA23A", "yellow ink", "ink", 7),
+                ("black ink HP 3JA24A", "black ink", "ink", 51),
+            ],
+        )
+        self.assertEqual(asyncio.run(probe.interface_counts(snmp)), (2, 1, False))
+        self.assertEqual(set(agent.bulks), {1})
+        check = probe.printer_check({"type": "printer", "threshold": 15}, block)
+        self.assertEqual(
+            (check["status"], check["message"]),
+            (
+                "error",
+                "service requested; low: cyan ink HP 3JA21A 0%,"
+                " magenta ink HP 3JA22A 11%, yellow ink HP 3JA23A 7%",
+            ),
+        )
+
+    def test_failed_supply_read_is_no_answer(self):
+        from pysnmp.proto.api import v2c
+
+        async def get(snmp, *oids):
+            if oids[0] == probe.SYS_NAME:
+                return [v2c.OctetString("prn"), v2c.TimeTicks(1), v2c.OctetString("")]
+            idle = v2c.Integer(3)
+            return [idle, v2c.OctetString(b"\x00"), v2c.OctetString("M404"), b""]
+
+        failing = True
+
+        async def walk(snmp, columns, limit):
+            if failing and columns[0].startswith(probe.PRT_SUPPLY):
+                raise probe.ProbeError("No SNMP response received before timeout")
+            return []
+
+        def poll():
+            with patch("netmon.probe.get", side_effect=get), patch(
+                "netmon.probe.walk", side_effect=walk
+            ):
+                return asyncio.run(
+                    probe.snmp_poll(
+                        "127.0.0.1", self.PORT, "v2c", {"community": "c"}, printer=True
+                    )
+                )["printer"]
+
+        m = {"type": "printer", "threshold": 15}
+        printer = poll()
+        self.assertEqual((printer["status"], printer["supplies"]), ("idle", []))
+        self.assertEqual(printer["error"], "No SNMP response received before timeout")
+        # an open supply alert must not resolve on a failed read
+        self.assertEqual(probe.printer_check(m, printer)["status"], "error")
+        # a supply table read without rows is an answer
+        failing = False
+        printer = poll()
+        self.assertNotIn("error", printer)
+        self.assertEqual(probe.printer_check(m, printer)["status"], "ok")
+
+    def test_page_counter_needs_a_page_unit(self):
+        from pysnmp.proto.api import v2c
+
+        async def get(snmp, *oids):
+            return [v2c.Integer(3), v2c.OctetString(b""), b"", b""]
+
+        def pages(unit):
+            async def walk(snmp, columns, limit):
+                if columns[0] != f"{probe.PRT_UNIT}1.":
+                    return []
+                return [
+                    (probe.PRT_UNIT + "1.1", v2c.Integer(unit)),
+                    (probe.PRT_PAGES + "1.1", v2c.Counter32(5000)),
+                ]
+
+            block = {}
+            with patch("netmon.probe.get", side_effect=get), patch(
+                "netmon.probe.walk", side_effect=walk
+            ):
+                asyncio.run(probe.printer_poll(None, block))
+            return block["pages"]
+
+        # impressions and sheets are pages; lines, hours and lengths are not
+        self.assertEqual([pages(u) for u in (7, 8)], [5000, 5000])
+        self.assertEqual([pages(u) for u in (3, 6, 11, 17)], [None] * 4)
+
+    @patch("netmon.probe.SNMP_LIMIT", 0.05)
+    def test_snmp_time_limit(self):
+        async def slow(*args):
+            await asyncio.sleep(5)
+
+        target = {
+            "host": "192.168.178.9",
+            "ping": False,
+            "tcp_ports": [],
+            "snmp": {"port": 161, "version": "v2c", "secret": {"community": "c"}},
+        }
+        with patch("netmon.probe.get", side_effect=slow):
+            r = asyncio.run(probe.probe(target))
+        self.assertEqual(r["snmp"], {"error": "timeout"})
+        self.assertEqual(r["status"], "down")
+
+    @patch("netmon.probe.SNMP_LIMIT", 0.4)
+    @patch("netmon.probe.IF_SECONDS", 0.05)
+    def test_parts_keep_what_was_read(self):
+        from pysnmp.proto.api import v2c
+
+        async def get(snmp, *oids):
+            if oids[0] == probe.SYS_NAME:
+                return [
+                    v2c.OctetString("prn"),
+                    v2c.TimeTicks(500),
+                    v2c.OctetString("HP"),
+                ]
+            return [
+                v2c.Integer(3),
+                v2c.OctetString(b"\x00"),
+                v2c.OctetString("HP M404"),
+                v2c.OctetString("PHB1"),
+            ]
+
+        async def walk(snmp, columns, limit):
+            if columns == [probe.HR_PRINTER_STATUS]:
+                return [(probe.HR_PRINTER_STATUS + "1", v2c.Integer(3))]
+            # the interfaces and the supplies never answer
+            await asyncio.sleep(5)
+
+        secret = {"community": "c"}
+        with patch("netmon.probe.get", side_effect=get), patch(
+            "netmon.probe.walk", side_effect=walk
+        ):
+            r = asyncio.run(
+                probe.snmp_poll("127.0.0.1", self.PORT, "v2c", secret, printer=True)
+            )
+        self.assertEqual((r["sys_name"], r["sys_uptime"]), ("prn", 5))
+        self.assertEqual(r["if_error"], "timeout")
+        self.assertNotIn("if_up", r)
+        self.assertEqual(
+            r["printer"],
+            {
+                "model": "HP M404",
+                "serial": "PHB1",
+                "status": "idle",
+                "errors": [],
+                "pages": None,
+                "supplies": [],
+                "error": "timeout",
+            },
+        )
+        check = probe.printer_check({"type": "printer", "threshold": 15}, r["printer"])
+        self.assertEqual(
+            (check["status"], check["message"]),
+            ("error", "no supply levels or status over SNMP (Printer-MIB): timeout"),
+        )
 
 
 @patch("psutil.net_if_addrs", return_value=NICS)
@@ -1649,6 +2074,81 @@ class TestPrinterMonitor(ULRMMTestCase):
         self.assertEqual((r["status"], r["message"]), ("ok", ""))
         r = probe.printer_check({"type": "printer", "threshold": 15}, None)
         self.assertEqual(r["status"], "error")
+
+    def test_error_state_bits(self):
+        # bit 0 is 0x80 of the first octet
+        self.assertEqual(probe.printer_errors(b"\x80"), ["low paper"])
+        self.assertEqual(probe.printer_errors(b"\x24"), ["low toner", "paper jam"])
+        self.assertEqual(
+            probe.printer_errors(b"\x00\x12"),
+            ["output nearly full", "maintenance overdue"],
+        )
+        # bit 15 and a third octet are unknown, an empty string has no bits
+        self.assertEqual(probe.printer_errors(b"\x00\x01\xff"), [])
+        self.assertEqual(probe.printer_errors(b""), [])
+
+    def test_check_rules(self):
+        m = {"type": "printer", "threshold": 15}
+
+        def check(supplies=(), errors=(), status="idle"):
+            printer = {"supplies": list(supplies), "errors": list(errors)}
+            printer["status"] = status
+            r = probe.printer_check(m, printer)
+            return r["status"], r["message"]
+
+        some = {"name": "Toner", "percent": None, "state": "some"}
+        unknown = {"name": "Drum", "percent": None, "state": "unknown"}
+        full = {"name": "Toner", "percent": 80, "state": "ok"}
+        low = {"name": "Toner", "percent": 10, "state": "ok"}
+        # levels that are only "some left" or unknown are no error
+        self.assertEqual(
+            check([some, unknown]),
+            ("ok", "the printer does not report its supply levels"),
+        )
+        self.assertEqual(check([full]), ("ok", ""))
+        self.assertEqual(check([full], ["low paper"]), ("warning", "low paper"))
+        self.assertEqual(check([low]), ("warning", "low: Toner 10%"))
+        self.assertEqual(
+            check([low], ["door open", "low toner"]),
+            ("error", "door open, low toner; low: Toner 10%"),
+        )
+        # a status without supplies is still an answer
+        self.assertEqual(
+            check(), ("ok", "the printer does not report its supply levels")
+        )
+        self.assertEqual(
+            check(status="unknown"),
+            ("error", "no supply levels or status over SNMP (Printer-MIB)"),
+        )
+        # the time ran out before anything was read
+        r = probe.printer_check(m, {"error": "timeout"})
+        self.assertEqual(
+            (r["status"], r["message"]),
+            ("error", "no supply levels or status over SNMP (Printer-MIB): timeout"),
+        )
+        # or before the supplies: a status alone does not make it fine
+        self.assertEqual(check(status="idle")[0], "ok")
+        r = probe.printer_check(m, {"status": "idle", "error": "timeout"})
+        self.assertEqual(r["status"], "error")
+
+    def test_supply_rows(self):
+        binds = supplies_binds() + [
+            (PRT + "3.1.1", 1),
+            (PRT + "4.1.3", 4),
+            (PRT + "5.1.3", 4),
+            # an index no column of the database takes
+            (PRT + "6.1234567890.12345678", "Odd"),
+        ]
+        supplies = probe.printer_supplies(binds, {"1.1": "black"})
+        self.assertEqual(
+            [(s["key"], s["color"], s["class"], s["type"]) for s in supplies],
+            [
+                ("1.1", "black", "other", "other"),
+                ("1.2", "", "other", "other"),
+                ("1.3", "", "receptacle", "waste toner"),
+            ],
+        )
+        self.assertEqual([s["state"] for s in supplies], ["ok", "ok", "some"])
 
     @patch("netmon.probe.ping", new_callable=AsyncMock, return_value=(True, 1.0))
     @patch("netmon.probe.snmp_poll", new_callable=AsyncMock)

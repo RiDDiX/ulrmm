@@ -17,7 +17,7 @@ from django.utils import timezone as djangotime
 
 from agents.models import Agent
 from agents.utils import MAC_RE
-from netmon.models import NetworkDevice, probe_scope
+from netmon.models import NetworkDevice, SupplyReading, probe_scope
 from netmon.probe import ProbeError, address_error, clean, ping, snmp_poll, tcp_open
 from remote.utils import decrypt_secret
 from ulrmm.celery import app
@@ -34,6 +34,7 @@ DNS_THREADS = 16
 SNMP_PORT = 161
 ARP = "/proc/net/arp"
 RETENTION_DAYS = 90
+SUPPLY_DAYS = 400
 # a scan still queued or running after this was lost with its worker
 STALE_AFTER = dt.timedelta(minutes=30)
 
@@ -118,7 +119,9 @@ async def sweep(hosts: list, ports: list, community: str, until: float):
         if not community:
             return {}
         try:
-            r = await snmp_poll(ip, SNMP_PORT, "v2c", {"community": community})
+            r = await snmp_poll(
+                ip, SNMP_PORT, "v2c", {"community": community}, interfaces=False
+            )
         except Exception:
             return {}
         return {"sysName": r["sys_name"], "sysDescr": r["sys_descr"]}
@@ -313,4 +316,7 @@ def prune_discovery_task() -> str:
     cutoff = djangotime.now() - dt.timedelta(days=RETENTION_DAYS)
     DiscoveredDevice.objects.filter(last_seen__lt=cutoff).delete()
     Scan.objects.filter(started_at__lt=cutoff).delete()
+    # printer supply history of netmon devices
+    supply_cutoff = djangotime.localdate() - dt.timedelta(days=SUPPLY_DAYS)
+    SupplyReading.objects.filter(day__lt=supply_cutoff).delete()
     return "ok"

@@ -12,16 +12,26 @@ from rest_framework import serializers
 
 from remote.utils import encrypt_secret
 
-from .models import HKDF_INFO, NetworkDevice, SnmpVersion, probe_scope
+from .models import HKDF_INFO, VLAN_KINDS, NetworkDevice, SnmpVersion, Vlan, probe_scope
 from .probe import (
     MAX_MONITORS,
     PATH_RE,
     QTYPES,
     STATUS_RE,
     address_error,
+    clean,
     is_hostname,
     own_ok,
     status_ranges,
+)
+from .vlans import (
+    MAX_SUBNETS,
+    MAX_VLANS,
+    SiteVlans,
+    device_check,
+    label,
+    overlap,
+    parse_subnet,
 )
 
 # written by the poller, not by a user
@@ -138,6 +148,9 @@ class NetworkDeviceSerializer(serializers.ModelSerializer):
     monitors = serializers.ListField(
         child=serializers.DictField(), max_length=MAX_MONITORS, required=False
     )
+    # live against the site's VLANs, context["vlans"] is site_vlans()
+    vlan = serializers.SerializerMethodField()
+    vlan_check = serializers.SerializerMethodField()
 
     class Meta:
         model = NetworkDevice
@@ -151,6 +164,18 @@ class NetworkDeviceSerializer(serializers.ModelSerializer):
 
     def get_snmp_secret_set(self, obj) -> bool:
         return bool(obj.snmp_secret)
+
+    def _vlan_check(self, obj) -> dict:
+        vlans = self.context.get("vlans")
+        site = vlans[obj.site_id] if vlans is not None else SiteVlans()
+        return device_check(obj.kind, obj.host, site)
+
+    def get_vlan(self, obj):
+        return self._vlan_check(obj)["vlan"]
+
+    def get_vlan_check(self, obj) -> dict:
+        check = self._vlan_check(obj)
+        return {"status": check["status"], "message": check["message"]}
 
     def validate_monitors(self, value):
         # on its own, so a partial update still gets the defaults
@@ -286,3 +311,76 @@ class NetworkDeviceAuditSerializer(serializers.ModelSerializer):
             else None
         )
         return ret
+
+
+class VlanSerializer(serializers.ModelSerializer):
+    subnets = serializers.ListField(
+        child=serializers.CharField(max_length=18),
+        max_length=MAX_SUBNETS,
+        required=False,
+    )
+    allowed_kinds = serializers.ListField(
+        child=serializers.ChoiceField(VLAN_KINDS),
+        max_length=len(VLAN_KINDS),
+        required=False,
+    )
+
+    class Meta:
+        model = Vlan
+        fields = ("id", "site", "vid", "name", "subnets", "allowed_kinds")
+        # checked in validate with the site of an update too
+        validators = []
+
+    def get_fields(self):
+        fields = super().get_fields()
+        if self.instance is not None:
+            fields["site"].read_only = True
+        return fields
+
+    def validate_name(self, value):
+        value = clean(value, 64).strip()
+        if not value:
+            raise serializers.ValidationError("Required.")
+        return value
+
+    def validate_subnets(self, value):
+        subnets = []
+        for text in value:
+            try:
+                subnet = str(parse_subnet(text))
+            except ValueError:
+                raise serializers.ValidationError(
+                    f"{clean(text, 18)} is not an IPv4 network from /8 to /32,"
+                    " e.g. 192.168.30.0/24."
+                )
+            if subnet in subnets:
+                raise serializers.ValidationError(f"{subnet} is listed twice.")
+            subnets.append(subnet)
+        return subnets
+
+    def validate_allowed_kinds(self, value):
+        if len(set(value)) != len(value):
+            raise serializers.ValidationError("Each type only once.")
+        return value
+
+    def validate(self, attrs):
+        vlan = self.instance
+        site = attrs.get("site") or vlan.site
+        vid = attrs.get("vid", vlan and vlan.vid)
+        others = Vlan.objects.filter(site=site)
+        if vlan:
+            others = others.exclude(pk=vlan.pk)
+        elif others.count() >= MAX_VLANS:
+            raise serializers.ValidationError(f"A site has at most {MAX_VLANS} VLANs.")
+        if others.filter(vid=vid).exists():
+            raise serializers.ValidationError(
+                {"vid": f"VLAN {vid} exists at this site already."}
+            )
+        subnets = attrs.get("subnets", vlan.subnets if vlan else [])
+        rows = others.values("vid", "name", "subnets")
+        if hit := overlap(subnets, rows):
+            subnet, other = hit
+            raise serializers.ValidationError(
+                {"subnets": f"{subnet} overlaps VLAN {label(other)}."}
+            )
+        return attrs

@@ -16,6 +16,7 @@ LOCKS = (
     c.CACHE_DB_FIELDS_TASK_LOCK,
     c.SCHED_TASK_RUNNER_LOCK,
     c.NETMON_POLL_LOCK,
+    c.NETMON_VLAN_LOCK,
     "appupdates-apply",
     "appupdates-collect",
     "assets-activation-lock",

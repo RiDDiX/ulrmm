@@ -3,22 +3,26 @@
 
 import json
 import socket
+from collections import defaultdict
 from ipaddress import IPv4Address, IPv4Network
 from typing import TYPE_CHECKING, Optional
 
 import psutil
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+from django.db.models.fields.json import KeyTransform
 
 from core.utils import get_core_settings
 from logs.models import BaseAuditModel
 from remote.utils import decrypt_secret
-from ulrmm.constants import AlertSeverity, AlertType
+from ulrmm.constants import AgentMonType, AlertSeverity, AlertType
 from ulrmm.helpers import has_script_actions, has_webhook
 from ulrmm.models import PermissionQuerySet
 
 from .probe import AUTH_PROTOCOLS, address_error, clean, own_ok
+from .vlans import MAX_ADAPTER_IPS, MAX_PARTS, SiteVlans, device_check, ipv4s
 
 if TYPE_CHECKING:
     from alerts.models import Alert, AlertTemplate
@@ -32,6 +36,21 @@ class SnmpVersion(models.TextChoices):
     OFF = "off", "Off"
     V2C = "v2c", "v2c"
     V3 = "v3", "v3 (authPriv, AES-128)"
+
+
+class DeviceKind(models.TextChoices):
+    PRINTER = "printer", "Printer"
+    SWITCH = "switch", "Switch"
+    ROUTER = "router", "Router"
+    FIREWALL = "firewall", "Firewall"
+    AP = "ap", "Access point"
+    NAS = "nas", "NAS"
+    UPS = "ups", "UPS"
+    OTHER = "other", "Other"
+
+
+# VLAN rules name device types and agent monitoring types
+VLAN_KINDS = DeviceKind.choices + AgentMonType.choices
 
 
 class DeviceStatus(models.TextChoices):
@@ -68,6 +87,12 @@ class NetworkDevice(BaseAuditModel):
         "clients.Site", related_name="network_devices", on_delete=models.CASCADE
     )
     name = models.CharField(max_length=255)
+    kind = models.CharField(
+        max_length=10,
+        choices=DeviceKind.choices,
+        default=DeviceKind.OTHER,
+        db_default=DeviceKind.OTHER,
+    )
     # an IPv4 literal, never a name, see probe.address_error
     host = models.GenericIPAddressField(protocol="IPv4")
     enabled = models.BooleanField(default=True)
@@ -119,15 +144,17 @@ class NetworkDevice(BaseAuditModel):
             return {}
         return json.loads(decrypt_secret(self.snmp_secret, HKDF_INFO))
 
-    def probe_target(self, networks, own) -> dict:
+    def probe_target(self, networks, own, vlans=None) -> dict:
         """Arguments for probe.probe. ValueError says why this device is not
-        probed. The address is checked again here, the networks can change."""
+        probed. The address is checked again here, the networks can change.
+        vlans: the SiteVlans of the device's site, see site_vlans."""
         target = {
             "host": self.host,
             "ping": self.ping,
             "tcp_ports": list(self.tcp_ports),
             "snmp": self.snmp_version != SnmpVersion.OFF,
             "monitors": list(self.monitors),
+            "vlan": device_check(self.kind, self.host, vlans or SiteVlans()),
         }
         if reason := address_error(self.host, networks, own, own_ok(target)):
             raise ValueError(reason)
@@ -230,3 +257,102 @@ class NetworkDevice(BaseAuditModel):
             ),
             hidden=True,
         )
+
+
+class Vlan(BaseAuditModel):
+    objects = PermissionQuerySet.as_manager()
+
+    site = models.ForeignKey(
+        "clients.Site", related_name="vlans", on_delete=models.CASCADE
+    )
+    vid = models.PositiveSmallIntegerField(
+        validators=[MinValueValidator(1), MaxValueValidator(4094)]
+    )
+    name = models.CharField(max_length=64)
+    # IPv4 networks in network form, see vlans.parse_subnet
+    subnets = ArrayField(models.CharField(max_length=18), default=list, blank=True)
+    allowed_kinds = ArrayField(
+        models.CharField(max_length=12, choices=VLAN_KINDS), default=list, blank=True
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["site", "vid"], name="unique_site_vlan")
+        ]
+
+    def __str__(self) -> str:
+        return f"VLAN {self.vid} {self.name}"
+
+    @staticmethod
+    def serialize(vlan):
+        from . import serializers
+
+        return serializers.VlanSerializer(vlan).data
+
+
+def site_vlans(site_ids) -> dict[int, SiteVlans]:
+    """{site pk: SiteVlans} in one query, an empty one for a site without
+    VLANs."""
+    by_site = defaultdict(list)
+    rows = Vlan.objects.filter(site_id__in=site_ids).order_by("vid")
+    for row in rows.values("site_id", "vid", "name", "subnets", "allowed_kinds"):
+        by_site[row.pop("site_id")].append(row)
+    return defaultdict(SiteVlans, {k: SiteVlans(v) for k, v in by_site.items()})
+
+
+def with_local_ips(agents):
+    """Agents with the two wmi_detail keys Agent.local_ips reads, without
+    loading the rest of it."""
+    return agents.annotate(
+        posix_ips=KeyTransform("local_ips", "wmi_detail"),
+        win_config=KeyTransform("network_config", "wmi_detail"),
+    )
+
+
+def agent_ips(agent) -> list[str]:
+    """IPv4 addresses of an agent from with_local_ips. Read from an unsaved
+    copy: the queried agent must never carry the partial wmi_detail into a
+    save."""
+    from agents.models import Agent
+
+    def head(value, size=MAX_PARTS):
+        # agent supplied, can be huge
+        return value[:size] if isinstance(value, list) else []
+
+    def adapter(rows):
+        # an adapter's address list is agent supplied too
+        return [
+            (
+                {**r, "IPAddress": head(r["IPAddress"], MAX_ADAPTER_IPS)}
+                if isinstance(r, dict) and "IPAddress" in r
+                else r
+            )
+            for r in head(rows)
+        ]
+
+    detail = {
+        "local_ips": head(agent.posix_ips),
+        "network_config": [adapter(a) for a in head(agent.win_config)],
+    }
+    return ipv4s(Agent(plat=agent.plat, wmi_detail=detail).local_ips)
+
+
+class SupplyReading(models.Model):
+    """The last printer supply reading of a day, see tasks.record."""
+
+    device = models.ForeignKey(
+        NetworkDevice, related_name="supply_readings", on_delete=models.CASCADE
+    )
+    day = models.DateField()
+    key = models.CharField(max_length=16)
+    name = models.CharField(max_length=64)
+    color = models.CharField(max_length=32, blank=True, default="")
+    percent = models.SmallIntegerField(null=True)
+    pages = models.BigIntegerField(null=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["device", "key", "day"], name="unique_supply_reading"
+            )
+        ]

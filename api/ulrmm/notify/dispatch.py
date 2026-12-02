@@ -46,6 +46,7 @@ ALERT_SOURCES = {
     # notify.tamper alerts
     "agent": "tamper",
     "backup": "backup",
+    "vlan": "vlan",
 }
 _CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
