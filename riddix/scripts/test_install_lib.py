@@ -903,11 +903,113 @@ class TestIpMode(Base):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assert_leaf(cert)
-        # every self-signed certificate of install.sh and Docker comes from self_cert
+        original_cert = cert.read_bytes()
+        original_key = key.read_bytes()
+        ensure = f'ensure_names_cert "{cert}" "{key}" ex.com "$@"'
+        r = self.lib(ensure, "api.ex.com", "app.ex.com", "mesh.ex.com")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(cert.read_bytes(), original_cert)
+        r = self.lib(ensure, "api.sub.ex.com", "app.ex.com", "mesh.ex.com")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("trust the replacement", r.stderr)
+        self.assertNotEqual(cert.read_bytes(), original_cert)
+        self.assertEqual(key.read_bytes(), original_key)
+        renewed = cert.read_bytes()
+        r = self.lib(ensure, "api.sub.ex.com", "app.ex.com", "mesh.ex.com")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(cert.read_bytes(), renewed)
         for path in (INSTALL, DOCKER / "nginx" / "entrypoint.sh"):
-            text = path.read_text()
-            self.assertNotIn("openssl req", text, path)
-            self.assertIn("self_cert ", text, path)
+            self.assertIn("ensure_names_cert ", path.read_text())
+
+    def test_names_certificate_key_and_own_certificates(self):
+        cert, key, other = self.root / "cert.pem", self.root / "key.pem", self.root / "other.pem"
+        names = ("api.ex.com", "app.ex.com", "mesh.ex.com")
+        ensure = f'ensure_names_cert "{cert}" "{key}" ex.com "$@" || exit 9\necho "issued=$NAMES_CERT_ISSUED"'
+        pub = ["openssl", "pkey", "-pubout", "-in"]
+
+        def run(*cmd):
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout
+
+        # first run creates key and certificate, the second reuses both
+        r = self.lib(ensure, *names)
+        self.assertEqual(r.stdout, "issued=true\n", r.stderr)
+        original_key = key.read_bytes()
+        r = self.lib(ensure, *names)
+        self.assertEqual((r.stdout, r.stderr), ("issued=false\n", ""))
+        # a certificate of another key is reissued for the pinned key
+        run("openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(other))
+        r = self.lib(f'self_cert -key "{other}" -out "{cert}" -subj /CN=ex.com '
+                     '-addext "subjectAltName=DNS:ex.com,DNS:*.ex.com" 2>/dev/null')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.lib(ensure, *names)
+        self.assertEqual(r.stdout, "issued=true\n", r.stderr)
+        self.assertEqual(key.read_bytes(), original_key)
+        self.assertEqual(run("openssl", "x509", "-noout", "-pubkey", "-in", str(cert)), run(*pub, str(key)))
+        # a CA-issued certificate is never replaced, even without the names
+        ca_key, ca = self.root / "ca.key", self.root / "ca.pem"
+        run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(ca_key), "-out", str(ca),
+            "-days", "1", "-subj", "/CN=Test CA")
+        csr, ext = self.root / "leaf.csr", self.root / "ext.cnf"
+        ext.write_text("subjectAltName=DNS:ex.com,DNS:*.ex.com\n")
+        run("openssl", "req", "-new", "-key", str(key), "-out", str(csr), "-subj", "/CN=ex.com")
+        run("openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca), "-CAkey", str(ca_key), "-CAcreateserial",
+            "-days", "1", "-extfile", str(ext), "-out", str(cert))
+        own = cert.read_bytes()
+        r = self.lib(ensure, *names)
+        self.assertEqual((r.stdout, r.stderr), ("issued=false\n", ""))
+        r = self.lib(ensure, "api.sub.ex.com", "app.ex.com", "mesh.ex.com")
+        self.assertEqual(r.stdout, "issued=false\n", r.stderr)
+        self.assertIn("does not cover api.sub.ex.com", r.stderr)
+        self.assertIn("not self-signed, so it is left as is", r.stderr)
+        self.assertEqual(cert.read_bytes(), own)
+        key.write_bytes(other.read_bytes())
+        r = self.lib(ensure, *names)
+        self.assertEqual(r.stdout, "issued=false\n", r.stderr)
+        self.assertIn(f"does not belong to {key}", r.stderr)
+        self.assertEqual(cert.read_bytes(), own)
+
+    def test_names_san_adds_deeper_names(self):
+        r = self.lib("names_san ex.com api.ex.com app.sub.ex.com ex.com mesh.sub.ex.com app.sub.ex.com")
+        self.assertEqual(r.stdout, "DNS:ex.com,DNS:*.ex.com,DNS:api.ex.com,DNS:app.sub.ex.com,DNS:mesh.sub.ex.com")
+
+    def test_api_cors_ok(self):
+        shim = self.root / "bin" / "curl"
+        shim.write_text(
+            '#!/bin/sh\necho "$*" >>"$CURL_LOG"\n'
+            'case "$*" in *"/core/health/") echo "${HEALTH_STATUS:-200}"; exit 0;; esac\n'
+            'printf "HTTP/1.1 %s\\r\\n%s\\r\\n\\r\\n" "${OPTIONS_STATUS:-200}" "$CURL_HDR"\n'
+        )
+        shim.chmod(0o755)
+        log = self.root / "curl.log"
+        script = 'sleep() { :; }\napi_cors_ok "$@" && echo yes || echo no'
+        ok = "access-control-allow-origin: https://rmm.ex.com"
+        r = self.lib(script, "api.ex.com", "rmm.ex.com", "/cert.pem", CURL_LOG=str(log), CURL_HDR=ok)
+        self.assertEqual(r.stdout, "yes\n", r.stderr)
+        args = log.read_text()
+        self.assertEqual(args.count("\n"), 2)
+        self.assertIn("--max-time 5 ", args)
+        for part in ("-X OPTIONS", "--cacert /cert.pem", "--resolve api.ex.com:443:127.0.0.1", "Origin: https://rmm.ex.com",
+                     "Access-Control-Request-Method: POST", "https://api.ex.com/v2/checkcreds/"):
+            self.assertIn(part, args)
+        self.assertIn("https://api.ex.com/core/health/", args)
+        log.unlink()
+        for hdr in ("access-control-allow-origin: https://evil.ex.com", "", "x-" + ok):
+            r = self.lib(script, "api.ex.com", "rmm.ex.com", "", CURL_LOG=str(log), CURL_HDR=hdr)
+            self.assertEqual(r.stdout, "no\n", hdr)
+        args = log.read_text()
+        self.assertEqual(args.count("\n"), 18)
+        self.assertNotIn("--cacert", args)
+        for overrides in ({"HEALTH_STATUS": "400"}, {"HEALTH_STATUS": "302"}, {"OPTIONS_STATUS": "403"}):
+            r = self.lib(script, "api.ex.com", "rmm.ex.com", "", CURL_LOG=str(log), CURL_HDR=ok, **overrides)
+            self.assertEqual(r.stdout, "no\n", overrides)
+        # IP mode: straight to the address, no --resolve
+        log.unlink()
+        r = self.lib(script, IP, f"{IP}:8443", "/cert.pem", CURL_LOG=str(log),
+                     CURL_HDR=f"Access-Control-Allow-Origin: https://{IP}:8443")
+        self.assertEqual(r.stdout, "yes\n")
+        self.assertNotIn("--resolve", log.read_text())
 
     def test_update_keeps_ip_mode(self):
         sites = self.root / "sites"

@@ -436,8 +436,7 @@ if [ "$insecure" = true ]; then
   if [ -n "$server_ip" ]; then
     ip_cert "$server_ip" "$CERT_PUB_KEY" "$CERT_PRIV_KEY"
   else
-    self_cert -newkey rsa:4096 -nodes -keyout "$CERT_PRIV_KEY" -out "$CERT_PUB_KEY" \
-      -subj "/CN=${rootdomain}" -addext "subjectAltName=DNS:${rootdomain},DNS:*.${rootdomain}"
+    ensure_names_cert "$CERT_PUB_KEY" "$CERT_PRIV_KEY" "$rootdomain" "$backenddomain" "$frontenddomain" "$meshdomain"
   fi || lib_die "could not create the self-signed certificate."
 elif [ "$use_own_cert" = true ]; then
   CERT_PRIV_KEY=$own_key
@@ -750,6 +749,11 @@ else
   backups_state='NOT scheduled, run: /rmm/backup.sh --schedule'
 fi
 
+cors_ok=true
+check_ca=''
+[ "$insecure" != true ] || check_ca=$CERT_PUB_KEY
+api_cors_ok "$backenddomain" "$frontenddomain" "$check_ca" || cors_ok=false
+
 # summary
 
 down=$(services_down)
@@ -781,10 +785,24 @@ if [ -n "$server_ip" ]; then
   echo "IP mode: API https://${server_ip}, dashboard https://${frontenddomain}, MeshCentral https://${meshdomain}"
   echo "Certificate: ${CERT_PUB_KEY}"
   lib_warn "Import this certificate on admin PCs; agents pin it; changing the IP needs a reinstall of the agents."
-elif [ "$BEHIND_NAT" = true ]; then
-  echo
-  lib_warn "This server has a private address (${first_ip}). If your router does not do hairpin NAT,"
-  lib_warn "${backenddomain}, ${frontenddomain} and ${meshdomain} have to resolve to ${first_ip} on your LAN"
-  lib_warn "(local DNS or hosts entries), or the dashboard and the agents cannot reach this server from inside."
+else
+  if [ "$insecure" = true ]; then
+    echo "API https://${backenddomain}, dashboard https://${frontenddomain}, MeshCentral https://${meshdomain}"
+    echo "Certificate: ${CERT_PUB_KEY}"
+    lib_warn "Self-signed: open each of the three URLs once in every admin browser and accept the certificate,"
+    lib_warn "the API one first, or import ${CERT_PUB_KEY} on admin PCs. Otherwise the login says the server cannot be reached."
+    lib_warn "All three names have to resolve to this server on admin PCs and agent machines."
+  fi
+  if [ "$BEHIND_NAT" = true ]; then
+    echo
+    lib_warn "This server has a private address (${first_ip}). If your router does not do hairpin NAT,"
+    lib_warn "${backenddomain}, ${frontenddomain} and ${meshdomain} have to resolve to ${first_ip} on your LAN"
+    lib_warn "(local DNS or hosts entries), or the dashboard and the agents cannot reach this server from inside."
+  fi
+fi
+if [ "$cors_ok" != true ]; then
+  lib_warn "Self-check: the API health request or login preflight from https://${frontenddomain} to"
+  lib_warn "https://${backenddomain} failed on this host. Check the certificate, ALLOWED_HOSTS and"
+  lib_warn "CORS_ORIGIN_WHITELIST in ${local_settings}, and sudo journalctl -u rmm."
 fi
 exit 0

@@ -164,6 +164,55 @@ self_cert() {
     -addext keyUsage=critical,digitalSignature,keyEncipherment -addext extendedKeyUsage=serverAuth "$@"
 }
 
+# subjectAltName of the self-signed certificate for root $1: $1, *.$1 and the
+# names $2..., which *.$1 misses when they are more than one label deeper
+names_san() {
+  local san="DNS:${1},DNS:*.${1}" n
+  for n in "${@:2}"; do
+    [[ ",${san}," == *",DNS:${n},"* ]] || san+=",DNS:${n}"
+  done
+  printf '%s' "$san"
+}
+
+# Reuse the pinned key and leave a certificate in place while it belongs to
+# the key and covers the root and all service names. Only a self-signed one is
+# replaced; NAMES_CERT_ISSUED tells whether this run issued one. Both native
+# and Docker use this.
+# shellcheck disable=SC2034 # NAMES_CERT_ISSUED is read by docker/nginx/entrypoint.sh
+ensure_names_cert() {
+  local cert=$1 key=$2 root=$3 name tmp why='' subject issuer
+  shift 3
+  NAMES_CERT_ISSUED=false
+  local key_args=(-newkey rsa:4096 -nodes -keyout "$key")
+  [ ! -s "$key" ] || key_args=(-key "$key")
+  if [ -s "$cert" ]; then
+    # -partial_chain: the certificate itself is the anchor, a CA-issued one included
+    for name in "$root" "*.$root" "$@"; do
+      openssl verify -partial_chain -CAfile "$cert" -verify_hostname "$name" "$cert" >/dev/null 2>&1 ||
+        { why="does not cover ${name} or has expired"; break; }
+    done
+    [ -n "$why" ] || [ "$(openssl x509 -in "$cert" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$key" -pubout 2>/dev/null)" ] ||
+      why="does not belong to ${key}"
+    [ -n "$why" ] || return 0
+    subject=$(openssl x509 -in "$cert" -noout -subject 2>/dev/null)
+    issuer=$(openssl x509 -in "$cert" -noout -issuer 2>/dev/null)
+    # an own certificate (issuer is not the subject) is never replaced
+    if [ -n "$subject" ] && [ "${issuer#issuer=}" != "${subject#subject=}" ]; then
+      lib_warn "WARNING: ${cert} ${why}. It is not self-signed, so it is left as is: replace it with one that fits."
+      return 0
+    fi
+  fi
+  tmp=$(mktemp "${cert}.XXXXXX") || return 1
+  if self_cert "${key_args[@]}" -out "$tmp" -subj "/CN=${root}" \
+    -addext "subjectAltName=$(names_san "$root" "$@")" && chmod 644 "$tmp" && mv -f "$tmp" "$cert"; then
+    NAMES_CERT_ISSUED=true
+    lib_warn "Issued a self-signed certificate for ${root}. Admin browsers that trusted the previous certificate must trust the replacement."
+  else
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
 # $1 address, $2 certificate, $3 key. An existing key is kept, the agents pin it.
 ip_cert() {
   local key=(-newkey rsa:4096 -nodes -keyout "$3")
@@ -1322,6 +1371,27 @@ services_down() {
     systemctl is-active --quiet "$u" || down+=" $u"
   done
   printf '%s' "${down# }"
+}
+
+# the login preflight of the dashboard $2 against the local nginx of API $1
+# Optional $3 trusts the installer's self-signed certificate.
+api_cors_ok() {
+  local opts=(-fsS -o /dev/null --max-time 5 --noproxy '*') i hdr status
+  [ -z "$3" ] || opts+=(--cacert "$3")
+  nginx_ip "$1" || opts+=(--resolve "${1}:443:127.0.0.1")
+  # uwsgi may still be starting
+  for i in 1 2 3 4 5 6; do
+    # CORS middleware answers OPTIONS before Django validates ALLOWED_HOSTS.
+    if hdr=$(curl "${opts[@]}" -D - -X OPTIONS -H "Origin: https://${2}" -H 'Access-Control-Request-Method: POST' \
+      "https://${1}/v2/checkcreds/" 2>/dev/null) &&
+      grep -qiE '^HTTP/[^ ]+ 2[0-9]{2}([[:space:]]|$)' <<<"$hdr" &&
+      grep -qixF "access-control-allow-origin: https://${2}" <<<"${hdr//$'\r'/}" &&
+      status=$(curl "${opts[@]}" -w '%{http_code}' "https://${1}/core/health/" 2>/dev/null) && [ "$status" = 200 ]; then
+      return 0
+    fi
+    [ "$i" -lt 6 ] && sleep 5
+  done
+  return 1
 }
 
 natsapi_summary() {
