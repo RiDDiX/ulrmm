@@ -1,5 +1,9 @@
 # Server changelog
 
+## 2.02.12.2026 (2026-12-02)
+
+- same code as 1.02.12.2026: its release build stopped at a network monitoring test that ran out of time on the build runner, so 1.02.12.2026 has no release assets. The test now gets enough time; nothing else changed
+
 ## 1.02.12.2026 (2026-12-02)
 
 - network devices: every device has a type (printer, switch, router, firewall, access point, NAS, UPS, other); devices that already had a printer monitor become printers
