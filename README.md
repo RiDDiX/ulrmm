@@ -838,10 +838,15 @@ run adds one entry with the parts, how many were added and how many left out.
    name, everything else by name; what exists keeps its values, and only empty
    custom field values are filled in. A policy or alert template that exists
    here under the same name is left as it is, without the other one's checks,
-   tasks or settings. Running it again adds nothing. An object that points at
-   something that is neither imported nor here (a script check whose script is
-   missing, a role limited to a client that is missing) is left out and listed
-   with the reason, in the preview and after the import.
+   tasks or settings. Running it again adds only what is new over there and
+   what was left out before because something it needs was missing: a policy
+   an earlier run created gets the checks, tasks and alert template it was
+   created without (not one imported by an older release). A check or task
+   an import created and that was deleted or renamed here does not come back,
+   and the slots of clients and sites are not filled again. An object that
+   points at something that is neither imported nor here (a script check
+   whose script is missing, a role limited to a client that is missing) is
+   left out and listed with the reason, in the preview and after the import.
 4. **Devices** lists the imported devices. A device links to an agent of the
    same host name in its site when that agent enrolls, or with **Link enrolled
    agents** for agents that were already there; linking copies the description,
@@ -897,8 +902,9 @@ and devices:
   the template comes without it and the action is listed as left out; set
   one here. A client or site gets the template it had over there only when it
   has none here, and the default template is set only when this installation
-  has none. Excluded clients and sites come along by name; excluded devices
-  are applied when they link. A new template or policy whose excluded client
+  has none; both only with a template the same run created. Excluded clients
+  and sites come along by name; excluded devices are applied when they
+  link. A new template or policy whose excluded client
   or site is not here yet is left out until a run that imports the clients.
   Scripts (by name and shell), URL actions and alert templates whose name
   repeats over there cannot be told apart: what points at them is listed as
@@ -906,9 +912,12 @@ and devices:
   renamed there and the source is read again.
 - **Policies**: name, description, active and enforced, all their checks and
   tasks (actions, schedules, alert settings), the patch policy and the alert
-  template. A client or site gets its server or workstation policy only where
-  that slot is empty here. The default server and workstation policies of the
-  other server are global settings and are not set. A client or site the
+  template. An imported policy is active and enforced as it was over there. A
+  client or site gets its server or workstation policy only when the same run
+  created that policy and the slot is empty here; the policy then applies to
+  the devices of that client or site at once. The import lists each slot it
+  filled. The default server and workstation policies of the other server
+  are global settings and are not set. A client or site the
   import creates blocks policy inheritance when it did over there; an existing
   one that does not is listed instead. A run-once task whose
   start lies more than a day in the past is left out. A task or script whose
@@ -934,9 +943,12 @@ and devices:
   its settings (time zone, check interval, offline and overdue times, the
   overdue alert switches, maintenance mode, blocked policy inheritance). Each
   is applied only where the agent here still has the default or nothing; what
-  an operator set here stays. An alert template set on the device itself
-  over there is not applied; here the device gets the one of its policy, site
-  or client.
+  an operator set here stays. Its policy, and its exclusion from a policy,
+  are applied only with a policy the same source created; a policy that only
+  has the same name here, or one imported by a release that did not record
+  this, is not assigned and is listed with the device. An alert template set
+  on the device itself over there is not applied; here the device gets the
+  one of its policy, site or client.
 
 Not imported: global settings (mail, SMS, Mesh), API keys, sessions, history
 and audit logs, alerts, pending actions, software inventories and
@@ -997,8 +1009,11 @@ first and import that file later.
 
 Keep this order: the removal of the old agent also removes the remote-control
 agent. If the ulrmm agent is already installed, the one that gets removed is
-the one of this installation. What can be repaired afterwards is described
-under [Removing the old agent](#removing-the-old-agent).
+the one of this installation. No repair runs by itself for a source read from
+a file: open **Agent recovery** for each such device and recover the **Mesh
+Agent**. This works on Windows, Linux and macOS; on Linux and macOS the
+agent registers the remote-control service again, which needs the agent of
+this release.
 
 Limits:
 
@@ -1072,11 +1087,11 @@ then belongs to this installation: on Windows the old uninstaller deletes
 removes the service `meshagent`. ulrmm uses the same folder and the same
 service name. A few minutes after a confirmed removal the server runs the
 remote-control recovery for the linked agent and shows its outcome with the
-device. After a removal by hand nothing runs by itself: open **Agent
-recovery** for the device and recover the **Mesh Agent**. The recovery
-installs the remote-control agent again on Windows only. On Linux and macOS
-it can only restart it; once the service is gone it ends with "mesh agent not
-installed".
+device: on Windows it installs the remote-control agent again, on Linux and
+macOS it registers the service again. A device whose agent is older than
+this release needs an agent update first. After a removal by hand nothing
+runs by itself: open **Agent recovery** for the device and recover the
+**Mesh Agent**.
 
 ## Updating
 

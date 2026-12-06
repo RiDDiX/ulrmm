@@ -24,8 +24,10 @@ import json
 import os
 import re
 import secrets
+import socket
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlencode, urlsplit
@@ -41,6 +43,10 @@ FORMAT = 1
 MAGIC = b"ULRMMEXP"
 INFO = b"ulrmm export file"
 TIMEOUT = 30
+# seconds before each retry of a request that answered 5xx or timed out
+PAUSES = (1, 2, 4)
+# socket.timeout is TimeoutError only from Python 3.10 on
+TIMEOUTS = (socket.timeout, TimeoutError)
 # mirror MAX_FILE and MAX_PLAIN of api/ulrmm/importers/sources/file.py
 MAX_FILE = 64 * 1024 * 1024
 MAX_PLAIN = 256 * 1024 * 1024
@@ -73,6 +79,10 @@ class NotFound(Exception):
 
 class ExportError(Exception):
     pass
+
+
+class TryAgain(ExportError):
+    """A 5xx answer or a timeout; the request is sent again after a pause."""
 
 
 def answer_key(path: str, params=None) -> str:
@@ -117,10 +127,18 @@ def collect(get, say=lambda msg: None) -> dict:
     say(f"{len(devices)} devices")
 
     scripts = 0
-    for s in _rows(read("/scripts/", {"showCommunityScripts": "false"})):
+    listed = read("/scripts/", {"showCommunityScripts": "false"})
+    for s in _rows(listed):
         if s.get("script_type") == "userdefined":
-            # a detail that is no dict is skipped by the import as well
-            read(f"/scripts/{int(s['id'])}/", kind=dict)
+            try:
+                # a detail that is no dict is skipped by the import as well
+                read(f"/scripts/{int(s['id'])}/", kind=dict)
+            except NotFound:
+                # deleted since the list was read: the file lists it no more,
+                # as a read after the deletion would; the import asks for the
+                # detail of every listed script
+                listed.remove(s)
+                continue
             scripts += 1
     say(f"{scripts} scripts")
     read("/agents/", {"detail": "false"})
@@ -215,7 +233,7 @@ def http_get(base: str, api_key: str, verify_tls: bool = True):
     )
     base = base.rstrip("/")
 
-    def get(path, params=None):
+    def once(path, params):
         req = urllib.request.Request(
             base + answer_key(path, params),
             headers={"X-API-KEY": api_key, "Accept": "application/json"},
@@ -230,11 +248,25 @@ def http_get(base: str, api_key: str, verify_tls: bool = True):
                 raise ExportError(f"{path} answered with a redirect, refused")
             if e.code in (401, 403):
                 raise ExportError(f"the API key was refused ({e.code})")
+            if e.code >= 500:
+                raise TryAgain(f"{path} answered {e.code}")
             raise ExportError(f"{path} answered {e.code}")
         except urllib.error.URLError as e:
+            if isinstance(e.reason, TIMEOUTS):
+                raise TryAgain(f"{path}: {e.reason}")
             raise ExportError(f"{path}: {e.reason}")
+        except TIMEOUTS as e:
+            raise TryAgain(f"{path}: {type(e).__name__}")
         except (OSError, ValueError, http.client.HTTPException) as e:
             raise ExportError(f"{path}: {type(e).__name__}")
+
+    def get(path, params=None):
+        for pause in PAUSES:
+            try:
+                return once(path, params)
+            except TryAgain:
+                time.sleep(pause)
+        return once(path, params)
 
     return get
 
