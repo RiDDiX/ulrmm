@@ -25,6 +25,7 @@ LOCKS = (
     "driver-catalog",
     "encryption-collect-lock",
     "importers-remove",
+    "importers-recover",
     "integrations-sync-lock",
     "laps-rotate-lock",
     "maintenance-schedule-lock",

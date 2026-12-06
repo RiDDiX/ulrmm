@@ -16,7 +16,8 @@ listing a device a call was tried for, whose answer got lost.
 
 After a removal the remote-control agent is checked and repaired, on every
 platform: remove_task hands each due device to recover_task, RECOVERY_DELAY
-after the removal and again after each failure, for REMOVE_DAYS at most."""
+after the removal and again after each failure, for REMOVE_DAYS at most. The
+first repair is checked once more RECOVERY_DELAY later."""
 
 import asyncio
 import datetime as dt
@@ -24,8 +25,8 @@ import ipaddress
 import re
 
 from django.db import transaction
-from django.db.models import Q, TextField
-from django.db.models.functions import Cast, Lower, Trim
+from django.db.models import F, Q
+from django.db.models.functions import Lower, Trim
 from django.utils import timezone as djangotime
 
 from agents.models import Agent
@@ -46,13 +47,22 @@ RECOVER_TIMEOUT = 700
 # a recovery claim this old is due again: a worker that stopped, or the wait
 # after an attempt that failed (each one can be a full reinstall)
 RECOVERY_RETRY = dt.timedelta(hours=1)
+# after the first "ok" the claim is kept, aged so that it is due again
+# RECOVERY_DELAY later: the old uninstaller may still be running
+CONFIRM_AGE = RECOVERY_RETRY - dt.timedelta(seconds=RECOVERY_DELAY)
+# each recovery can hold a worker for RECOVER_TIMEOUT
+RECOVER_PARALLEL = 5
+# a claim this young may still have its command out; a failed attempt and a
+# first "ok" age theirs past it (CONFIRM_AGE is older)
+IN_FLIGHT = dt.timedelta(seconds=RECOVER_TIMEOUT + 60)
 # the agent's wording when no remote-control agent is installed: it cannot
 # install one on Linux, macOS or FreeBSD, so retrying never helps
 MESH_MISSING = "mesh agent not installed"
 # a claim this old belongs to a worker that stopped
 STALE_CLAIM = dt.timedelta(hours=1)
 WAITING = (RemoveState.WAITING_HERE, RemoveState.WAITING_THERE)
-# serials with JSON escapes would slip past the text search in _serial_unique
+# serials with JSON escapes slipped past the text search _serial_unique once
+# used; such a serial still proves nothing
 SERIAL_RE = re.compile(r"[A-Za-z0-9 ._:/-]+")
 GONE = "the other server no longer lists the device"
 
@@ -168,18 +178,26 @@ def _ipv4(text) -> set:
     return found
 
 
-def _serial_unique(serial: str, agent, device) -> bool:
+def agent_serials() -> dict:
+    """The agents here by real serial number. Reads the whole agent table: a
+    removal round reads it once, see tasks.remove_task."""
+    found = {}
+    rows = Agent.objects.values_list(
+        "pk", "plat", "wmi_detail__bios", "wmi_detail__serialnumber"
+    )
+    # only the parts serial_number reads
+    for pk, plat, bios, number in rows.iterator():
+        wmi = {"bios": bios, "serialnumber": number}
+        if serial := link.real_serial(Agent(plat=plat, wmi_detail=wmi).serial_number):
+            found.setdefault(serial, set()).add(pk)
+    return found
+
+
+def _serial_unique(serial: str, agent, device, serials=agent_serials) -> bool:
     """No other agent here and no other device of the source has it."""
     if not SERIAL_RE.fullmatch(serial):
         return False
-    # the text search narrows down, the agent's own reading decides
-    others = (
-        Agent.objects.exclude(pk=agent.pk)
-        .annotate(raw=Cast("wmi_detail", TextField()))
-        .filter(raw__icontains=serial)
-        .only("pk", "plat", "wmi_detail")
-    )
-    if any(link.real_serial(a.serial_number) == serial for a in others):
+    if serials().get(serial, set()) - {agent.pk}:
         return False
     return not (
         ImportedDevice.objects.filter(source_id=device.source_id)
@@ -190,7 +208,7 @@ def _serial_unique(serial: str, agent, device) -> bool:
     )
 
 
-def same_machine(detail: dict, agent, device) -> str:
+def same_machine(detail: dict, agent, device, serials=agent_serials) -> str:
     """Why the other server's device is not proven to be the agent here."""
     if short(str(detail.get("hostname") or "")) != short(agent.hostname):
         return "the host names differ on both sides"
@@ -215,7 +233,7 @@ def same_machine(detail: dict, agent, device) -> str:
     ):
         return ""
     # checked second: the uniqueness test reads the whole agent table
-    if serial and serial == ours and _serial_unique(serial, agent, device):
+    if serial and serial == ours and _serial_unique(serial, agent, device, serials):
         return ""
     return (
         "not proven to be the same machine: no serial number only this machine "
@@ -224,8 +242,9 @@ def same_machine(detail: dict, agent, device) -> str:
     )
 
 
-def step(device, client) -> str:
-    """One try for one device; returns the state it is left in."""
+def step(device, client, serials=agent_serials) -> str:
+    """One try for one device; returns the state it is left in. serials:
+    agent_serials, or a round's cached reading of it."""
     now = djangotime.now()
     if device.remove_requested_at is None:
         return ""
@@ -247,7 +266,7 @@ def step(device, client) -> str:
     # a round that loaded the row earlier may have missed another's call
     device.refresh_from_db()
     try:
-        return _send(device, client, now, expired)
+        return _send(device, client, now, expired, serials)
     except Exception as e:
         # the type only: a message can quote the key
         DebugLog.error(
@@ -265,7 +284,7 @@ def _removed(device, now, reason: str = "") -> str:
     return RemoveState.REMOVED
 
 
-def _send(device, client, now, expired: bool) -> str:
+def _send(device, client, now, expired: bool, serials) -> str:
     agent = (
         Agent.objects.filter(pk=device.agent_id).first() if device.agent_id else None
     )
@@ -304,7 +323,7 @@ def _send(device, client, now, expired: bool) -> str:
         return RemoveState.WAITING_HERE
     if detail.get("status") != "online":
         return wait("offline on the other server")
-    if why := same_machine(detail, agent, device):
+    if why := same_machine(detail, agent, device, serials):
         return wait(why)
 
     ImportedDevice.objects.filter(pk=device.pk).update(remove_tried_at=now)
@@ -348,14 +367,20 @@ def end_stale_claims() -> int:
     )
 
 
-OPEN_RECOVERY = Q(recovery="pending") | Q(recovery__startswith="failed")
+OPEN_RECOVERY = (
+    Q(recovery="pending")
+    | Q(recovery__startswith="failed")
+    # a first "ok" until its confirming pass answers, see CONFIRM_AGE
+    | Q(recovery="ok", recovery_at__isnull=False)
+)
 
 
 def recover_due() -> list[int]:
-    """Claims the removed devices whose recovery is still open and due, and
-    returns them. A claim (recovery_at) is held while the command is out and
-    kept after a failed attempt; it is due again after RECOVERY_RETRY. Past
-    REMOVE_DAYS after the removal the recovery is given up with the last
+    """Claims the removed devices whose recovery is still open and due, at
+    most RECOVER_PARALLEL commands out at a time, and returns them. A claim
+    (recovery_at) is held while the command is out and kept, aged by
+    IN_FLIGHT, after a failed attempt; it is due again after RECOVERY_RETRY.
+    Past REMOVE_DAYS after the removal the recovery is given up with the last
     reason."""
     now = djangotime.now()
     rows = ImportedDevice.objects.filter(
@@ -365,16 +390,35 @@ def recover_due() -> list[int]:
     )
     old = now - dt.timedelta(days=REMOVE_DAYS)
     for pk, last in rows.filter(remove_at__lt=old).values_list("pk", "recovery"):
+        if last == "ok":
+            last = "the repair was never confirmed"
         last = "never answered" if last == "pending" else last.removeprefix("failed: ")
         ImportedDevice.objects.filter(OPEN_RECOVERY, pk=pk).update(
             recovery=f"given up: {last}"[:500], recovery_at=None
         )
-    due = rows.filter(remove_at__lte=now - dt.timedelta(seconds=RECOVERY_DELAY))
+    # only commands that can still be out hold a worker: a failed attempt and
+    # a first "ok" free their slot at once, a task that stopped after IN_FLIGHT
+    held = ImportedDevice.objects.filter(
+        OPEN_RECOVERY,
+        remove_state=RemoveState.REMOVED,
+        recovery_at__gte=now - IN_FLIGHT,
+    ).count()
+    due = rows.filter(
+        remove_at__lte=now - dt.timedelta(seconds=RECOVERY_DELAY)
+    ).order_by(F("recovery_at").asc(nulls_first=True), "pk")
     return [
         pk
-        for pk in due.values_list("pk", flat=True)
+        for pk in due.values_list("pk", flat=True)[: max(RECOVER_PARALLEL - held, 0)]
         if rows.filter(pk=pk).update(recovery_at=now)
     ]
+
+
+def release(pk: int) -> None:
+    """Ends a claim whose command was not sent: due on the next sweep. A first
+    "ok" keeps a stale claim instead, without one it reads as confirmed."""
+    row = ImportedDevice.objects.filter(OPEN_RECOVERY, pk=pk, recovery_at__isnull=False)
+    row.exclude(recovery="ok").update(recovery_at=None)
+    row.filter(recovery="ok").update(recovery_at=djangotime.now() - RECOVERY_RETRY)
 
 
 def recover(device) -> str:

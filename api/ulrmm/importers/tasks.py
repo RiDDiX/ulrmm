@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 RiDDiX / Maximilian Hammerschmid
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
+import functools
 import time
 
 from django.utils import timezone as djangotime
@@ -22,6 +23,7 @@ BUSY = (
 
 
 REMOVE_LOCK = "importers-remove"
+RECOVER_LOCK = "importers-recover"
 
 
 def lock_id(pk: int) -> str:
@@ -87,14 +89,17 @@ def remove_task(self) -> str:
     """Runs every few minutes; does nothing while no removal waits."""
     # conditional updates: safe without the lock, never held up by a round
     removal.end_stale_claims()
-    for pk in removal.recover_due():
+    # two sweeps at once would each fill the free recovery slots
+    with redis_lock(RECOVER_LOCK, self.app.oid, ttl=60) as acquired:
+        due = removal.recover_due() if acquired else []
+    for pk in due:
         try:
             recover_task.delay(pk)
         except Exception as e:
             DebugLog.error(
                 message=f"remote-control recovery of {pk}: {type(e).__name__}"
             )
-            ImportedDevice.objects.filter(pk=pk).update(recovery_at=None)
+            removal.release(pk)
     # a round of slow answers outlasts the beat interval
     with redis_lock(REMOVE_LOCK, self.app.oid) as acquired:
         if not acquired:
@@ -102,6 +107,8 @@ def remove_task(self) -> str:
         waiting = ImportedDevice.objects.filter(remove_state__in=removal.WAITING)
         if not waiting.exists():
             return "idle"
+        # the agent table for the serial proof, read once per round
+        serials = functools.cache(removal.agent_serials)
         for source in ImportSource.objects.filter(
             pk__in=waiting.values("source_id"), from_file=False
         ):
@@ -115,7 +122,7 @@ def remove_task(self) -> str:
             for device in waiting.filter(source=source).select_related("source"):
                 # one device that fails never ends the round for the others
                 try:
-                    removal.step(device, client)
+                    removal.step(device, client, serials)
                 except Exception as e:
                     why = type(e).__name__
                     DebugLog.error(
@@ -136,14 +143,23 @@ def recover_task(pk: int) -> str:
     if device is None:
         return "unclaimed"
     result = removal.recover(device)
-    row = ImportedDevice.objects.filter(pk=pk)
+    # a row the 7-day cut closed, or another sweep claimed, meanwhile is left
+    row = ImportedDevice.objects.filter(
+        removal.OPEN_RECOVERY, pk=pk, recovery_at=device.recovery_at
+    )
     if not result:
         # not online here: the next sweep looks again
-        row.update(recovery_at=None)
+        removal.release(pk)
         return "offline"
     if result.startswith("failed"):
-        # the claim stays: due again after removal.RECOVERY_RETRY
-        row.update(recovery=result[:500])
+        # the worker is free, the aged claim spaces the retries: due again
+        # RECOVERY_RETRY - IN_FLIGHT (about 47 min) after this attempt ended
+        row.update(
+            recovery=result[:500], recovery_at=djangotime.now() - removal.IN_FLIGHT
+        )
+    elif result == "ok" and device.recovery != "ok":
+        # one confirming pass, see removal.CONFIRM_AGE
+        row.update(recovery="ok", recovery_at=djangotime.now() - removal.CONFIRM_AGE)
     else:
         # done, given up or nothing linked: the claim ends
         row.update(recovery=result[:500], recovery_at=None)

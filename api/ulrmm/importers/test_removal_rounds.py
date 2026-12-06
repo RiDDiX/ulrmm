@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import requests
 from django.core.cache import cache
+from django.db.models import F
 from django.test import SimpleTestCase, override_settings
 from django.utils import timezone as djangotime
 from model_bakery import baker
@@ -21,10 +22,11 @@ from .models import ImportedDevice, ImportSource
 from .sources.base import NoAnswer, NotFound, Refused, Source
 from .sources.ninjaone import NinjaOne
 from .sources.upstream import Upstream
-from .tasks import REMOVE_LOCK, fetch, remove_task
+from .tasks import REMOVE_LOCK, fetch, recover_task, remove_task
 from .tests import BASE, FakeRemote, _source, _wmi
 
 KEY = "k3y-“pasted"
+NATS = "agents.models.Agent.nats_cmd"
 
 
 def _response(status, body=b""):
@@ -258,3 +260,163 @@ class TestRemovalRounds(ULRMMTestCase):
         finally:
             cache.delete(REMOVE_LOCK)
         self.assertEqual(self.row().remove_state, "waiting_here")
+
+    def removed_ago(self, **delta):
+        ImportedDevice.objects.filter(pk=self.device.pk).update(
+            remove_at=djangotime.now() - djangotime.timedelta(**delta)
+        )
+
+    def claimed_ago(self, **delta):
+        ImportedDevice.objects.filter(pk=self.device.pk).update(
+            recovery_at=F("recovery_at") - djangotime.timedelta(**delta)
+        )
+
+    def recovery(self):
+        d = self.row()
+        return d.recovery, d.recovery_at
+
+    @patch("importers.tasks.recover_task.delay")
+    def test_failed_repair_is_retried_then_given_up(self, later):
+        removal.step(self.row(), self.remote)
+        self.removed_ago(seconds=301)
+        remove_task()
+        reply = "mesh service registration failed: exit status 1"
+        with patch(NATS, return_value=reply):
+            self.assertEqual(recover_task(self.device.pk), f"failed: {reply}")
+        remove_task()
+        self.assertEqual(later.call_count, 1, "the aged claim spaces the retries")
+        retry = removal.RECOVERY_RETRY - removal.IN_FLIGHT
+        self.claimed_ago(seconds=retry.total_seconds() + 1)
+        remove_task()
+        self.assertEqual(later.call_count, 2, "retried")
+        with patch(NATS, return_value=reply):
+            recover_task(self.device.pk)
+        self.claimed_ago(minutes=61)
+        self.removed_ago(days=8)
+        remove_task()
+        self.assertEqual(self.recovery(), (f"given up: {reply}", None))
+        self.assertEqual(later.call_count, 2)
+
+    @patch("importers.tasks.recover_task.delay")
+    def test_first_ok_is_confirmed_once(self, later):
+        removal.step(self.row(), self.remote)
+        self.removed_ago(seconds=301)
+        remove_task()
+        with patch(NATS, return_value="ok"):
+            self.assertEqual(recover_task(self.device.pk), "ok")
+        self.assertEqual(self.recovery()[0], "ok")
+        self.assertTrue(self.recovery()[1], "open until confirmed")
+        remove_task()
+        self.assertEqual(later.call_count, 1, "confirmed RECOVERY_DELAY later")
+        self.claimed_ago(seconds=301)
+        remove_task()
+        self.assertEqual(later.call_count, 2)
+        # offline here: the confirming pass waits, it is not skipped
+        Agent = type(self.agent)
+        Agent.objects.filter(pk=self.agent.pk).update(
+            last_seen=djangotime.now() - djangotime.timedelta(hours=2)
+        )
+        self.assertEqual(recover_task(self.device.pk), "offline")
+        self.assertTrue(self.recovery()[1], "still open")
+        remove_task()
+        self.assertEqual(later.call_count, 3)
+        Agent.objects.filter(pk=self.agent.pk).update(last_seen=djangotime.now())
+        with patch(NATS, return_value="ok"):
+            self.assertEqual(recover_task(self.device.pk), "ok")
+        self.assertEqual(self.recovery(), ("ok", None))
+        self.removed_ago(days=8)
+        remove_task()
+        self.assertEqual(self.recovery(), ("ok", None))
+        self.assertEqual(later.call_count, 3)
+
+    def test_recoveries_in_flight_are_bounded(self):
+        now = djangotime.now()
+        for i in range(12):
+            ImportedDevice.objects.create(
+                source=self.src,
+                ref=f"R{i}",
+                hostname=f"r{i}",
+                remove_state="removed",
+                remove_at=now - djangotime.timedelta(seconds=301),
+                recovery="pending",
+            )
+        first = removal.recover_due()
+        self.assertEqual(len(first), removal.RECOVER_PARALLEL)
+        self.assertEqual(removal.recover_due(), [], "no free slot")
+        # failed attempts wait for their retry without a worker
+        with patch.object(removal, "recover", return_value="failed: timeout"):
+            for pk in first:
+                recover_task(pk)
+        second = removal.recover_due()
+        self.assertEqual(len(second), removal.RECOVER_PARALLEL)
+        self.assertFalse(set(second) & set(first), "never-claimed rows only")
+        # so does a first "ok" waiting for its confirming pass
+        ImportedDevice.objects.filter(pk=second[0]).update(
+            recovery="ok", recovery_at=djangotime.now() - removal.CONFIRM_AGE
+        )
+        self.assertEqual(len(removal.recover_due()), 1)
+        self.assertEqual(removal.recover_due(), [])
+
+    def test_a_closed_recovery_stays_closed(self):
+        for result in ("ok", "failed: timeout", ""):
+            with self.subTest(result):
+                ImportedDevice.objects.filter(pk=self.device.pk).update(
+                    remove_state="removed",
+                    recovery="pending",
+                    recovery_at=djangotime.now(),
+                )
+
+                def cut(device, result=result):
+                    # the 7-day cut while the command is out
+                    ImportedDevice.objects.filter(pk=self.device.pk).update(
+                        recovery="given up: timeout", recovery_at=None
+                    )
+                    return result
+
+                with patch.object(removal, "recover", side_effect=cut):
+                    recover_task(self.device.pk)
+                self.assertEqual(self.recovery(), ("given up: timeout", None))
+
+    def test_round_reads_the_agents_once(self):
+        now = djangotime.now()
+        other_ip = {"public_ip": "198.51.100.1"}
+        details = {"AGENT1": {**self.detail, **other_ip}}
+        for i in (2, 3):
+            serial = f"CZC1234XY{i}"
+            agent = baker.make(
+                "agents.Agent",
+                hostname=f"WS0{i}",
+                plat="windows",
+                last_seen=now,
+                public_ip="203.0.113.10",
+                wmi_detail=_wmi(serial, ["172.17.9.121"]),
+            )
+            ImportedDevice.objects.create(
+                source=self.src,
+                ref=f"AGENT{i}",
+                hostname=f"ws0{i}",
+                serial=serial,
+                plat="windows",
+                agent=agent,
+                sent_at=now - djangotime.timedelta(hours=1),
+            )
+            details[f"AGENT{i}"] = {
+                **self.detail,
+                **other_ip,
+                "hostname": f"WS0{i}",
+                "wmi_detail": _wmi(serial, []),
+            }
+        removal.request(
+            self.src, ImportedDevice.objects.values_list("pk", flat=True), "john"
+        )
+        offline = {ref: {**d, "status": "offline"} for ref, d in details.items()}
+        scan = patch.object(removal, "agent_serials", wraps=removal.agent_serials)
+        with patch("importers.tasks.for_source", return_value=self.remote), scan as s:
+            self.remote.device = offline.__getitem__
+            self.assertEqual(remove_task(), "ok")
+            s.assert_not_called()
+            # only the serial numbers prove these machines
+            self.remote.device = details.__getitem__
+            self.assertEqual(remove_task(), "ok")
+        s.assert_called_once()
+        self.assertEqual(len(self.remote.removed), 3)
