@@ -1,5 +1,19 @@
 # Server changelog
 
+## 1.06.12.2026 (2026-12-06)
+
+- agents update to 1.06.12.2026
+- old agent removal: the remote-control repair after the removal now also works on Linux and macOS (agents from 1.06.12.2026 on), and a repair that worked is checked once more a few minutes later. A failed repair is still tried again about every hour for up to 7 days; only a missing remote-control agent ends it at once. At most 5 repairs run at a time
+- old agent removal: the same-machine check reads the agents once per round instead of once per device
+- import: the policy and alert template slots of a client or site, and the default alert template, are only filled with a policy or template the same run created; the result lists each slot it filled. Before, a policy that only had the same name here could be assigned, and a slot emptied here on purpose was filled again by the next run
+- import: a check, task or alert template that an import created in a policy and that was deleted or renamed here no longer comes back; a new run adds only what could not be created before. Policies imported by an earlier release are no longer completed by a later run
+- import: when a device links, its own policy and its exclusions from policies are applied only with a policy the same source created; otherwise they are listed with the device
+- import: linking no longer fails when an agent reports a serial number that is not text, and filler or very short serial numbers no longer pick one of several agents with the same host name
+- import: linking and enrollment match host names before they load inventory and device data, so they read less
+- import: deleting a source and Link enrolled agents answer busy while the source is being read, imported, linked or its installers are being sent
+- exporter `ulrmm_export.py`: a request that answers with a server error (5xx) or times out is sent again, up to 3 times; a script deleted on the other server between the list and its detail is left out. A live read leaves such a script out as well
+- README "Importing from another RMM": what a second import run adds, when imported policies take effect, the remote-control repair on Linux and macOS, and the order for a source read from a file (remove the old agent before the ulrmm agent is installed)
+
 ## 2.02.12.2026 (2026-12-02)
 
 - same code as 1.02.12.2026: its release build stopped at a network monitoring test that ran out of time on the build runner, so 1.02.12.2026 has no release assets. The test now gets enough time; nothing else changed
