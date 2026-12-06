@@ -176,8 +176,11 @@ def check_fields(row) -> dict:
     return data
 
 
-def checks(owner: dict, rows, refs: Refs, skip, prefix: str = "", plat: str = ""):
-    """Creates the checks of a policy or agent; returns {ref: check}."""
+def checks(
+    owner: dict, rows, refs: Refs, skip, prefix: str = "", plat: str = "", taken=None
+):
+    """Creates the checks of a policy or agent; returns {ref: check}. The rows
+    it created are appended to taken, when given."""
     made = {}
     for row in rows:
         name = f"{prefix}{row['desc']}"
@@ -194,13 +197,19 @@ def checks(owner: dict, rows, refs: Refs, skip, prefix: str = "", plat: str = ""
         check, why = save(CheckSerializer(data=data, partial=True))
         if check is None:
             skip(name, why)
-        elif row["ref"]:
+            continue
+        if taken is not None:
+            taken.append(row)
+        if row["ref"]:
             made[row["ref"]] = check
     return made
 
 
-def tasks(owner: dict, rows, refs: Refs, made_checks: dict, skip, prefix: str = ""):
-    """Creates the tasks of a policy or agent; returns the new tasks."""
+def tasks(
+    owner: dict, rows, refs: Refs, made_checks: dict, skip, prefix: str = "", taken=None
+):
+    """Creates the tasks of a policy or agent; returns the new tasks. The rows
+    it created are appended to taken, when given."""
     from autotasks.serializers import TaskSerializer
 
     done = []
@@ -234,8 +243,10 @@ def tasks(owner: dict, rows, refs: Refs, made_checks: dict, skip, prefix: str = 
         task, why = save(TaskSerializer(data=data))
         if task is None:
             skip(name, why)
-        else:
-            done.append(task)
+            continue
+        if taken is not None:
+            taken.append(row)
+        done.append(task)
     return done
 
 

@@ -156,10 +156,16 @@ class Upstream(Source):
 
         scripts = []
         listed = self._get("/scripts/", showCommunityScripts="false")
-        for s in listed:
+        for s in list(listed):
             if s.get("script_type") != "userdefined":
                 continue
-            full = self.call("GET", f"/scripts/{int(s['id'])}/")
+            try:
+                full = self.call("GET", f"/scripts/{int(s['id'])}/")
+            except NotFound:
+                # deleted over there since the list was read: left out of the
+                # list too, as the export file does
+                listed.remove(s)
+                continue
             if not isinstance(full, dict):
                 continue
             scripts.append(

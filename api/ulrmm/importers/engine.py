@@ -6,17 +6,20 @@
 Nothing that exists is overwritten: clients and sites are matched by name,
 custom fields by model and name, scripts by name and shell, users by user
 name, everything else by name. Matched rows keep their values; only empty
-custom field values and empty policy and alert template slots of clients and
-sites are filled in. A policy this source created gets the checks and tasks
-it still lacks (by description and name) once their scripts, custom fields
-or checks are here; apart from that, running an import twice adds nothing.
-Imported users only get a role this source created (ImportSource.created).
+custom field values are filled in, and empty policy and alert template slots
+of clients and sites, with a policy or template the same run created. A
+policy this source created gets the checks, tasks and alert template it was
+created without once their scripts, custom fields or checks are here; what
+this source created there once is never added again, so a check or task
+deleted or renamed here stays so. Apart from that, running an import twice
+adds nothing. Imported users only get a role this source created
+(ImportSource.created).
 
 Objects point at each other by name in the snapshot and are resolved through
 what this import created or matched. An object whose reference does not
 resolve, or that this installation refuses, is left out with the reason."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
@@ -91,6 +94,10 @@ EXCLUSION_LOST = (
     "it excludes a client or site the source did not list, so the import "
     "assigns it nowhere; assign it here by hand"
 )
+# a client, site or default slot the import filled, listed under "filled"
+SLOT_FILLED = "set to {}, which this import created; it takes effect at once"
+# in ImportSource.created["policy <pk>"] once this source set that template
+TEMPLATE = "alert template"
 
 
 def _key(*names) -> tuple:
@@ -160,11 +167,31 @@ def _own(source, part: str) -> list[int]:
     return (source.created or {}).get(part, [])
 
 
-def _remember(source, part: str, obj) -> None:
+def _remember(source, part: str, *values) -> None:
     # written in the part's transaction: a rolled back part forgets it in the
     # database; source.created keeps it, but the failed run ends right there
-    source.created = {**(source.created or {}), part: [*_own(source, part), obj.pk]}
+    source.created = {**(source.created or {}), part: [*_own(source, part), *values]}
     type(source).objects.filter(pk=source.pk).update(created=source.created)
+
+
+def _child(row) -> str:
+    """A check or task of a snapshot policy: its id over there, else the name
+    the match goes by."""
+    kind, name = ("check", row["desc"]) if "desc" in row else ("task", row["name"])
+    return f"{kind} {row['ref']}" if row["ref"] else f"{kind}: {name.lower()}"
+
+
+def _done(source, policy):
+    """What this source created in its policy (_child and TEMPLATE); None for
+    a policy imported before that was recorded, which is never completed."""
+    return (source.created or {}).get(f"policy {policy.pk}")
+
+
+def _template_open(source, policy) -> bool:
+    done = _done(source, policy)
+    return (
+        policy.alert_template_id is None and done is not None and TEMPLATE not in done
+    )
 
 
 def _own_by_name(source, model, part: str) -> dict:
@@ -382,9 +409,9 @@ def _plan_more(source, snap) -> dict:
         if _key(p["name"]) not in policies_here:
             p_skip += have.owned(prefix, p["checks"], p["tasks"])
         elif policy := own_policies.get(p["name"].lower()):
-            checks, tasks, present = _still_missing(policy, p)
+            checks, tasks, present = _still_missing(source, policy, p)
             skipped = have.owned(prefix, checks, tasks, present)
-            slot_empty = policy.alert_template_id is None
+            slot_empty = _template_open(source, policy)
             template = (
                 p["alert_template"]
                 and slot_empty
@@ -808,15 +835,18 @@ def _import_url_actions(snap, done, skip):
         done["url_actions"] += 1
 
 
-def _fill_slots(snap, slots: tuple, rows: dict) -> None:
+def _fill_slots(snap, slots: tuple, rows: dict, filled) -> None:
     """Gives clients and sites here the policy or template they had over
-    there, where that slot is still empty."""
+    there, where that slot is still empty, and lists each through filled.
+    rows holds only what this run created: a name here may be another
+    object, and a slot emptied here on purpose stays empty on later runs."""
     clients, sites = _by_name(Client), _sites_here()
     for c in snap.get("clients", []):
-        pairs = [(clients.get(c["name"].lower()), c)] + [
-            (sites.get(_key(c["name"], s["name"])), s) for s in c["sites"]
+        pairs = [(c["name"], clients.get(c["name"].lower()), c)] + [
+            (f"{c['name']} / {s['name']}", sites.get(_key(c["name"], s["name"])), s)
+            for s in c["sites"]
         ]
-        for obj, row in pairs:
+        for name, obj, row in pairs:
             if obj is None:
                 continue
             changed = False
@@ -825,14 +855,17 @@ def _fill_slots(snap, slots: tuple, rows: dict) -> None:
                 if found and getattr(obj, f"{slot}_id") is None:
                     setattr(obj, slot, found)
                     changed = True
+                    shown = f"{name}: {slot.replace('_', ' ')}"
+                    filled(_skip(shown, SLOT_FILLED.format(found.name)))
             if changed:
                 obj.save()
 
 
-def _import_templates(source, snap, done, skip):
+def _import_templates(source, snap, done, skip, filled):
     templates, refs = _by_name(AlertTemplate), build.Refs(snap.get("scripts", []))
     hooks = _by_name(URLAction)
     clients, sites = _by_name(Client), _sites_here()
+    made = set()
     for t in snap.get("alert_templates", []):
         if t["name"].lower() in templates:
             continue
@@ -860,6 +893,7 @@ def _import_templates(source, snap, done, skip):
             skip(t["name"], why)
             continue
         templates[t["name"].lower()] = template
+        made.add(t["name"].lower())
         done["alert_templates"] += 1
         for lost in _lost_actions(t):
             skip(lost["name"], lost["reason"])
@@ -868,27 +902,29 @@ def _import_templates(source, snap, done, skip):
             skip(_assignment(t), EXCLUSION_LOST)
     for lost in _slots_lost(snap, ("alert_template",)):
         skip(lost["name"], lost["reason"])
-    _fill_slots(snap, ("alert_template",), templates)
+    new = {k: v for k, v in templates.items() if k in made}
+    _fill_slots(snap, ("alert_template",), new, filled)
     default = next((t for t in snap.get("alert_templates", []) if t["default"]), None)
     core = CoreSettings.objects.first()
     if default and core and core.alert_template_id is None:
-        if found := templates.get(default["name"].lower()):
+        if found := new.get(default["name"].lower()):
             core.alert_template = found
             core.save()
+            filled(_skip("default alert template", SLOT_FILLED.format(found.name)))
 
 
-def _import_policies(source, snap, done, skip):
+def _import_policies(source, snap, done, skip, filled):
     policies, templates = _by_name(Policy), _by_name(AlertTemplate)
     refs = build.Refs(snap.get("scripts", []))
     clients, sites = _by_name(Client), _sites_here()
     own = _own_by_name(source, Policy, "policies")
-    blocked = _blocked(snap)
+    blocked, new = _blocked(snap), set()
     for p in snap.get("policies", []):
         prefix = f"{p['name']}: "
         if p["name"].lower() in policies:
             # never one this source did not create
             if policy := own.get(p["name"].lower()):
-                completed = _complete(policy, p, templates, blocked, refs, skip)
+                completed = _complete(source, policy, p, templates, blocked, refs, skip)
                 done["completed"]["policies"] += int(completed)
             continue
         if why := _unplaced(p, clients, sites, snap):
@@ -917,11 +953,15 @@ def _import_policies(source, snap, done, skip):
             skip(p["name"], why)
             continue
         policies[p["name"].lower()] = policy
-        _remember(source, "policies", policy)
+        new.add(p["name"].lower())
+        _remember(source, "policies", policy.pk)
         done["policies"] += 1
-        owner = {"policy": policy.pk}
-        made = build.checks(owner, p["checks"], refs, skip, prefix)
-        build.tasks(owner, p["tasks"], refs, made, skip, prefix)
+        owner, taken = {"policy": policy.pk}, []
+        made = build.checks(owner, p["checks"], refs, skip, prefix, taken=taken)
+        build.tasks(owner, p["tasks"], refs, made, skip, prefix, taken=taken)
+        # what a later run must not add again, see _still_missing
+        mine = [_child(row) for row in taken] + ([TEMPLATE] if template else [])
+        _remember(source, f"policy {policy.pk}", *mine)
         if p["patch_policy"]:
             build.patch_policy(
                 p["patch_policy"], skip, f"{prefix}patch policy", policy=policy
@@ -931,37 +971,53 @@ def _import_policies(source, snap, done, skip):
             skip(_assignment(p), EXCLUSION_LOST)
     for lost in _slots_lost(snap, POLICY_SLOTS):
         skip(lost["name"], lost["reason"])
-    _fill_slots(snap, POLICY_SLOTS, policies)
+    rows = {k: v for k, v in policies.items() if k in new}
+    _fill_slots(snap, POLICY_SLOTS, rows, filled)
 
 
-def _still_missing(policy, p) -> tuple[list, list, dict]:
+def _still_missing(source, policy, p) -> tuple[list, list, dict]:
     checks, tasks, present = build.missing_children(
         policy.policychecks, policy.autotasks, p
     )
+    done = _done(source, policy)
+    if done is None:
+        return [], [], present
+    # one created once and deleted or renamed here stays so; twins without
+    # an id share a key, so a key is counted
+    left = Counter(map(_child, p["checks"] + p["tasks"])) - Counter(done)
+
+    def never_created(row) -> bool:
+        left[_child(row)] -= 1
+        return left[_child(row)] >= 0
+
+    checks = [c for c in checks if never_created(c)]
     # listed when the policy was created; never one to add later
-    return checks, [t for t in tasks if not build.ran_once(t)], present
+    tasks = [t for t in tasks if not build.ran_once(t) and never_created(t)]
+    return checks, tasks, present
 
 
-def _complete(policy, p, templates, blocked, refs, skip) -> bool:
-    """Adds what a policy this source created still lacks: its checks, its
-    tasks and an empty alert template slot. Returns whether it added any."""
+def _complete(source, policy, p, templates, blocked, refs, skip) -> bool:
+    """Adds what a policy this source created was created without: its
+    checks, its tasks and its alert template. Returns whether it added any."""
     prefix = f"{p['name']}: "
-    checks, tasks, present = _still_missing(policy, p)
-    owner = {"policy": policy.pk}
-    new = build.checks(owner, checks, refs, skip, prefix)
-    added = bool(new) | bool(
-        build.tasks(owner, tasks, refs, {**present, **new}, skip, prefix)
-    )
+    checks, tasks, present = _still_missing(source, policy, p)
+    owner, taken = {"policy": policy.pk}, []
+    new = build.checks(owner, checks, refs, skip, prefix, taken=taken)
+    build.tasks(owner, tasks, refs, {**present, **new}, skip, prefix, taken=taken)
+    added = [_child(row) for row in taken]
     template = templates.get(p["alert_template"].lower())
-    if policy.alert_template_id is None and "alert_template" in p["lost"]:
-        skip(f"{p['name']}: alert template", TEMPLATE_LOST)
-    elif policy.alert_template_id is None and p["alert_template"].lower() in blocked:
-        skip(_policy_template(p), EXCLUSION_LOST)
-    elif template and policy.alert_template_id is None:
-        policy.alert_template = template
-        policy.save()
-        added = True
-    return added
+    if _template_open(source, policy):
+        if "alert_template" in p["lost"]:
+            skip(f"{p['name']}: alert template", TEMPLATE_LOST)
+        elif p["alert_template"].lower() in blocked:
+            skip(_policy_template(p), EXCLUSION_LOST)
+        elif template:
+            policy.alert_template = template
+            policy.save()
+            added.append(TEMPLATE)
+    if added:
+        _remember(source, f"policy {policy.pk}", *added)
+    return bool(added)
 
 
 def _import_roles(source, snap, done, skip):
@@ -996,7 +1052,7 @@ def _import_roles(source, snap, done, skip):
             skip(r["name"], why)
             continue
         have.add(_key(r["name"]))
-        _remember(source, "roles", role)
+        _remember(source, "roles", role.pk)
         done["roles"] += 1
 
 
@@ -1059,12 +1115,13 @@ def _import_reports(snap, done, skip):
 def run(source, parts, username: str = "importer") -> dict:
     """Imports the chosen parts of the snapshot, each part in a transaction
     of its own, and links the devices to agents that are already enrolled.
-    Left out objects come back under "skipped" by part."""
+    Left out objects come back under "skipped" by part, the client, site
+    and default slots it filled under "filled", in the same shape."""
     snap = source.snapshot or {}
     done = dict.fromkeys((*PARTS, "sites", "linked"), 0)
     # own policies a re-run added checks, tasks or the template to
     done["completed"] = {"policies": 0}
-    skipped = defaultdict(list)
+    skipped, filled = defaultdict(list), defaultdict(list)
     steps = (
         # fields first: client, site and device values need them
         ("custom_fields", lambda skip: _import_fields(snap, done)),
@@ -1073,8 +1130,18 @@ def run(source, parts, username: str = "importer") -> dict:
         ("snippets", lambda skip: _import_snippets(snap, done)),
         ("keystore", lambda skip: _import_keystore(snap, done, skip)),
         ("url_actions", lambda skip: _import_url_actions(snap, done, skip)),
-        ("alert_templates", lambda skip: _import_templates(source, snap, done, skip)),
-        ("policies", lambda skip: _import_policies(source, snap, done, skip)),
+        (
+            "alert_templates",
+            lambda skip: _import_templates(
+                source, snap, done, skip, filled["alert_templates"].append
+            ),
+        ),
+        (
+            "policies",
+            lambda skip: _import_policies(
+                source, snap, done, skip, filled["policies"].append
+            ),
+        ),
         ("roles", lambda skip: _import_roles(source, snap, done, skip)),
         ("users", lambda skip: _import_users(source, snap, done, skip)),
         ("reports", lambda skip: _import_reports(snap, done, skip)),
@@ -1116,9 +1183,12 @@ def run(source, parts, username: str = "importer") -> dict:
                 "added": added,
                 "left_out": {p: len(skipped.get(p, ())) for p in chosen},
                 "completed": done["completed"],
+                "filled": {p: len(v) for p, v in filled.items() if p in chosen},
                 **({"failed": running} if running else {}),
             },
         )
     done["skipped"] = {k: v[:SHOWN] for k, v in skipped.items()}
     done["skipped_total"] = {k: len(v) for k, v in skipped.items()}
+    done["filled"] = {k: v[:SHOWN] for k, v in filled.items() if v}
+    done["filled_total"] = {k: len(v) for k, v in filled.items() if v}
     return done

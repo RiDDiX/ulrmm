@@ -37,7 +37,10 @@ NO_INSTALL = (
     f"{NO_SERVER} Install the agent with a deployment link or by hand; "
     "the device links by host name and site when it enrolls."
 )
-NO_REMOVE = f"{NO_SERVER} Remove the old agent on each device by hand."
+NO_REMOVE = (
+    f"{NO_SERVER} Remove the old agent on each device by hand, before the "
+    "ulrmm agent is installed there."
+)
 # a request killed by the harakiri never releases its lock
 HARAKIRI = int(getattr(settings, "UWSGI_HARAKIRI", 300))
 REQUEST_LOCK = HARAKIRI + 30 if HARAKIRI > 0 else REDIS_LOCK_EXPIRE
@@ -208,7 +211,12 @@ class SourceDetail(APIView):
         return Response(SourceSerializer(s.save()).data)
 
     def delete(self, request, pk):
-        get_object_or_404(ImportSource, pk=pk).delete()
+        source = get_object_or_404(ImportSource, pk=pk)
+        # its rows would go away under a running fetch, import or link
+        with redis_lock(lock_id(source.pk), "delete", ttl=REQUEST_LOCK) as acquired:
+            if not acquired:
+                return Response(BUSY, status=409)
+            source.delete()
         return Response("The source was deleted")
 
 
@@ -347,7 +355,10 @@ class Link(APIView):
 
     def post(self, request, pk):
         source = get_object_or_404(ImportSource, pk=pk)
-        return Response({"linked": link.link_source(source)})
+        with redis_lock(lock_id(source.pk), "link", ttl=REQUEST_LOCK) as acquired:
+            if not acquired:
+                return Response(BUSY, status=409)
+            return Response({"linked": link.link_source(source)})
 
 
 def _unread(source):

@@ -11,6 +11,7 @@ import json
 import os
 import tempfile
 import threading
+import urllib.error
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -136,6 +137,21 @@ class TestFile(SimpleTestCase):
             with self.assertRaisesMessage(SourceError, "unpacks to more than"):
                 file.read(data, key, "upstream")
 
+    def test_plain_limit_agrees_with_the_exporter(self):
+        data, key = ex.seal({}, ORIGIN)
+        size = len(file._plain(data, key))
+        with patch.object(ex, "MAX_PLAIN", size), patch.object(file, "MAX_PLAIN", size):
+            self.assertEqual(len(file._plain(*ex.seal({}, ORIGIN))), size)
+        smaller = size - 1
+        with (
+            patch.object(ex, "MAX_PLAIN", smaller),
+            patch.object(file, "MAX_PLAIN", smaller),
+        ):
+            with self.assertRaises(ex.ExportError):
+                ex.seal({}, ORIGIN)
+            with self.assertRaisesMessage(SourceError, "unpacks to more than"):
+                file._plain(data, key)
+
     def test_shape_and_kind(self):
         good = {"kind": "upstream", "origin": ORIGIN, "answers": {}}
         for made in (
@@ -228,6 +244,72 @@ class TestExporter(SimpleTestCase):
         get = ex.http_get(f"http://127.0.0.1:{server.server_port}", "K")
         with self.assertRaisesMessage(ex.ExportError, "IncompleteRead"):
             get("/clients/")
+
+    @patch.object(ex.time, "sleep")
+    def test_retries_5xx_and_timeouts(self, sleep):
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.path)
+                flaky = self.path == "/flaky/" and seen.count(self.path) < 3
+                code = {"/down/": 500, "/gone/": 404, "/bad/": 400}.get(self.path)
+                self.send_response(503 if flaky else code or 200)
+                self.send_header("Content-Length", "3")
+                self.end_headers()
+                self.wfile.write(b"[1]")
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        get = ex.http_get(f"http://127.0.0.1:{server.server_port}", "K")
+        self.assertEqual(get("/flaky/"), [1])
+        self.assertEqual([c.args for c in sleep.call_args_list], [(1,), (2,)])
+        sleep.reset_mock()
+        with self.assertRaisesMessage(ex.ExportError, "/down/ answered 500"):
+            get("/down/")
+        self.assertEqual([c.args for c in sleep.call_args_list], [(1,), (2,), (4,)])
+        with self.assertRaises(ex.NotFound):
+            get("/gone/")
+        with self.assertRaisesMessage(ex.ExportError, "/bad/ answered 400"):
+            get("/bad/")
+        self.assertEqual(
+            [seen.count(p) for p in ("/flaky/", "/down/", "/gone/", "/bad/")],
+            [3, 4, 1, 1],
+        )
+        sleep.reset_mock()
+        timeouts = [urllib.error.URLError(TimeoutError()), TimeoutError()]
+        with patch(
+            "urllib.request.OpenerDirector.open",
+            side_effect=[*timeouts, io.BytesIO(b"{}")],
+        ):
+            self.assertEqual(get("/slow/"), {})
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_script_gone_after_the_list(self):
+        def gone_first():
+            # two in a row; the first is deleted over there after the list
+            rec = recorded()
+            rec.answers["/scripts/"] = rec.answers["/scripts/"][:2]
+            first, second = rec.answers["/scripts/"]
+            self.assertEqual(first["script_type"], second["script_type"])
+            del rec.answers[f"/scripts/{first['id']}/"]
+            return rec, second
+
+        rec, second = gone_first()
+        answers = ex.collect(exporter_get(rec))
+        listed = answers[ex.answer_key("/scripts/", {"showCommunityScripts": "false"})]
+        self.assertEqual(listed, [second])
+        self.assertIn(f"/scripts/{second['id']}/", answers)
+        # a live read leaves it out the same way
+        snapshot = live(gone_first()[0])
+        self.assertEqual([s["name"] for s in snapshot["scripts"]], [second["name"]])
+        data, key = ex.seal(answers, ORIGIN)
+        with NO_NETWORK:
+            self.assertEqual(file.read(data, key, "upstream"), (snapshot, ORIGIN))
 
     def test_https_only_and_no_key_in_argv(self):
         out = os.path.join(self.dir.name, "x.bin")

@@ -232,18 +232,54 @@ class TestLink(ULRMMTestCase):
             "agents.Agent",
             hostname="lost01",
             plat="linux",
-            wmi_detail={"serialnumber": "S1"},
+            wmi_detail={"serialnumber": "SN10001"},
         )
         baker.make(
             "agents.Agent",
             hostname="lost01",
             plat="linux",
-            wmi_detail={"serialnumber": "S2"},
+            wmi_detail={"serialnumber": "SN10002"},
         )
-        ImportedDevice.objects.filter(ref="d4").update(serial="s1")
+        ImportedDevice.objects.filter(ref="d4").update(serial="sn10001")
         self.assertEqual(link.link_source(self.src), 2)
         self.assertEqual(ImportedDevice.objects.get(ref="d4").agent, a)
         self.assertEqual(link.link_source(self.src), 0)
+
+    def test_serial_that_is_no_text(self):
+        # two of the same name in the site: told apart by serial, which the
+        # inventory can hold as null or as a number
+        baker.make(
+            "agents.Agent",
+            site=self.hq,
+            hostname="srv01",
+            plat="linux",
+            wmi_detail={"serialnumber": None},
+        )
+        b = baker.make(
+            "agents.Agent",
+            site=self.hq,
+            hostname="SRV01",
+            plat="linux",
+            wmi_detail={"serialnumber": 20260001},
+        )
+        ImportedDevice.objects.filter(ref="d2").update(serial="20260001")
+        self.assertEqual(link.link_source(self.src), 1)
+        self.assertEqual(ImportedDevice.objects.get(ref="d2").agent, b)
+
+    def test_host_names_matched_before_loading(self):
+        names = ("WS01.acme.local", "ws01", "Ws01 ", "ws011", "xws01", "BÜRO01.acme")
+        for name in names:
+            baker.make("agents.Agent", site=self.hq, hostname=name)
+        found = link._agents(["ws01.other.example", "büro01"])
+        self.assertEqual(
+            sorted(a.hostname for a in found),
+            ["BÜRO01.acme", "WS01.acme.local", "Ws01 ", "ws01"],
+        )
+        # the device has a domain, the agent none
+        pks = link._short_named(ImportedDevice.objects.all(), {"ws01"})
+        self.assertEqual(
+            [d.ref for d in ImportedDevice.objects.filter(pk__in=pks)], ["d1"]
+        )
 
 
 @patch("importers.migrate.signing.api_url", return_value="https://api.example.com")
@@ -541,6 +577,30 @@ class TestViews(ULRMMTestCase):
         self.assertEqual(r.status_code, 202)
         self.assertEqual(ImportSource.objects.get(pk=src.pk).last_error, "")
 
+    def test_delete_and_link_wait_for_the_source(self):
+        src = _source()
+        base = f"{BASE}/{src.pk}"
+        cache.add(lock_id(src.pk), "someone")
+        with patch("importers.link.link_source") as link_source:
+            r = self.client.delete(f"{base}/")
+            self.assertEqual((r.status_code, r.data), (409, BUSY))
+            r = self.client.post(f"{base}/link/")
+            self.assertEqual((r.status_code, r.data), (409, BUSY))
+            link_source.assert_not_called()
+        self.assertTrue(ImportSource.objects.filter(pk=src.pk).exists())
+        cache.delete(lock_id(src.pk))
+        held = []
+        with patch(
+            "importers.link.link_source",
+            side_effect=lambda s: held.append(cache.get(lock_id(s.pk))) or 3,
+        ):
+            r = self.client.post(f"{base}/link/")
+        self.assertEqual((r.status_code, r.data, held), (200, {"linked": 3}, ["link"]))
+        r = self.client.delete(f"{base}/")
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(ImportSource.objects.filter(pk=src.pk).exists())
+        self.assertIsNone(cache.get(lock_id(src.pk)), "the lock is released")
+
 
 class TestFetchLimits(ULRMMTestCase):
     def test_device_detail_is_trimmed(self):
@@ -593,6 +653,10 @@ LIBRARY_LOST = [
 ]
 
 
+def _filled(*slots) -> list:
+    return [{"name": n, "reason": engine.SLOT_FILLED.format(v)} for n, v in slots]
+
+
 class TestMoreParts(ULRMMTestCase):
     def setUp(self):
         self.authenticate()
@@ -636,6 +700,33 @@ class TestMoreParts(ULRMMTestCase):
 
         done = engine.run(src, engine.PARTS)
         self.assertEqual(done["skipped"], {"alert_templates": LIBRARY_LOST})
+        # each slot the import filled is listed, apart from what it left out
+        self.assertEqual(
+            done["filled"],
+            {
+                "alert_templates": _filled(
+                    ("Contoso GmbH: alert template", "Contoso Servers"),
+                    ("Fabrikam AG: alert template", "Strict paging"),
+                    ("Fabrikam AG / Main Office: alert template", "Quiet nights"),
+                    ("default alert template", "Quiet nights"),
+                ),
+                "policies": _filled(
+                    ("Contoso GmbH: server policy", "Contoso Server Baseline"),
+                    (
+                        "Contoso GmbH / Hamburg Branch: workstation policy",
+                        "Workstations baseline",
+                    ),
+                    ("Fabrikam AG: server policy", "Servers baseline"),
+                    ("Fabrikam AG: workstation policy", "Workstations baseline"),
+                ),
+            },
+        )
+        self.assertEqual(done["filled_total"], {"alert_templates": 4, "policies": 4})
+        entry = AuditLog.objects.filter(object_type="bulk").latest("pk")
+        self.assertEqual(entry.after_value["left_out"]["policies"], 0)
+        self.assertEqual(
+            entry.after_value["filled"], {"alert_templates": 4, "policies": 4}
+        )
         self.assertEqual(
             {p: done[p] for p in MORE},
             {
@@ -1023,9 +1114,13 @@ class TestMoreParts(ULRMMTestCase):
         policy = Policy.objects.get(name="Workstations baseline")
         scripts = policy.policychecks.filter(check_type="script")
         self.assertEqual(sorted(c.script_args for c in scripts), [["-A"], ["-B"]])
-        # the second twin failed over here once
+        # the second twin failed over here once, so it was never recorded
         policy.autotasks.filter(name="On twin").delete()
         scripts.get(script_args=["-B"]).delete()
+        mine = src.created[f"policy {policy.pk}"]
+        for row in (twin, ws["tasks"][-1]):
+            mine.remove(engine._child(row))
+        src.save(update_fields=["created"])
         engine.run(src, ["policies"])
         self.assertEqual(sorted(c.script_args for c in scripts.all()), [["-A"], ["-B"]])
         task = policy.autotasks.get(name="On twin")
@@ -1076,6 +1171,109 @@ class TestMoreParts(ULRMMTestCase):
             self.assertEqual(done["completed"], {"policies": 0})
             scripts = policy.policychecks.filter(check_type="script")
             self.assertEqual(sorted(c.script_args for c in scripts), [["-A"], ["-B"]])
+
+    def test_twins_without_ref_are_counted(self):
+        snap = copy.deepcopy(self.snap)
+        ws = next(p for p in snap["policies"] if p["name"] == "Workstations baseline")
+        a = next(c for c in ws["checks"] if c["fields"]["check_type"] == "script")
+        a["ref"], a["fields"]["script_args"] = "", ["-A"]
+        b = copy.deepcopy(a)
+        b["fields"]["script_args"] = ["-B"]
+        # the same script name in another shell, not here on the first run
+        b["script"] = {**b["script"], "shell": "python"}
+        ws["checks"].append(b)
+        src = self.source(snap)
+        engine.run(src, engine.PARTS)
+        policy = Policy.objects.get(name=ws["name"])
+        scripts = policy.policychecks.filter(check_type="script")
+        self.assertEqual([c.script_args for c in scripts], [["-A"]])
+        baker.make(Script, name=b["script"]["name"], shell="python")
+        self.assertIn(ws["name"], engine.plan(src)["policies"]["to_complete"])
+        engine.run(src, ["policies"])
+        self.assertEqual(sorted(c.script_args for c in scripts.all()), [["-A"], ["-B"]])
+        # both were created: one deleted here does not come back
+        scripts.get(script_args=["-A"]).delete()
+        self.assertNotIn(ws["name"], engine.plan(src)["policies"]["to_complete"])
+        done = engine.run(src, ["policies"])
+        self.assertEqual(done["completed"], {"policies": 0})
+        self.assertEqual([c.script_args for c in scripts.all()], [["-B"]])
+
+    def test_policy_template_is_set_once(self):
+        src = self.source()
+        # the alert templates are not here yet
+        engine.run(src, ["custom_fields", "clients", "scripts", "policies"])
+        policy = Policy.objects.get(name="Contoso Server Baseline")
+        self.assertIsNone(policy.alert_template)
+        engine.run(src, ["alert_templates"])
+        self.assertIn(policy.name, engine.plan(src)["policies"]["to_complete"])
+        with patch("alerts.tasks.cache_agents_alert_template.delay"):
+            done = engine.run(src, ["policies"])
+        self.assertGreater(done["completed"]["policies"], 0)
+        policy.refresh_from_db()
+        self.assertEqual(policy.alert_template.name, "Contoso Servers")
+        # cleared here on purpose
+        Policy.objects.filter(pk=policy.pk).update(alert_template=None)
+        self.assertNotIn(policy.name, engine.plan(src)["policies"]["to_complete"])
+        done = engine.run(src, ["policies"])
+        self.assertEqual(done["completed"], {"policies": 0})
+        self.assertIsNone(Policy.objects.get(pk=policy.pk).alert_template)
+
+    def test_slots_take_only_what_the_run_created(self):
+        baker.make(Policy, name="Servers baseline")
+        src = self.source()
+        done = engine.run(src, engine.PARTS)
+        fab = Client.objects.get(name="Fabrikam AG")
+        # the policy of that name here is not the one over there
+        self.assertIsNone(fab.server_policy)
+        self.assertEqual(fab.workstation_policy.name, "Workstations baseline")
+        self.assertIn(
+            _filled(("Fabrikam AG: workstation policy", "Workstations baseline"))[0],
+            done["filled"]["policies"],
+        )
+        self.assertNotIn("Fabrikam AG: server policy", str(done["filled"]))
+        # emptied here on purpose
+        Client.objects.filter(pk=fab.pk).update(workstation_policy=None)
+        CoreSettings.objects.update(alert_template=None)
+        again = engine.run(src, engine.PARTS)
+        fab.refresh_from_db()
+        self.assertIsNone(fab.workstation_policy)
+        self.assertIsNone(CoreSettings.objects.first().alert_template)
+        self.assertEqual((again["skipped"], again["filled"]), ({}, {}))
+
+    def test_completion_adds_only_what_was_never_created(self):
+        src = self.source()
+        # without the scripts: the checks and tasks that need one are left out
+        engine.run(src, ["custom_fields", "clients", "policies"])
+        ws = Policy.objects.get(name="Workstations baseline")
+        servers = Policy.objects.get(name="Servers baseline")
+        self.assertFalse(ws.policychecks.filter(check_type="script").exists())
+        self.assertFalse(servers.autotasks.exists())
+        ws.policychecks.filter(check_type="diskspace").delete()
+        ws.autotasks.filter(name="Monthly reboot window").delete()
+        ws.autotasks.filter(name="Third Friday patch").update(name="Patch Friday")
+        # imported before this was recorded: never completed
+        src.created.pop(f"policy {servers.pk}")
+        src.save(update_fields=["created"])
+        engine.run(src, ["scripts"])
+        self.assertNotIn(
+            "Servers baseline", engine.plan(src)["policies"]["to_complete"]
+        )
+
+        done = engine.run(src, ["policies"])
+        self.assertTrue(ws.policychecks.filter(check_type="script").exists())
+        self.assertFalse(ws.policychecks.filter(check_type="diskspace").exists())
+        row = next(p for p in self.snap["policies"] if p["name"] == ws.name)
+        want = {t["name"] for t in row["tasks"]} - {
+            "Monthly reboot window",
+            "Third Friday patch",
+        }
+        self.assertEqual(
+            set(ws.autotasks.values_list("name", flat=True)), want | {"Patch Friday"}
+        )
+        self.assertFalse(servers.autotasks.exists())
+        self.assertGreater(done["completed"]["policies"], 0)
+        again = engine.run(src, ["policies"])
+        self.assertEqual(again["completed"], {"policies": 0})
 
     def test_audit_written_when_a_part_fails(self):
         src = self.source()
@@ -1197,6 +1395,31 @@ class TestLinkDeviceData(ULRMMTestCase):
         ws = self.enroll("CONTOSO-WS014", self.hq, monitoring_type="workstation")
         self.assertEqual(ws.policy.name, "Workstations baseline")
 
+    def test_only_policies_of_this_source(self, delay):
+        # a policy of that name here the source did not create
+        for name in ("Workstations baseline", "Servers baseline"):
+            self.src.created["policies"].remove(Policy.objects.get(name=name).pk)
+        self.src.save(update_fields=["created"])
+        ws = self.enroll("CONTOSO-WS014", self.hq, monitoring_type="workstation")
+        self.assertIsNone(ws.policy)
+        web = self.enroll(
+            "contoso-web01",
+            Site.objects.get(name="Hamburg Branch"),
+            plat="linux",
+            monitoring_type="server",
+        )
+        servers = Policy.objects.get(name="Servers baseline")
+        self.assertNotIn(web, servers.excluded_agents.all())
+        for agent, name in (
+            (ws, "policy Workstations baseline"),
+            (web, "exclusion from policy Servers baseline"),
+        ):
+            device = ImportedDevice.objects.get(agent=agent)
+            self.assertIn(
+                {"name": name, "reason": link.FOREIGN_POLICY},
+                device.data["link_skipped"],
+            )
+
     def test_left_out_is_kept(self, delay):
         Policy.objects.filter(name="Workstations baseline").delete()
         agent = self.enroll("CONTOSO-WS014", self.hq, monitoring_type="workstation")
@@ -1267,6 +1490,7 @@ class TestMoreViews(ULRMMTestCase):
                 "added": {"clients": 2, "url_actions": 0, "roles": 2, "sites": 3},
                 "left_out": {"clients": 0, "url_actions": 0, "roles": 0},
                 "completed": {"policies": 0},
+                "filled": {},
             },
         )
 
@@ -1592,7 +1816,7 @@ class TestRemoval(ULRMMTestCase):
             self.assertEqual(recover_task(self.device.pk), "failed: timeout")
         self.assertEqual(cmd.call_args.kwargs["timeout"], 700)
         self.assertEqual(self.recovery()[0], "failed: timeout")
-        # a failed attempt waits an hour, each one can be a full reinstall
+        # a failed attempt waits for its retry, each one can be a full reinstall
         remove_task()
         later.assert_called_once()
         self.claimed_ago(minutes=61)
@@ -1607,7 +1831,7 @@ class TestRemoval(ULRMMTestCase):
             self.assertEqual(recover_task(self.device.pk), "ok")
         remove_task()
         self.assertEqual(later.call_count, 3, "done after ok")
-        self.assertEqual(self.recovery(), ("ok", None))
+        self.assertEqual(self.recovery()[0], "ok")
 
     def claimed_ago(self, **delta):
         ImportedDevice.objects.filter(pk=self.device.pk).update(
@@ -1813,6 +2037,7 @@ class TestRemoval(ULRMMTestCase):
             # a task queued by an older release holds no claim: nothing is sent
             self.assertEqual(recover_task(self.device.pk), "unclaimed")
             cmd.assert_not_called()
+            ImportedDevice.objects.filter(pk=self.device.pk).update(recovery="pending")
             self.claimed_ago(seconds=1)
             self.assertEqual(recover_task(self.device.pk), "ok")
         self.assertEqual(

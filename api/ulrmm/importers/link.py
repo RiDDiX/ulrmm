@@ -43,6 +43,12 @@ DEVICE_KEYS = (
 )
 
 
+# a policy of that name made here or by another source may do something else
+FOREIGN_POLICY = (
+    "the policy of that name here is not recorded as created by this source; "
+    "set it by hand"
+)
+
 # shown on the row: a replacement machine must not inherit the old one's data
 OTHER_SERIAL = (
     "Not linked: the agent of this name here has another serial number, "
@@ -109,9 +115,8 @@ def _candidates(device, agents) -> list:
         serial = real_serial(device.serial)
         return [a for a in same if serial and real_serial(a.serial_number) == serial]
     pool = in_site or same
-    if len(pool) > 1 and device.serial:
-        serial = device.serial.lower()
-        pool = [a for a in pool if a.serial_number.strip().lower() == serial]
+    if len(pool) > 1 and (serial := real_serial(device.serial)):
+        pool = [a for a in pool if real_serial(a.serial_number) == serial]
     return pool
 
 
@@ -143,7 +148,8 @@ def fill(owner, model: str, values: dict) -> None:
         row.save_to_field(value)
 
 
-def _settings(agent, data, skip) -> None:
+def _settings(agent, data, skip, own) -> None:
+    """own: pks of the policies the device's source created"""
     from agents.views import _AgentEditSerializer
     from automation.models import Policy
 
@@ -157,11 +163,15 @@ def _settings(agent, data, skip) -> None:
     if "policy" in (data.get("lost") or []) and agent.policy_id is None:
         skip("policy", build.POLICY_LOST)
     if data.get("policy"):
-        policy = Policy.objects.filter(name__iexact=data["policy"]).order_by("pk")
-        if not policy.exists():
+        found = Policy.objects.filter(name__iexact=data["policy"]).order_by("pk")
+        if not found.exists():
             skip(f"policy {data['policy']}", "it is not here")
         elif agent.policy_id is None:
-            values["policy"] = policy.first().pk
+            # never one this source did not create
+            if policy := found.filter(pk__in=own).first():
+                values["policy"] = policy.pk
+            else:
+                skip(f"policy {data['policy']}", FOREIGN_POLICY)
     for name, value in values.items():
         serializer = _AgentEditSerializer(agent, data={name: value}, partial=True)
         _, why = build.save(serializer)
@@ -169,7 +179,7 @@ def _settings(agent, data, skip) -> None:
             skip(name, why)
 
 
-def _exclusions(agent, data, skip) -> None:
+def _exclusions(agent, data, skip, own) -> None:
     from alerts.models import AlertTemplate
     from automation.models import Policy
 
@@ -181,11 +191,17 @@ def _exclusions(agent, data, skip) -> None:
             found = model.objects.filter(name__iexact=name)
             if not found:
                 skip(f"exclusion from {shown} {name}", "it is not here")
+                continue
+            if model is Policy:
+                # never one this source did not create
+                found = found.filter(pk__in=own)
+                if not found:
+                    skip(f"exclusion from {shown} {name}", FOREIGN_POLICY)
             for obj in found:
                 obj.excluded_agents.add(agent)
 
 
-def _device_level(agent, data, scripts) -> list:
+def _device_level(agent, data, scripts, own) -> list:
     from autotasks.tasks import create_win_task_schedule
 
     skipped = []
@@ -197,7 +213,7 @@ def _device_level(agent, data, scripts) -> list:
         skip(name, build.TOO_LONG)
     # a fresh row: the matched one carries only a few fields
     agent = Agent.objects.get(pk=agent.pk)
-    _settings(agent, data, skip)
+    _settings(agent, data, skip, own)
     if data.get("patch_policy"):
         build.patch_policy(data["patch_policy"], skip, "patch policy", agent=agent)
     refs, owner = build.Refs(scripts), {"agent": agent.pk}
@@ -210,7 +226,7 @@ def _device_level(agent, data, scripts) -> list:
     made = build.checks(owner, checks, refs, skip, plat=agent.plat)
     for task in build.tasks(owner, tasks, refs, {**present, **made}, skip):
         transaction.on_commit(lambda pk=task.pk: create_win_task_schedule.delay(pk=pk))
-    _exclusions(agent, data, skip)
+    _exclusions(agent, data, skip, own)
     return skipped
 
 
@@ -226,8 +242,10 @@ def apply(device, agent) -> None:
                 Note.objects.create(agent=agent, note=text)
         fill(agent, "agent", data.get("custom_fields") or {})
         if any(data.get(k) for k in DEVICE_KEYS):
-            scripts = (device.source.snapshot or {}).get("scripts", [])
-            skipped = _device_level(agent, data, scripts)
+            source = device.source
+            scripts = (source.snapshot or {}).get("scripts", [])
+            own = (source.created or {}).get("policies", [])
+            skipped = _device_level(agent, data, scripts, own)
             device.data = {**data, "link_skipped": skipped}
         device.agent = agent
         device.migrate_state = MigrateState.LINKED
@@ -235,17 +253,22 @@ def apply(device, agent) -> None:
         device.save(update_fields=["agent", "migrate_state", "migrate_error", "data"])
 
 
+def _short_named(rows, names) -> list[int]:
+    # pk and host name only: the large fields load for the matches alone,
+    # and short() decides, as the database cannot fold every letter alike
+    return [pk for pk, h in rows.values_list("pk", "hostname") if short(h) in names]
+
+
 def _agents(hostnames):
     # filtered in Python: host names may carry a domain on either side
     wanted = {short(h) for h in hostnames}
     linked = ImportedDevice.objects.exclude(agent=None).values_list("agent_id")
-    return [
-        a
-        for a in Agent.objects.exclude(pk__in=linked).only(
+    pks = _short_named(Agent.objects.exclude(pk__in=linked), wanted)
+    return list(
+        Agent.objects.filter(pk__in=pks).only(
             "pk", "hostname", "site_id", "description", "wmi_detail", "plat"
         )
-        if short(a.hostname) in wanted
-    ]
+    )
 
 
 def _group(device) -> tuple:
@@ -307,10 +330,7 @@ def on_enroll(agent) -> None:
     the others wait for a manual link run, so an install in the wrong site
     never takes over another site's data."""
     name = short(agent.hostname)
-    devices = [
-        d
-        for d in ImportedDevice.objects.filter(agent=None, site_id=agent.site_id)
-        if short(d.hostname) == name
-    ]
+    rows = ImportedDevice.objects.filter(agent=None, site_id=agent.site_id)
+    devices = list(ImportedDevice.objects.filter(pk__in=_short_named(rows, {name})))
     if len(devices) == 1:
         apply(devices[0], agent)
