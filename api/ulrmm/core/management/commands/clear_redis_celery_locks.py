@@ -43,6 +43,7 @@ LOCKS = (
 # locks per agent or object
 LOCK_PATTERNS = (
     "posix-packages-*",
+    "posix-patch-scan-queue-*",
     "laps-rotate-*",
     "importers-source-*",
     "appupdates-applying-*",
