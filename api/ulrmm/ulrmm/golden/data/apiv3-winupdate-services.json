@@ -1675,7 +1675,7 @@
  },
  "apiv3-winupdate-services-310": {
   "status": 0,
-  "body_masked": "[('winupdate.tasks.posix_refresh_task', \"(9, 'scan')\", '{}')]\n"
+  "body_masked": "[('winupdate.tasks.posix_refresh_task', \"(9, 'scan')\", \"{'operation': '<operation>'}\")]\n"
  },
  "apiv3-winupdate-services-311": {
   "status": 200,
@@ -1722,11 +1722,11 @@
  },
  "apiv3-winupdate-services-321": {
   "status": 200,
-  "body_masked": "\"Approved package updates will now be installed on nw-br-gw\""
+  "body_masked": "\"Approved package updates were queued for install on nw-br-gw\""
  },
  "apiv3-winupdate-services-322": {
   "status": 0,
-  "body_masked": "['apt:curl:arm64:7.88.1-10+deb12u8']\n[('winupdate.tasks.posix_install_updates_task', \"(9, ['apt:curl:arm64:7.88.1-10+deb12u8'], 'admin')\", '{}')]\n"
+  "body_masked": "['queued']\n[]\n[('winupdate.tasks.posix_install_updates_task', \"(9, ['apt:curl:arm64:7.88.1-10+deb12u8'], 'admin')\", \"{'operation': '<operation>'}\")]\n"
  },
  "apiv3-winupdate-services-323": {
   "status": 403,
@@ -2685,7 +2685,7 @@
  },
  "apiv3-winupdate-services-531": {
   "status": 0,
-  "body_masked": "result 'failed'\nTrue\nresult 'failed'\nTrue\nresult 'failed'\nTrue\nresult 'ok'\nTrue\nresult 'failed'\nTrue\nresult 'failed'\nTrue\n[('error', 'win_updates', 'Package refresh on nw-br-gw failed: exit code 1: e'), ('error', 'win_updates', 'Package refresh on nw-br-gw failed: exit code 2: e'), ('error', 'win_updates', 'Package refresh on nw-br-gw failed: exit code 98: '), ('error', 'win_updates', 'Package refresh on nw-br-gw failed: natsdown'), ('error', 'win_updates', 'Package refresh on nw-br-gw failed: timeout')]\n"
+  "body_masked": "result 'failed'\nTrue\nresult 'failed'\nTrue\nresult 'failed'\nTrue\nresult 'failed'\nTrue\nresult 'failed'\nTrue\nresult 'failed'\nTrue\n[('error', 'win_updates', 'Package refresh on nw-br-gw did not complete'), ('error', 'win_updates', 'Package refresh on nw-br-gw failed: exit code 1: e'), ('error', 'win_updates', 'Package refresh on nw-br-gw failed: exit code 2: e'), ('error', 'win_updates', 'Package refresh on nw-br-gw failed: exit code 98: '), ('error', 'win_updates', 'Package refresh on nw-br-gw failed: natsdown'), ('error', 'win_updates', 'Package refresh on nw-br-gw failed: timeout')]\n"
  },
  "apiv3-winupdate-services-532": {
   "status": 0,

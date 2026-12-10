@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 import pytest
 from django.conf import settings
@@ -435,7 +435,7 @@ class TestTrueNAS(ULRMMTestCase):
 
         r = self.client.post(f"/winupdate/{self.linux.agent_id}/scan/", format="json")
         self.assertEqual(r.status_code, 200)
-        refresh.assert_called_once_with(self.linux.pk, "scan")
+        refresh.assert_called_once_with(self.linux.pk, "scan", operation=ANY)
 
     def test_bulk_skips_truenas(self):
         from winupdate.tasks import _bulk_agents

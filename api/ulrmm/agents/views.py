@@ -98,6 +98,7 @@ from ulrmm.permissions import (
 from ulrmm.throttles import VaultRevealThrottle
 from ulrmm.utils import reload_nats
 from winupdate.models import WinUpdate, WinUpdatePolicy
+from winupdate.operations import get_operations
 from winupdate.serializers import WinUpdatePolicySerializer
 from winupdate.tasks import bulk_check_for_updates_task, bulk_install_updates_task
 
@@ -376,9 +377,14 @@ class GetUpdateDeleteAgent(APIView):
             Agent.objects.select_related(*related), agent_id=agent_id
         )
         reveal = _has_perm(request, "can_manage_alerttemplates")
-        return Response(
-            AgentSerializer(agent, context={"reveal_env_vars": reveal}).data
-        )
+        data = AgentSerializer(agent, context={"reveal_env_vars": reveal}).data
+        if _has_perm(request, "can_manage_winupdates"):
+            if operations := get_operations(agent.pk):
+                data["patch_operations"] = [
+                    {key: value for key, value in operation.items() if key != "guids"}
+                    for operation in operations
+                ]
+        return Response(data)
 
     def put(self, request, agent_id):
         agent = get_object_or_404(Agent, agent_id=agent_id)

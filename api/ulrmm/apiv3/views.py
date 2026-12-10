@@ -114,6 +114,7 @@ from winupdate.installing import (
     clear_stale_installing,
 )
 from winupdate.models import DRIVERS_CATEGORY, WinUpdate, WinUpdatePolicy
+from winupdate.operations import clear_operation, latest_windows_request
 
 from .utils import get_agent_config
 
@@ -835,10 +836,14 @@ class WinUpdates(AgentTokenView):
             return notify_error("needs_reboot must be a boolean")
 
         agent = _token_agent(request)
+        operation = (
+            latest_windows_request(agent.pk, "install") if not agent.is_posix else None
+        )
         clear_all_installing(agent.pk)
         rebooting = agent.handle_patch_reboot(needs_reboot)
         agent.delete_superseded_updates()
         install_finished(agent, rebooting)
+        clear_operation(operation)
         return Response("ok")
 
     def patch(self, request):
@@ -856,6 +861,9 @@ class WinUpdates(AgentTokenView):
 
     def post(self, request):
         agent = _token_agent(request)
+        operation = (
+            latest_windows_request(agent.pk, "scan") if not agent.is_posix else None
+        )
         data = _data(request)
         if "wua_updates" not in data:
             return notify_error("wua_updates is required")
@@ -923,6 +931,7 @@ class WinUpdates(AgentTokenView):
         agent.delete_superseded_updates()
         mirror_agent_updates(agent)
         scan_finished(agent)
+        clear_operation(operation)
         return Response("ok")
 
 

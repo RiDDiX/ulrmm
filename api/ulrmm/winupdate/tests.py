@@ -20,9 +20,11 @@ from logs.models import DebugLog
 from software.models import InstalledSoftware
 from ulrmm.constants import AgentHistoryType, AgentPlat, DebugLogLevel
 from ulrmm.test import LOCMEM_CACHE, ULRMMTestCase
+from ulrmm.utils import redis_lock
 
 from .installing import get_installing, mark_installing
 from .models import DRIVERS_CATEGORY, WinUpdate
+from .operations import get_operations, package_lock_key, queue_operation, set_operation
 from .posix import build_script_payload, parse_packages_output
 from .tasks import (
     auto_approve_updates_task,
@@ -67,7 +69,7 @@ class TestAgentWinUpdatesAPI(ULRMMTestCase):
         self.setup_client()
         self.agent = baker.make_recipe("agents.agent")
         self.policy = baker.make("winupdate.WinUpdatePolicy", agent=self.agent)
-        self.authenticate_agent(self.agent)
+        self.agent_user = self.authenticate_agent(self.agent)
         self.url = "/api/v3/winupdates/"
 
     @patch("agents.models.Agent.nats_cmd")
@@ -235,6 +237,69 @@ class TestAgentWinUpdatesAPI(ULRMMTestCase):
             1,
         )
 
+    @override_settings(CACHES=LOCMEM_CACHE)
+    @patch("agents.models.Agent.nats_cmd", return_value=None)
+    def test_windows_requests_remain_requested_until_agent_reports(self, nats_cmd):
+        django_cache.clear()
+        self.agent.last_seen = djangotime.now()
+        self.agent.save(update_fields=["last_seen"])
+        baker.make(
+            "winupdate.WinUpdate",
+            agent=self.agent,
+            guid="approved",
+            kb="KB5000001",
+            action="approve",
+            installed=False,
+        )
+        self.authenticate()
+        prefix = f"/winupdate/{self.agent.agent_id}"
+        detail_url = f"/agents/{self.agent.agent_id}/"
+        self.assertEqual(self.client.post(f"{prefix}/scan/").status_code, 200)
+        self.assertEqual(self.client.post(f"{prefix}/install/").status_code, 200)
+        self.assertCountEqual(
+            [
+                (op["kind"], op["state"])
+                for op in self.client.get(detail_url).data["patch_operations"]
+            ],
+            [("scan", "requested"), ("install", "requested")],
+        )
+
+        self.client.force_authenticate(
+            user=self.agent_user, token=self.agent_user.auth_token
+        )
+        bad_report = self.client.post(self.url, {"wua_updates": []}, format="json")
+        self.assertEqual(bad_report.status_code, 400)
+        self.assertEqual(len(get_operations(self.agent.pk)), 2)
+
+        report = self.client.post(
+            self.url, {"wua_updates": [self.wua_update("approved")]}, format="json"
+        )
+        self.assertEqual(report.status_code, 200)
+        self.assertEqual(
+            [op["kind"] for op in get_operations(self.agent.pk)], ["install"]
+        )
+        completed = self.client.put(self.url, {"needs_reboot": False}, format="json")
+        self.assertEqual(completed.status_code, 200)
+        self.assertEqual(get_operations(self.agent.pk), [])
+
+    @override_settings(CACHES=LOCMEM_CACHE)
+    @patch("agents.models.Agent.nats_cmd", return_value=None)
+    def test_windows_request_expires_without_a_report(self, nats_cmd):
+        django_cache.clear()
+        self.agent.last_seen = djangotime.now()
+        self.agent.save(update_fields=["last_seen"])
+        self.authenticate()
+        url = f"/winupdate/{self.agent.agent_id}/scan/"
+        self.assertEqual(self.client.post(url).status_code, 200)
+        [operation] = get_operations(self.agent.pk)
+        expired = operation["expires_at"] / 1000 + 1
+        with patch("winupdate.operations.time.time", return_value=expired):
+            self.assertEqual(get_operations(self.agent.pk), [])
+
+        nats_cmd.return_value = "natsdown"
+        self.client.post(url)
+        self.assertEqual(get_operations(self.agent.pk), [])
+
 
 class TestPosixPackageTasks(ULRMMTestCase):
     def setUp(self):
@@ -289,6 +354,123 @@ class TestPosixPackageTasks(ULRMMTestCase):
                 "still running", posix_install_updates_task(self.agent.pk, [guid])
             )
         self.assertEqual(get_installing(self.agent.pk), {guid})
+
+    @override_settings(CACHES=LOCMEM_CACHE)
+    @patch("winupdate.tasks.maintenance.scan_finished")
+    @patch("winupdate.views.posix_refresh_task.delay")
+    @patch("agents.models.Agent.nats_cmd")
+    def test_manual_scan_retries_then_reconciles_an_empty_scan(
+        self, nats_cmd, delay, scan_finished
+    ):
+        django_cache.clear()
+        self.authenticate()
+        update = self.make_update("apt:stale:amd64:1")
+        scan_url = f"/winupdate/{self.agent.agent_id}/scan/"
+        detail_url = f"/agents/{self.agent.agent_id}/"
+        lock_key = package_lock_key(self.agent.pk)
+        with redis_lock(lock_key, "other-install"):
+            set_operation("other-install", "install", "running", [update.guid])
+            self.assertEqual(self.client.post(scan_url).status_code, 200)
+            self.assertEqual(self.client.post(scan_url).status_code, 200)
+            delay.assert_called_once()
+            kwargs = delay.call_args.kwargs
+            with self.assertRaises(Retry):
+                posix_refresh_task(self.agent.pk, "scan", **kwargs)
+            nats_cmd.assert_not_called()
+            operations = self.client.get(detail_url).data["patch_operations"]
+            self.assertCountEqual(
+                [(op["kind"], op["state"]) for op in operations],
+                [("scan", "queued"), ("install", "running")],
+            )
+            self.assertTrue(all("guids" not in op for op in operations))
+            self.assertTrue(WinUpdate.objects.filter(pk=update.pk).exists())
+            listed = self.client.get(f"/winupdate/{self.agent.agent_id}/")
+            self.assertIsInstance(listed.data, list)
+            self.assertTrue(listed.data[0]["installing"])
+
+        nats_cmd.return_value = script_reply("R\t0\n")
+        self.assertEqual(posix_refresh_task(self.agent.pk, "scan", **kwargs), "ok")
+        scan_finished.assert_not_called()
+        self.assertFalse(WinUpdate.objects.filter(pk=update.pk).exists())
+        self.assertEqual(
+            [
+                op["state"]
+                for op in self.client.get(detail_url).data["patch_operations"]
+            ],
+            ["completed"],
+        )
+        self.client.force_authenticate(self.create_user_with_roles(["can_list_agents"]))
+        detail = self.client.get(detail_url)
+        self.assertEqual(detail.status_code, 200)
+        self.assertNotIn("patch_operations", detail.data)
+
+    @override_settings(CACHES=LOCMEM_CACHE)
+    @patch("winupdate.tasks.maintenance.scan_finished")
+    @patch("winupdate.views.posix_refresh_task.delay")
+    @patch("agents.models.Agent.nats_cmd")
+    def test_manual_scan_failure_keeps_rows(self, nats_cmd, delay, scan_finished):
+        django_cache.clear()
+        self.authenticate()
+        update = self.make_update("apt:stale:amd64:1")
+        scan_url = f"/winupdate/{self.agent.agent_id}/scan/"
+        for reply in (
+            script_reply(""),
+            script_reply("E\tapt\tupgrade simulation failed\nR\t0\n"),
+        ):
+            nats_cmd.return_value = reply
+            self.assertEqual(self.client.post(scan_url).status_code, 200)
+            self.assertEqual(
+                posix_refresh_task(self.agent.pk, "scan", **delay.call_args.kwargs),
+                "failed",
+            )
+            self.assertTrue(WinUpdate.objects.filter(pk=update.pk).exists())
+            self.assertEqual(get_operations(self.agent.pk)[0]["state"], "failed")
+        scan_finished.assert_not_called()
+
+    @override_settings(CACHES=LOCMEM_CACHE)
+    @patch("winupdate.views.posix_install_updates_task.delay")
+    @patch("agents.models.Agent.nats_cmd")
+    def test_manual_install_status_follows_lock_and_task_owner(self, nats_cmd, delay):
+        django_cache.clear()
+        guid = "apt:curl:amd64:1"
+        args = (self.agent.pk, "install", posix_install_updates_task, [guid])
+        queue_operation(*args)
+        old = delay.call_args.kwargs
+        with redis_lock(package_lock_key(self.agent.pk), "other"):
+            with self.assertRaises(Retry):
+                posix_install_updates_task(self.agent.pk, [guid], **old)
+            self.assertEqual(get_operations(self.agent.pk)[0]["state"], "queued")
+            with patch.object(posix_install_updates_task, "max_retries", 0):
+                self.assertIn(
+                    "still running",
+                    posix_install_updates_task(self.agent.pk, [guid], **old),
+                )
+            self.assertEqual(get_operations(self.agent.pk)[0]["state"], "failed")
+
+        queue_operation(*args)
+        current = delay.call_args.kwargs
+        observed = []
+
+        def timeout(*args, **kwargs):
+            observed.append([op["state"] for op in get_operations(self.agent.pk)])
+            return "timeout"
+
+        nats_cmd.side_effect = timeout
+        self.assertEqual(
+            posix_install_updates_task(self.agent.pk, [guid], **old), "failed"
+        )
+        self.assertEqual(get_operations(self.agent.pk)[0]["state"], "queued")
+        self.assertEqual(
+            posix_install_updates_task(self.agent.pk, [guid], **current), "failed"
+        )
+        self.assertEqual(observed, [["queued", "running"], ["running"]])
+        self.assertEqual(get_operations(self.agent.pk)[0]["state"], "failed")
+        self.assertEqual(get_installing(self.agent.pk), set())
+
+        delay.side_effect = RuntimeError("queue unavailable")
+        with self.assertRaisesRegex(RuntimeError, "queue unavailable"):
+            queue_operation(*args)
+        self.assertEqual(get_operations(self.agent.pk)[0]["state"], "failed")
 
     @patch("agents.models.Agent.nats_cmd")
     def test_refresh_imports_inventory_and_updates(self, nats_cmd):
@@ -700,6 +882,20 @@ class TestPosixPackageTasks(ULRMMTestCase):
         with self.assertRaises(Retry):
             posix_uninstall_task(self.agent.pk, "dpkg", "curl")
         nats_cmd.assert_not_called()
+
+    @patch("winupdate.tasks.maintenance.install_finished")
+    @patch("agents.models.Agent.nats_cmd")
+    def test_manual_install_does_not_finish_a_maintenance_run(self, nats_cmd, finished):
+        guid = "apt:libpcre2-8-0:amd64:10.42-1+deb12u1"
+        self.make_update(guid, action="approve")
+        nats_cmd.side_effect = [
+            fixture_reply("debian12_install.txt"),
+            script_reply("R\t0\n"),
+        ]
+        result = posix_install_updates_task(self.agent.pk, [guid], operation="manual")
+        self.assertEqual(result, "ok")
+        self.assertTrue(WinUpdate.objects.get(guid=guid).installed)
+        finished.assert_not_called()
 
     @patch("agents.models.Agent.nats_cmd")
     def test_install_still_offered_is_failed(self, nats_cmd):

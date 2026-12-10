@@ -5760,7 +5760,7 @@
   "desc": "shell: celery queue after the linux scan",
   "token": "none",
   "method": "SHELL",
-  "shell": "import json\nfrom ulrmm.celery import app\nwith app.connection_for_write() as c:\n    cl = c.default_channel.client\n    m = [json.loads(x)['headers'] for x in cl.lrange('celery', 0, -1)]\n    cl.delete('celery')\nprint(sorted((h['task'], h.get('argsrepr'), h.get('kwargsrepr')) for h in m))\n",
+  "shell": "import json, re\nfrom ulrmm.celery import app\nwith app.connection_for_write() as c:\n    cl = c.default_channel.client\n    m = [json.loads(x)['headers'] for x in cl.lrange('celery', 0, -1)]\n    cl.delete('celery')\nprint(sorted((h['task'], h.get('argsrepr'), re.sub(r\"(?<='operation': ')[0-9a-f]{32}(?=')\", \"<operation>\", h.get('kwargsrepr', ''))) for h in m))\n",
   "compare": {
    "status": true,
    "body": "text"
@@ -5892,7 +5892,7 @@
  },
  {
   "id": "apiv3-winupdate-services-321",
-  "desc": "winupdate install linux agent with an approved package -> markers + posix task queued with the username",
+  "desc": "winupdate install linux agent with an approved package -> operation and posix task queued with the username",
   "token": "admin",
   "method": "POST",
   "path": "/winupdate/demo08xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/install/",
@@ -5905,10 +5905,10 @@
  },
  {
   "id": "apiv3-winupdate-services-322",
-  "desc": "shell: markers and queue after the linux install",
+  "desc": "shell: queued Linux install status, execution markers and Celery task",
   "token": "none",
   "method": "SHELL",
-  "shell": "from winupdate.installing import get_installing\nprint(sorted(get_installing(9)))\nimport json\nfrom ulrmm.celery import app\nwith app.connection_for_write() as c:\n    cl = c.default_channel.client\n    m = [json.loads(x)['headers'] for x in cl.lrange('celery', 0, -1)]\n    cl.delete('celery')\nprint(sorted((h['task'], h.get('argsrepr'), h.get('kwargsrepr')) for h in m))\n",
+  "shell": "from winupdate.installing import get_installing\nfrom winupdate.operations import get_operations\nprint([op['state'] for op in get_operations(9) if op['kind'] == 'install'])\nprint(sorted(get_installing(9)))\nimport json, re\nfrom ulrmm.celery import app\nwith app.connection_for_write() as c:\n    cl = c.default_channel.client\n    m = [json.loads(x)['headers'] for x in cl.lrange('celery', 0, -1)]\n    cl.delete('celery')\nprint(sorted((h['task'], h.get('argsrepr'), re.sub(r\"(?<='operation': ')[0-9a-f]{32}(?=')\", \"<operation>\", h.get('kwargsrepr', ''))) for h in m))\n",
   "compare": {
    "status": true,
    "body": "text"

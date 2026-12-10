@@ -6,6 +6,7 @@ import calendar
 import datetime as dt
 import time
 from contextlib import ExitStack
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from celery.exceptions import Retry
@@ -30,6 +31,8 @@ from ulrmm.utils import redis_lock
 
 from .installing import SCAN_CMD, clear_installing, mark_installing
 from .models import WinUpdate
+from .operations import RETRY_INTERVAL, SCAN_RETRIES, clear_operation, set_operation
+from .operations import package_lock_key as _lock_key
 from .posix import (
     PACKAGE_MANAGERS,
     ParsedPackages,
@@ -49,12 +52,9 @@ LOG = DebugLogType.WIN_UPDATES
 
 # error keys of posix_packages.sh that name an inventory source, not a manager
 SOURCE_ALIASES = {"system_profiler": ["app"], "brew": ["brew", "brew-cask"]}
+UPDATE_SOURCES = set(PACKAGE_MANAGERS)
 
 _BUSY = object()
-
-
-def _lock_key(agent_pk: int) -> str:
-    return f"posix-packages-{agent_pk}"
 
 
 def _supported(agent) -> bool:
@@ -302,7 +302,7 @@ def _import_updates(agent, parsed: ParsedPackages) -> None:
     known = set(agent.winupdates.filter(guid__in=guids).values_list("guid", flat=True))
 
     # a manager that failed this run keeps its rows until it answers again
-    failed = _error_keys(parsed) & {*PACKAGE_MANAGERS, "softwareupdate"}
+    failed = _error_keys(parsed) & UPDATE_SOURCES
     stale = agent.winupdates.filter(installed=False).exclude(guid__in=guids)
     for manager in failed:
         stale = stale.exclude(guid__startswith=f"{manager}:")
@@ -374,7 +374,7 @@ def _import_audit(agent, parsed: ParsedPackages) -> None:
         import_pkg_audit(agent, parsed.audit)
 
 
-def _import_refresh(agent, r, mode: str) -> str:
+def _import_refresh(agent, r, mode: str, *, manual=False) -> str:
     parsed = _parse_reply(agent, r, mode)
     if parsed is None:
         return "failed"
@@ -384,6 +384,11 @@ def _import_refresh(agent, r, mode: str) -> str:
     if mode != "inventory" and parsed.reboot_required is not None:
         _import_updates(agent, parsed)
     _import_audit(agent, parsed)
+    if mode != "inventory" and parsed.reboot_required is None:
+        _log(agent, "error", f"Package {mode} on {agent.hostname} did not complete")
+        return "failed"
+    if manual and _error_keys(parsed) & UPDATE_SOURCES:
+        return "failed"
     return "ok"
 
 
@@ -391,23 +396,40 @@ def _get_agent(agent_pk: int):
     return Agent.objects.defer(*AGENT_DEFER).get(pk=agent_pk)
 
 
-@app.task(bind=True)
-def posix_refresh_task(self, agent_pk: int, mode: str = "refresh") -> str:
-    agent = _get_agent(agent_pk)
-    with redis_lock(_lock_key(agent_pk), self.app.oid) as acquired:
-        if not acquired:
-            _log(
-                agent,
-                "warning",
-                f"Package {mode} on {agent.hostname} skipped, another package "
-                "script is still running",
-            )
-            return f"Package script already running on agent {agent_pk}"
+@app.task(bind=True, max_retries=SCAN_RETRIES)
+def posix_refresh_task(
+    self, agent_pk: int, mode: str = "refresh", *, operation: str | None = None
+) -> str:
+    ret = "failed"
+    try:
+        agent = _get_agent(agent_pk)
+        with redis_lock(_lock_key(agent_pk), operation or self.app.oid) as acquired:
+            if not acquired:
+                if operation and self.request.retries < self.max_retries:
+                    raise self.retry(countdown=RETRY_INTERVAL)
+                _log(
+                    agent,
+                    "warning",
+                    f"Package {mode} on {agent.hostname} skipped, another package "
+                    "script is still running",
+                )
+                return f"Package script already running on agent {agent_pk}"
 
-        ret = _import_refresh(agent, run_packages_script(agent, mode), mode)
-        if ret == "ok" and mode != "inventory":
-            maintenance.scan_finished(agent)
-        return ret
+            if operation:
+                set_operation(operation, "scan", "running")
+            result = _import_refresh(
+                agent, run_packages_script(agent, mode), mode, manual=bool(operation)
+            )
+            if result == "ok" and mode != "inventory" and not operation:
+                maintenance.scan_finished(agent)
+            ret = result
+            return ret
+    except Retry:
+        ret = None
+        raise
+    finally:
+        if operation and ret is not None:
+            set_operation(operation, "scan", "completed" if ret == "ok" else "failed")
 
 
 async def _refresh_replies(agents: list, payload: dict) -> list:
@@ -480,7 +502,8 @@ def _drop_partial_pacman(agent, guids: list[str]) -> list[str]:
     return [g for g in guids if not g.startswith("pacman:")]
 
 
-def _install_locked(agent, guids: list[str], username: str) -> str:
+def _install_locked(agent, guids: list[str], username: str, *, manual=False) -> str:
+    requested_count = len(guids)
     guids = _drop_partial_pacman(agent, guids)
     if not guids:
         return "failed"
@@ -508,9 +531,10 @@ def _install_locked(agent, guids: list[str], username: str) -> str:
     results = installed.install_results if installed else []
     codes = {i["guid"]: i["exit_code"] for i in results}
     offered = {u["guid"] for u in rescan.updates} if rescan else set()
+    succeeded = {guid for guid in guids if codes.get(guid) == 0 and guid not in offered}
     # before the rescan import, which deletes uninstalled rows it does not list
     for guid in guids:
-        agent.set_update_result(guid, codes.get(guid) == 0 and guid not in offered)
+        agent.set_update_result(guid, guid in succeeded)
     if rescan:
         _import_updates(agent, rescan)
         _import_audit(agent, rescan)
@@ -524,13 +548,17 @@ def _install_locked(agent, guids: list[str], username: str) -> str:
         settings, "ULRMM_POSIX_PATCH_AUTOMATION", False
     ):
         rebooting = agent.handle_patch_reboot(agent.needs_reboot)
-    maintenance.install_finished(agent, rebooting)
-    return "ok"
+    if not manual:
+        maintenance.install_finished(agent, rebooting)
+    return "failed" if manual and len(succeeded) != requested_count else "ok"
 
 
-def _posix_install_updates(self, agent_pk: int, guids: list[str], username: str):
+def _posix_install_updates(
+    self, agent_pk: int, guids: list[str], username: str, operation: str | None
+):
     agent = _get_agent(agent_pk)
-    with redis_lock(_lock_key(agent_pk), self.app.oid) as acquired:
+    owner = operation or uuid4().hex
+    with redis_lock(_lock_key(agent_pk), owner) as acquired:
         if not acquired:
             if self.request.retries < self.max_retries:
                 raise self.retry(countdown=60)
@@ -541,30 +569,49 @@ def _posix_install_updates(self, agent_pk: int, guids: list[str], username: str)
                 "skipped, another package script is still running",
             )
             return _BUSY
-        return _install_locked(agent, guids, username)
+        set_operation(owner, "install", "running", guids)
+        try:
+            return _install_locked(agent, guids, username, manual=bool(operation))
+        finally:
+            if not operation:
+                clear_operation(owner)
 
 
 @app.task(bind=True, max_retries=30)
 def posix_install_updates_task(
-    self, agent_pk: int, guids: list[str], username: str = "ulrmm"
+    self,
+    agent_pk: int,
+    guids: list[str],
+    username: str = "ulrmm",
+    *,
+    operation: str | None = None,
 ) -> str:
     guids = [g for g in guids if is_valid_guid(g)]
     if not guids:
+        if operation:
+            set_operation(operation, "install", "failed")
         return "No valid updates to install"
 
-    mark_installing(agent_pk, guids)
+    if not operation:
+        mark_installing(agent_pk, guids)
+    ret = "failed"
     try:
-        ret = _posix_install_updates(self, agent_pk, guids, username)
+        ret = _posix_install_updates(self, agent_pk, guids, username, operation)
     except Retry:
-        # the retry installs the same updates, keep them marked
+        # A retry keeps the original queue state.
+        ret = None
         raise
-    except BaseException:
-        clear_installing(agent_pk, guids)
-        raise
+    finally:
+        if ret is not None:
+            if operation:
+                set_operation(
+                    operation, "install", "completed" if ret == "ok" else "failed"
+                )
+            elif ret is not _BUSY:
+                clear_installing(agent_pk, guids)
 
     if ret is _BUSY:
         return f"Package script still running on agent {agent_pk}"
-    clear_installing(agent_pk, guids)
     return ret
 
 
