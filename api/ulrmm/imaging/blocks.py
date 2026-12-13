@@ -458,14 +458,30 @@ def append_part(request, image):
                 raise
             set_status(image, ImageStatus.UPLOADING, NO_SPACE)
             return Response({"detail": image.reason}, status=507)
-        block.save(force_insert=True)
-        image.new_bytes += block.stored_size
-    ImagePart.objects.create(image=image, index=index, block=block)
-    image.offset = index * BLOCK + size
-    image.size = (image.size or 0) + block.stored_size
-    image.reason = NATIVE_RECEIVING_REASON
-    image.updated_at = timezone.now()
-    image.save(update_fields=["new_bytes", "offset", "size", "reason", "updated_at"])
+        written = block
+    else:
+        written = None
+    try:
+        with transaction.atomic():
+            if written:
+                block.save(force_insert=True)
+                image.new_bytes += block.stored_size
+            ImagePart.objects.create(image=image, index=index, block=block)
+            image.offset = index * BLOCK + size
+            image.size = (image.size or 0) + block.stored_size
+            image.reason = NATIVE_RECEIVING_REASON
+            image.updated_at = timezone.now()
+            image.save(
+                update_fields=["new_bytes", "offset", "size", "reason", "updated_at"]
+            )
+    except Exception:
+        # the savepoint dropped the row; the block sweep only finds files by row
+        if written:
+            try:
+                remove_image_file(written)
+            except OSError:
+                pass
+        raise
     return Response(status=204)
 
 

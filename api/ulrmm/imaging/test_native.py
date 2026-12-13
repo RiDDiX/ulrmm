@@ -12,6 +12,7 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 import gzip
 
+from django.db import DatabaseError
 from django.test import override_settings
 from django.utils import timezone
 from model_bakery import baker
@@ -370,6 +371,23 @@ class NativeBackupTests(ULRMMTestCase):
         point = Image.objects.get(pk=point_id)
         self.assertEqual((point.offset, point.reason), (0, NO_SPACE))
         self.assertEqual(point.status, ImageStatus.UPLOADING)
+        self.assertEqual(self.part(cli, path, b"block data").status_code, 204)
+
+    def test_failed_part_insert_removes_the_new_block_file(self):
+        self.post_policy()
+        _, cli, path = self.claim()
+        cli.post(path + "begin/", {}, format="json", **self.transport)
+        with (
+            patch(
+                "imaging.blocks.ImagePart.objects.create",
+                side_effect=DatabaseError("lost"),
+            ),
+            self.assertRaises(DatabaseError),
+        ):
+            self.part(cli, path, b"block data")
+        self.assertFalse(ImageBlock.objects.exists())
+        files = [p.name for p in self.root.rglob("*") if p.is_file()]
+        self.assertEqual([f for f in files if f != MARKER], [])
         self.assertEqual(self.part(cli, path, b"block data").status_code, 204)
 
     def test_failure_report_keeps_the_free_space_reason(self):

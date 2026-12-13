@@ -66,6 +66,7 @@ from .models import (
     StorageTarget,
     Transfer,
 )
+from .policies import caller, may_save
 from .serializers import (
     CaptureGrantSerializer,
     CompleteCaptureSerializer,
@@ -730,6 +731,12 @@ def _target_in_use(target):
     )
 
 
+def _require_target_scope(user, target, ctx):
+    # a target follows the scope rights of a backup policy on the same scope
+    if not may_save(user, target.scope, target.client_id or target.site_id, ctx=ctx):
+        raise PermissionDenied()
+
+
 @api_view(["GET", "POST", "PUT", "DELETE"])
 @transaction.atomic
 def targets(request, pk=None):
@@ -749,9 +756,11 @@ def targets(request, pk=None):
         return Response([_target_row(t) for t in rows])
     if not _has_perm(request, "can_edit_core_settings"):
         raise PermissionDenied()
+    ctx = caller(user)
     target = None
     if pk is not None:
         target = get_object_or_404(StorageTarget.objects.select_for_update(), pk=pk)
+        _require_target_scope(user, target, ctx)
     elif request.method != "POST":
         return Response(status=405)
     if request.method == "DELETE":
@@ -785,6 +794,7 @@ def targets(request, pk=None):
     was_default = target.is_default
     for key, value in data.items():
         setattr(target, key, value)
+    _require_target_scope(user, target, ctx)
     if target.is_default and not was_default:
         StorageTarget.objects.filter(is_default=True).update(is_default=False)
     target.save()

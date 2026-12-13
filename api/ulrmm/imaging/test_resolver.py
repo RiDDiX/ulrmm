@@ -754,6 +754,33 @@ class TestReviewFixes(ResolverBase):
         names = {t["name"] for t in self.client.get("/imaging/targets/").data}
         self.assertEqual(names, {"images", "near"})
 
+    def test_restricted_role_writes_only_its_targets(self):
+        other = baker.make("clients.Client", name="Far away")
+        far = StorageTarget.objects.create(name="far", scope="client", client=other)
+        near = StorageTarget.objects.create(
+            name="near", scope="client", client=self.client_obj
+        )
+        user = self.manager("can_edit_core_settings")
+        user.role.can_view_clients.add(self.client_obj)
+        self.client.force_authenticate(user)
+        url = "/imaging/targets/"
+        refused = (
+            self.client.put(f"{url}{far.pk}/", {"quota_bytes": 1}, format="json"),
+            self.client.delete(f"{url}{far.pk}/"),
+            self.client.post(url, {"name": "everyone"}, format="json"),
+            self.client.put(f"{url}{near.pk}/", {"client": other.pk}, format="json"),
+        )
+        self.assertEqual([r.status_code for r in refused], [403] * 4)
+        r = self.client.put(f"{url}{near.pk}/", {"quota_bytes": 5}, format="json")
+        self.assertEqual(r.status_code, 200, r.data)
+        far.refresh_from_db()
+        near.refresh_from_db()
+        self.assertEqual(
+            (far.quota_bytes, near.client_id, near.quota_bytes),
+            (0, self.client_obj.pk, 5),
+        )
+        self.assertFalse(StorageTarget.objects.filter(name="everyone").exists())
+
     def test_default_target_global_and_partial_put(self):
         r = self.client.post(
             "/imaging/targets/",
