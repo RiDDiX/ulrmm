@@ -53,7 +53,7 @@ from .storage import (
     directory,
     imaging_root,
 )
-from .tasks import DEVICE_DELETED, imaging_tick, verify_image
+from .tasks import DEVICE_DELETED, imaging_tick, sweep_blocks, verify_image
 
 IDENTITY = {
     "device_uuid": "74bdac69-aa34-4056-93ea-4c692264d3df",
@@ -620,6 +620,7 @@ class ImagingTests(ULRMMTestCase):
         self.assertEqual(grant.expires_at, soon)
 
     def test_delete_point_needs_stepup_and_no_running_restore(self):
+        self.setup_coresettings()
         self.assertEqual(self._config(compression="none").status_code, 200)
         image = self._verified()
         waiting = self._queue()
@@ -645,7 +646,9 @@ class ImagingTests(ULRMMTestCase):
             Transfer.objects.filter(image_id=restored).update(
                 completed_at=timezone.now()
             )
-            self.assertEqual(self.client.delete(uri).status_code, 204)
+            # a verified point waits for the deletion delay
+            self.assertEqual(self.client.delete(uri).status_code, 202)
+        self.assertIsNotNone(Image.objects.get(pk=restored).delete_after)
 
     def test_locked_verification_answers_conflict_at_once(self):
         self.assertEqual(self._config(compression="none").status_code, 200)
@@ -739,7 +742,9 @@ class ImagingTests(ULRMMTestCase):
         later.assert_called_once_with((image,), {"recheck": True}, countdown=300)
 
     def test_keep_last_removes_oldest_verified_points_only(self):
-        self.assertEqual(self._config(compression="none", keep_last=2).status_code, 200)
+        with patch("imaging.views.stepup_denied", return_value=None):
+            response = self._config(compression="none", keep_last=2)
+        self.assertEqual(response.status_code, 200)
         points = [self._verified() for _ in range(4)]
         start = timezone.now() - timedelta(days=10)
         for day, image in enumerate(points):
@@ -793,7 +798,7 @@ class ImagingTests(ULRMMTestCase):
             Image, agent=self.agent, status=ImageStatus.FAILED, destination="fleet"
         )
         ImagePart.objects.create(image=image, index=0, block=kept)
-        imaging_tick()
+        sweep_blocks(timezone.now())
         self.assertEqual(
             list(ImageBlock.objects.values_list("pk", flat=True)), [kept.pk]
         )

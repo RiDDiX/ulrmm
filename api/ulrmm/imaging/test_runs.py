@@ -551,7 +551,10 @@ class TestParts(RunBase):
         batch = [self.entry(0, known), self.entry(1, known), self.entry(2, b"new")]
         r = self.op("parts/", {"parts": batch}, "post")
         self.assertEqual(r.status_code, 200, r.data)
-        self.assertEqual(r.data, {"attached": 2, "missing": [2], "offset": 2 * BLOCK})
+        self.assertEqual(
+            r.data,
+            {"attached": 2, "missing": [2], "offset": 2 * BLOCK, "unknown": [2]},
+        )
         self.assertEqual(ImagePart.objects.filter(image=image).count(), 2)
         grant.refresh_from_db()
         self.assertGreater(grant.expires_at, timezone.now() + timedelta(minutes=50))

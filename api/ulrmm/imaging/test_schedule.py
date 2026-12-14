@@ -5,11 +5,21 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 from django.utils import timezone
+from model_bakery import baker
 
 from logs.models import AuditLog
 
 from . import resolver
-from .models import BackupRun, DeviceBackupState, Image, ImageStatus, Profile, Transfer
+from .models import (
+    BackupPolicy,
+    BackupRun,
+    DeviceBackupState,
+    Image,
+    ImageStatus,
+    PolicyChangeHold,
+    Profile,
+    Transfer,
+)
 from .service import backup_rows, queue_capture
 from .tasks import imaging_tick
 from .test_poll import PollBase
@@ -163,6 +173,27 @@ class TestTick(PollBase):
         imaging_tick()
         self.assertFalse(Image.objects.exists())
         self.assertEqual(self.audits("Scheduled backup skipped: VSS is disabled."), 1)
+
+    def test_a_held_retention_change_keeps_the_schedule(self):
+        profile = self.due(schedule={"kind": "interval", "hours": 1})
+        applied = DeviceBackupState.objects.get(agent=self.agent).config_hash
+        tag = baker.make("groups.Tag", name="short")
+        BackupPolicy.objects.create(
+            name="short", scope="tag", tag=tag, config={"keep_last": 1}
+        )
+        self.agent.tags.add(tag)
+        resolver.resolve_device(self.agent, cause="tag", author=self.john)
+        self.assertTrue(
+            PolicyChangeHold.objects.filter(agent=self.agent, status="pending").exists()
+        )
+        # the device runs on its last applied configuration while the hold waits
+        state = DeviceBackupState.objects.get(agent=self.agent)
+        self.assertEqual((state.config_hash, state.memberships["tags"]), (applied, []))
+        profile.refresh_from_db()
+        self.assertEqual(profile.effective["keep_last"], 0)
+        self.assertLess(profile.next_run, timezone.now())
+        imaging_tick()
+        self.assertEqual(Image.objects.filter(trigger="schedule").count(), 1)
 
     def test_coalesce_audit(self):
         now = timezone.now()

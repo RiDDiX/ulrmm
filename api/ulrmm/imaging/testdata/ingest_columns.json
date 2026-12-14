@@ -1,0 +1,7 @@
+{
+  "core_coresettings": ["id", "imaging_root", "imaging_store_fs", "imaging_store_id"],
+  "imaging_image": ["destination", "id", "native", "network_mode", "new_bytes", "reason", "status", "updated_at"],
+  "imaging_imageblock": ["codec", "created_at", "destination", "digest", "id", "namespace", "network_mode", "size", "stored_size"],
+  "imaging_imagepart": ["block_id", "image_id"],
+  "imaging_transfer": ["completed_at", "direction", "expires_at", "id", "image_id"]
+}

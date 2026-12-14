@@ -34,7 +34,7 @@ from .models import (
     Transfer,
 )
 from .service import NO_INTERNAL
-from .storage import MARKER, NO_SPACE, OTHER_STORE
+from .storage import MARKER, NO_SPACE, OTHER_STORE, fanned
 from .tasks import imaging_tick, verify_image
 from .tests import other_disk
 
@@ -277,7 +277,7 @@ class NativeBackupTests(ULRMMTestCase):
                 ending,
             )
         bad = second.parts.get(index=1).block
-        (self.root / "fleet" / str(bad.id)).write_bytes(b"damaged")
+        (self.root / "fleet" / fanned(str(bad.id))).write_bytes(b"damaged")
         self.assertEqual(
             cli.get(path + f"data/?offset={BLOCK}", **self.transport).status_code, 409
         )
@@ -292,10 +292,12 @@ class NativeBackupTests(ULRMMTestCase):
         third, needed = self.point([common, b"new"])
         self.assertEqual(needed, [1])
         self.assertNotEqual(third.parts.get(index=1).block_id, bad.pk)
-        self.assertEqual((self.root / "fleet" / str(bad.pk)).read_bytes(), b"damaged")
+        self.assertEqual(
+            (self.root / "fleet" / fanned(str(bad.pk))).read_bytes(), b"damaged"
+        )
 
         shared = first.parts.get(index=0).block_id
-        (self.root / "fleet" / str(shared)).unlink()
+        (self.root / "fleet" / fanned(str(shared))).unlink()
         with self.captureOnCommitCallbacks(execute=True):
             verify_image(first.pk, recheck=True)
         self.assertEqual(
@@ -454,7 +456,7 @@ class NativeBackupTests(ULRMMTestCase):
         self.post_policy()
         image, _ = self.point([b"old"])
         block = image.parts.get().block
-        os.link(self.root / "fleet" / str(block.pk), self.root / "link")
+        os.link(self.root / "fleet" / fanned(str(block.pk)), self.root / "link")
         confirmation = {
             "device_uuid": self.cap["device_uuid"],
             "disk_id": "gpt-spare",
@@ -703,7 +705,7 @@ class NativeBackupTests(ULRMMTestCase):
         self.post_policy()
         first, _ = self.point([b"old"])
         bad = first.parts.get().block
-        (self.root / "fleet" / str(bad.pk)).write_bytes(bytes(bad.stored_size))
+        (self.root / "fleet" / fanned(str(bad.pk))).write_bytes(bytes(bad.stored_size))
         image_id, cli, path = self.claim()
         cli.post(path + "begin/", {}, format="json", **self.transport)
         probe = path + f"part/?i=0&size=3&sha256={sha256(b'old').hexdigest()}"
@@ -729,5 +731,6 @@ class NativeBackupTests(ULRMMTestCase):
         uri = f"/imaging/policies/{pk}/"
         self.assertEqual(self.client.delete(uri).status_code, 409)
         Profile.objects.update(policy=None)
-        self.assertEqual(self.client.delete(uri).status_code, 204)
+        with patch("imaging.policies.stepup_denied", return_value=None):
+            self.assertEqual(self.client.delete(uri).status_code, 204)
         self.assertFalse(BackupPolicy.objects.filter(scope="assigned").exists())

@@ -16,16 +16,21 @@ from ulrmm.test import LOCMEM_CACHE
 
 from .models import Image, ImageStatus, Profile, StorageTarget, Transfer
 from .retention import plan
-from .tasks import _batch, imaging_tick, prune_device
+from .tasks import _batch, _tombstones, imaging_tick, prune_device
 from .test_poll import PollBase
 
 BERLIN = ZoneInfo("Europe/Berlin")
 GFS = {"hourly": 0, "daily": 3, "weekly": 3, "monthly": 2, "yearly": 0}
+UNMARKED = dict(
+    locked_until=None, delete_after=None, suspicious_at=None, acknowledged_at=None
+)
 
 
 def point(n, *local, protected=False):
     when = datetime(*local, tzinfo=BERLIN)
-    return SimpleNamespace(id=n, snapshot_at=when, created_at=when, protected=protected)
+    return SimpleNamespace(
+        id=n, snapshot_at=when, created_at=when, protected=protected, **UNMARKED
+    )
 
 
 EXAMPLE = [
@@ -91,12 +96,14 @@ class TestPlan(SimpleTestCase):
             snapshot_at=datetime(2026, 10, 24, 23, 30, tzinfo=UTC),
             created_at=datetime(2026, 10, 24, 23, 30, tzinfo=UTC),
             protected=False,
+            **UNMARKED,
         )
         early = SimpleNamespace(
             id="b",
             snapshot_at=datetime(2026, 10, 25, 22, 30, tzinfo=UTC),
             created_at=datetime(2026, 10, 25, 22, 30, tzinfo=UTC),
             protected=False,
+            **UNMARKED,
         )
         rules = plan([late, early], 0, {"daily": 2}, BERLIN, set())
         # both lie on the local 25th, the day that has 25 hours
@@ -269,7 +276,12 @@ class TestRetentionReview(TestPrune):
             self.captureOnCommitCallbacks(execute=True),
         ):
             r = self.client.delete(f"{self.uri}images/{old.pk}/")
-        self.assertEqual(r.status_code, 204)
+        # a verified point waits for its deletion time, then the tick frees it
+        self.assertEqual(r.status_code, 202)
+        Image.objects.filter(pk=old.pk).update(delete_after=timezone.now())
+        with self.captureOnCommitCallbacks(execute=True):
+            _tombstones(timezone.now())
+        self.assertFalse(Image.objects.filter(pk=old.pk).exists())
         usage = DeviceBackupState.objects.get(agent=self.agent).usage
         self.assertEqual(sum(usage.values()), 0)
         self.assertEqual(self.poll().status_code, 200)

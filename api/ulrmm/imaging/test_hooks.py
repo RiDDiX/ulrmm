@@ -333,7 +333,10 @@ class TestHookReview(HookBase):
         r = self.client.put(url, body, format="json")
         self.assertEqual(r.status_code, 200, r.data)
         self.assertIsNone(Profile.objects.get(agent=self.agent).policy)
-        self.assertEqual(self.client.delete(url).status_code, 204)
+        # a policy delete may shorten retention
+        self.assertEqual(self.client.delete(url).status_code, 403)
+        with patch("imaging.policies.stepup_denied", return_value=None):
+            self.assertEqual(self.client.delete(url).status_code, 204)
 
     def test_warnings_carry_hostname_and_are_capped(self):
         other = baker.make("agents.Agent", plat="windows", goarch="amd64")
@@ -466,13 +469,13 @@ class TestHookRule(HookBase):
             "name": "Hooks",
             "scope": "assigned",
             "agents": [self.agent.agent_id],
-            "config": {"schedule": {"kind": "daily", "time": "02:00"}, "keep_last": 3},
+            "config": {"schedule": {"kind": "daily", "time": "02:00"}, "hold_days": 30},
             "keep_hooks": True,
         }
         r = self.client.put(f"/imaging/policies/{policy.pk}/", body, format="json")
         self.assertEqual(r.status_code, 200, r.data)
         policy.refresh_from_db()
-        self.assertEqual(policy.config["keep_last"], 3)
+        self.assertEqual(policy.config["hold_days"], 30)
         self.assertEqual(policy.config["hooks"][0]["script_id"], self.script.pk)
 
     def test_taking_a_device_from_a_policy_with_hooks(self):

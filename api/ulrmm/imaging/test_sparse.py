@@ -198,7 +198,8 @@ class TestSparse(SparseCase):
         response = self.parts(client, path, sorted(blocks.items()))
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(
-            response.data, {"attached": 3, "missing": [], "offset": 4 * BLOCK + 100}
+            response.data,
+            {"attached": 3, "missing": [], "offset": 4 * BLOCK + 100, "unknown": []},
         )
         image.refresh_from_db()
         self.assertEqual(sorted(image.parts.values_list("index", flat=True)), [0, 3, 4])
@@ -209,7 +210,8 @@ class TestSparse(SparseCase):
             client, path, [(0, block(0)), (2, block(9)), (3, block(3))]
         )
         self.assertEqual(
-            response.data, {"attached": 1, "missing": [2, 3], "offset": BLOCK}
+            response.data,
+            {"attached": 1, "missing": [2, 3], "offset": BLOCK, "unknown": [2]},
         )
 
     def test_parts_indices_must_rise(self):
@@ -245,7 +247,10 @@ class TestSparse(SparseCase):
         self.sealed({2: block(2)}, 3 * BLOCK)
         client, path, _ = self.grant(self.image())
         response = self.parts(client, path, [(0, block(0, 10)), (2, block(2))])
-        self.assertEqual(response.data, {"attached": 1, "missing": [2], "offset": 10})
+        self.assertEqual(
+            response.data,
+            {"attached": 1, "missing": [2], "offset": 10, "unknown": []},
+        )
 
     def test_single_part_gap_allowed_for_sparse_only(self):
         image, client, path = self.upload({2: block(2)})

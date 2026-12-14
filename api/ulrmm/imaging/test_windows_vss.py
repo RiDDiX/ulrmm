@@ -30,6 +30,7 @@ from .models import (
 )
 from .native import AGENT_STOPPED
 from .runs import WarningSerializer
+from .storage import fanned
 from .tasks import verify_image
 from .test_poll import PollBase, agent_check
 from .test_sparse import SparseCase, seal_digest
@@ -927,7 +928,7 @@ class TestWindowsPoint(WindowsPoint):
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(Transfer.objects.get(pk=response.data["claim"]).volume, "")
         stored = image.parts.order_by("index").last().block
-        (self.root / self.profile.destination / str(stored.pk)).unlink()
+        (self.root / self.profile.destination / fanned(str(stored.pk))).unlink()
         response = self.restore(image)
         self.assertEqual(response.status_code, 409)
         self.assertIn("missing from the image store", response.data["detail"])

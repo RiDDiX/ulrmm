@@ -1,0 +1,14 @@
+{
+  "pubkey": "e9vy5cGsJjCUrBNHJ9ASmzTBz8w70cFcyNWL4eZi3bA=",
+  "now": 1765670100,
+  "claims": {
+    "tid": "5f0c2a8e-3b1d-4c6e-9a7f-2d4b6c8e0a13",
+    "img": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+    "ns": "b0d51c58c8b9c1f458fadf16c7d375630ef51da4df81915893b05c0fa4ed8bc6",
+    "dst": "images",
+    "max": 268435456,
+    "iat": 1765670000,
+    "exp": 1765670600
+  },
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IjFjNzI0ODg1OTJjZDcyZjAiLCJ0eXAiOiJ1bHJtbS1pbmdlc3QifQ.eyJkc3QiOiJpbWFnZXMiLCJleHAiOjE3NjU2NzA2MDAsImlhdCI6MTc2NTY3MDAwMCwiaW1nIjoiYTFiMmMzZDQtZTVmNi00YTdiLThjOWQtMGUxZjJhM2I0YzVkIiwibWF4IjoyNjg0MzU0NTYsIm5zIjoiYjBkNTFjNThjOGI5YzFmNDU4ZmFkZjE2YzdkMzc1NjMwZWY1MWRhNGRmODE5MTU4OTNiMDVjMGZhNGVkOGJjNiIsInRpZCI6IjVmMGMyYThlLTNiMWQtNGM2ZS05YTdmLTJkNGI2YzhlMGExMyJ9.wuWFlSc1liXOth7a98FmDXw8HG8fOFCz-XqUgyE2y-p8gEg_bNhRDCbuzuXOT8XAkHU_Y2Qh3xxc8TLq8gZCDQ"
+}

@@ -31,7 +31,7 @@ from .models import (
     Transfer,
 )
 from .service import capability
-from .storage import OTHER_STORE, StoreUnavailable
+from .storage import OTHER_STORE, StoreUnavailable, fanned
 from .tasks import imaging_tick, verify_image
 
 ROOT = "0b6f3d0e-6f1c-4a51-9d0e-2b8a7c1d4e5f"
@@ -602,7 +602,9 @@ class LinuxFilesTests(ULRMMTestCase):
             self.assertEqual(response.json(), {"detail": OTHER_STORE})
             response = self.client.post(url, confirmation, format="json")
             self.assertEqual(response.status_code, 201, response.data)
-            (self.root / "fleet" / str(image.parts.get(index=1).block_id)).unlink()
+            (
+                self.root / "fleet" / fanned(str(image.parts.get(index=1).block_id))
+            ).unlink()
             response = self.client.post(url, confirmation, format="json")
         self.assertEqual(response.status_code, 409)
         self.assertIn("missing from the image store", response.json()["detail"])

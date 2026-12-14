@@ -313,7 +313,10 @@ class TestDeviceSave(ResolverBase):
         )
 
     def test_device_override_and_reset(self):
-        r = self.put({"set": {"keep_last": 4, "smart": "off"}})
+        # keep_last 4 instead of every point shortens retention
+        self.assertEqual(self.put({"set": {"keep_last": 4}}).status_code, 403)
+        with patch("imaging.views.stepup_denied", return_value=None):
+            r = self.put({"set": {"keep_last": 4, "smart": "off"}})
         self.assertEqual(r.status_code, 200, r.data)
         fields = r.data["effective"]["fields"]
         self.assertEqual(fields["keep_last"]["origin"]["level"], "device")
@@ -512,7 +515,7 @@ class TestHolds(HoldBase):
 
     def test_beat_drift_dynamic_group_author(self):
         group = baker.make("groups.DeviceGroup", name="dyn", kind="dynamic")
-        self.policy("group", {"keep_last": 3}, group=group)
+        self.policy("group", {"compression_level": 3}, group=group)
         weak = self.create_user_with_roles(["can_list_agents"])
 
         def drift(editor):
@@ -529,7 +532,7 @@ class TestHolds(HoldBase):
         drift(weak)
         hold = PolicyChangeHold.objects.get(status="pending")
         self.assertEqual((hold.cause, hold.author), ("group_member", weak))
-        self.assertEqual(self.value("keep_last"), 0)
+        self.assertEqual(self.value("compression_level"), 6)
         hold.delete()
         _, state = drift(self.john)
         self.assertEqual(state.memberships["groups"], [group.pk])
@@ -557,6 +560,105 @@ class TestHolds(HoldBase):
                 "beat": "unknown",
             },
         )
+
+
+class TestRetentionHolds(ResolverBase):
+    """A membership change that lets retention keep less never applies by
+    itself, whoever causes it; its confirmation asks for step-up (contract 4.1)."""
+
+    def setUp(self):
+        super().setUp()
+        self.resolve(cause="enrol")
+
+    def held(self, cause):
+        hold = PolicyChangeHold.objects.get(status="pending")
+        self.assertEqual(hold.cause, cause)
+        self.assertEqual(self.value("keep_last"), 0)
+        self.assertEqual(
+            Profile.objects.get(agent=self.agent).effective["keep_last"], 0
+        )
+        return hold
+
+    def confirm(self, hold, applied):
+        url = f"/imaging/holds/{hold.pk}/confirm/"
+        body = {
+            "action": "confirm",
+            "proposed_hash": resolver.effective(self.agent)["hold"]["proposed_hash"],
+        }
+        r = self.client.post(url, body, format="json")
+        self.assertEqual(r.status_code, 403)
+        self.assertTrue(r.data["stepup"])
+        hold.refresh_from_db()
+        self.assertEqual(hold.status, "pending")
+        with patch("imaging.views.stepup_denied", return_value=None):
+            r = self.client.post(url, body, format="json")
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(self.value("keep_last"), applied)
+
+    def test_split_save_through_a_tag(self):
+        tag = baker.make("groups.Tag", name="short")
+        # a policy that reaches no device saves without step-up
+        r = self.client.post(
+            "/imaging/policies/",
+            {
+                "name": "short",
+                "scope": "tag",
+                "tag": tag.pk,
+                "config": {"keep_last": 1, "hold_days": 0},
+            },
+            format="json",
+        )
+        self.assertEqual(r.status_code, 201, r.data)
+        self.agent.tags.add(tag)
+        self.resolve(cause="tag", author=self.john)
+        self.confirm(self.held("tag"), 1)
+        self.assertEqual(self.value("hold_days"), 0)
+
+    def test_group(self):
+        group = baker.make("groups.DeviceGroup", name="static")
+        self.policy("group", {"keep_last": 2}, group=group)
+        sets = {
+            group.pk: {
+                "kind": "static",
+                "modified_by": "john",
+                "agents": {self.agent.pk},
+            }
+        }
+        with patch("imaging.resolver.group_sets", return_value=sets):
+            self.resolve(cause="group_rule", author=self.john)
+            hold = self.held("group_rule")
+            self.confirm(hold, 2)
+
+    def test_dynamic_group_drift(self):
+        group = baker.make("groups.DeviceGroup", name="dyn", kind="dynamic")
+        self.policy("group", {"keep_last": 2}, group=group)
+        sets = {
+            group.pk: {
+                "kind": "dynamic",
+                "modified_by": self.john.username,
+                "agents": {self.agent.pk},
+            }
+        }
+        with patch("imaging.resolver.group_sets", return_value=sets):
+            self.resolve(cause="beat")
+            self.held("group_member")
+
+    def test_site_move(self):
+        site = baker.make("clients.Site", client=self.client_obj, name="branch")
+        self.policy("site", {"keep_last": 3}, site=site)
+        # as the site move of the clients view: a queryset update
+        type(self.agent).objects.filter(pk=self.agent.pk).update(site=site)
+        self.agent.refresh_from_db()
+        self.resolve(cause="site_move", author=self.john)
+        self.confirm(self.held("site_move"), 3)
+
+    def test_longer_retention_still_applies(self):
+        tag = baker.make("groups.Tag", name="long")
+        self.policy("tag", {"hold_days": 30}, tag=tag)
+        self.agent.tags.add(tag)
+        self.resolve(cause="tag", author=self.john)
+        self.assertFalse(PolicyChangeHold.objects.exists())
+        self.assertEqual(self.value("hold_days"), 30)
 
 
 class TestEquality(ResolverBase):
@@ -772,6 +874,9 @@ class TestReviewFixes(ResolverBase):
         )
         self.assertEqual([r.status_code for r in refused], [403] * 4)
         r = self.client.put(f"{url}{near.pk}/", {"quota_bytes": 5}, format="json")
+        self.assertTrue(r.data["stepup"])
+        with patch("imaging.views.stepup_denied", return_value=None):
+            r = self.client.put(f"{url}{near.pk}/", {"quota_bytes": 5}, format="json")
         self.assertEqual(r.status_code, 200, r.data)
         far.refresh_from_db()
         near.refresh_from_db()
