@@ -13,7 +13,7 @@
 # All code sits in functions and main runs from the last line: the checkout
 # replaces this file while it runs.
 
-SCRIPT_VERSION="191"
+SCRIPT_VERSION="192"
 
 # cron and some sudo setups leave USER unset
 USER=${USER:-$(id -un)}
@@ -805,11 +805,13 @@ EOF
   tmp_file natsapi_dir -d -t ulrmm-natsapi-XXXXXXXXXX
   sudo mkdir -p "$AGENT_ROOT"
   sudo chown "${USER}:$(id -gn)" "$AGENT_ROOT"
+  # the installed update.sh's list builds the target: Go code outside it breaks
+  # updates from older installs, so new packages go under natsapi/
   if [ "$RELEASE" = true ]; then
-    tar -C "$RELEASE_TREE" -cf "${natsapi_dir}/src.tar" main.go go.mod go.sum natsapi ingest VERSION \
+    tar -C "$RELEASE_TREE" -cf "${natsapi_dir}/src.tar" main.go go.mod go.sum natsapi VERSION \
       riddix/scripts/go_toolchain.sh riddix/scripts/build_natsapi.sh
   else
-    git -C /rmm archive -o "${natsapi_dir}/src.tar" "$TARGET_COMMIT" main.go go.mod go.sum natsapi ingest VERSION \
+    git -C /rmm archive -o "${natsapi_dir}/src.tar" "$TARGET_COMMIT" main.go go.mod go.sum natsapi VERSION \
       riddix/scripts/go_toolchain.sh riddix/scripts/build_natsapi.sh
   fi &&
     tar -xf "${natsapi_dir}/src.tar" -C "$natsapi_dir" &&

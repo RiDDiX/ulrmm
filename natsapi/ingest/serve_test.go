@@ -79,7 +79,7 @@ func TestServeWithoutListenAddress(t *testing.T) {
 // The Django test test_ingest.TestIngestColumns checks the same file against
 // the models.
 func TestColumnsMatchTheSharedList(t *testing.T) {
-	raw, err := os.ReadFile("../api/ulrmm/imaging/testdata/ingest_columns.json")
+	raw, err := os.ReadFile("../../api/ulrmm/imaging/testdata/ingest_columns.json")
 	if err != nil {
 		t.Fatal(err)
 	}

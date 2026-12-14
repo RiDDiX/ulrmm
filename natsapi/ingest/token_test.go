@@ -130,7 +130,7 @@ func TestNewVerifierRefusesBadKeys(t *testing.T) {
 // A token minted by deploy/signing.py with the CI key; the Django test
 // test_ingest.TestIngestToken mints the same string.
 func TestVerifyPythonToken(t *testing.T) {
-	raw, err := os.ReadFile("../api/ulrmm/imaging/testdata/ingest_token_vectors.json")
+	raw, err := os.ReadFile("../../api/ulrmm/imaging/testdata/ingest_token_vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}

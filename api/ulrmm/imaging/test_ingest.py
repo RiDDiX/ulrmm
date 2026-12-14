@@ -431,7 +431,7 @@ class TestQuotaAtAttach(IngestCase):
 
 class TestIngestColumns(IngestCase):
     def test_go_columns_exist_in_the_models(self):
-        """nats-api's ingest/db.go writes these with raw SQL; its own test
+        """nats-api's natsapi/ingest/db.go writes these with raw SQL; its own test
         compares its list with the same file."""
         shared = json.loads((TESTDATA / "ingest_columns.json").read_text())
         tables = {m._meta.db_table: m for m in apps.get_models()}

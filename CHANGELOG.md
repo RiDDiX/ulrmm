@@ -1,5 +1,9 @@
 # Server changelog
 
+## 2.14.12.2026 (2026-12-14)
+
+- update: updating an installation older than 1.14.12.2026 stopped with "building nats-api ... failed. Nothing was changed.": the installed `update.sh` leaves out the new package of the block upload. The package now lives in `natsapi/ingest/`, which every `update.sh` already takes, and `update.sh` replaces itself before the build
+
 ## 1.14.12.2026 (2026-12-14)
 
 - agents update to 1.14.12.2026

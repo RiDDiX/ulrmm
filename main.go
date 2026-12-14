@@ -11,8 +11,8 @@ import (
 	"runtime/debug"
 	"syscall"
 
-	"git.riddix.de/RiDDiX/ulrmm/ingest"
 	"git.riddix.de/RiDDiX/ulrmm/natsapi"
+	"git.riddix.de/RiDDiX/ulrmm/natsapi/ingest"
 	"github.com/sirupsen/logrus"
 )
 

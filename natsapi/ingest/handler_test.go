@@ -261,7 +261,7 @@ func TestIngestCodecs(t *testing.T) {
 	expect(t, r.put(other, "none", other), http.StatusCreated, fmt.Sprintf(`{"stored":%d}`, len(other)))
 
 	// frames of the agent's encoder
-	raw, err := os.ReadFile("../api/ulrmm/imaging/testdata/zstd_vectors.json")
+	raw, err := os.ReadFile("../../api/ulrmm/imaging/testdata/zstd_vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}

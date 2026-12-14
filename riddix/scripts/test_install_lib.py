@@ -1298,5 +1298,39 @@ class TestLetsencryptWildcard(Base):
         self.assertEqual(len(calls), 1)
 
 
+class TestNatsapiSources(unittest.TestCase):
+    """The installed update.sh, not the target's, picks the files nats-api is
+    built from; these are the ones every updater in the field ships."""
+
+    SHIPPED = (
+        "main.go go.mod go.sum natsapi VERSION "
+        "riddix/scripts/go_toolchain.sh riddix/scripts/build_natsapi.sh"
+    ).split()
+
+    def test_update_sh_lists_the_shipped_files(self):
+        text = UPDATE.read_text().replace("\\\n", " ")
+        lists = re.findall(r'src\.tar"(?: "\$TARGET_COMMIT")? (main\.go.*)', text)
+        self.assertEqual(len(lists), 2, lists)
+        for found in lists:
+            self.assertEqual(found.split(), self.SHIPPED)
+
+    def test_go_code_stays_inside_the_shipped_files(self):
+        module = re.search(r"^module (\S+)", (REPO / "go.mod").read_text(), re.M)
+        module = module.group(1)
+        files = list(REPO.glob("*.go")) + list((REPO / "natsapi").rglob("*.go"))
+        imports = set()
+        for f in files:
+            if f.name.endswith("_test.go"):
+                continue
+            if f.parent == REPO:
+                self.assertIn(f.name, self.SHIPPED)
+            imports.update(re.findall(rf'"{re.escape(module)}/([^"]+)"', f.read_text()))
+        for path in imports:
+            self.assertTrue(
+                any(path == s or path.startswith(s + "/") for s in self.SHIPPED), path
+            )
+        self.assertIn("natsapi/ingest", imports)
+
+
 if __name__ == "__main__":
     unittest.main()

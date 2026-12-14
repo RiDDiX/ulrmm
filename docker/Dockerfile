@@ -52,7 +52,6 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY main.go VERSION ./
 COPY natsapi/ natsapi/
-COPY ingest/ ingest/
 # same flags as riddix/scripts/build_natsapi.sh
 RUN CGO_ENABLED=0 GOFLAGS='-mod=readonly -buildvcs=false' \
     go build -trimpath -ldflags "-s -w -X main.version=$(tr -d '[:space:]' <VERSION)" \
