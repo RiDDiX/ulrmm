@@ -9938,7 +9938,8 @@
     },
     "settings": {
       "MON_TOKEN": "bench-mon-token",
-      "BASE_DIR": "{{TMP}}"
+      "BASE_DIR": "{{TMP}}",
+      "ULRMM_IMAGING_INGEST_LISTEN": "unix:/rmm/api/ulrmm/ingest.sock"
     }
   },
   {

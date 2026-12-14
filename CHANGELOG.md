@@ -1,5 +1,32 @@
 # Server changelog
 
+## 1.14.12.2026 (2026-12-14)
+
+- agents update to 1.14.12.2026
+- backups: native backup blocks are uploaded in parallel. nats-api takes them under `/imaging/ingest/` behind nginx (socket `/rmm/api/ulrmm/ingest.sock`, in Docker `natsapi:9236`) and checks a short-lived token that the API signs for each transfer. The API offers it after `begin`; points in internal network mode, older agents and servers without a running nats-api listener keep the upload through the API one block at a time. `ULRMM_IMAGING_INGEST_STREAMS`, `ULRMM_IMAGING_INGEST_WINDOW` and `ULRMM_IMAGING_INGEST_LOOKUP` (defaults 4, 32, 256) set the parallel uploads, blocks in flight and lookup batch of an agent
+- backups: new block files go into two levels of subfolders of their destination, named after the first four hex digits of the block id. Block files stored before stay where they are and are still read there; nothing is moved
+- backups: a change of the compression or its level no longer starts the deduplication of a device over. Blocks are found by device, destination and transfer network only; the migration moves existing blocks to the new index where it can
+- backups: the device quota and the target quota are checked while blocks are attached, not only when the backup starts. A point that would go over waits with "Waiting for a higher backup quota of this device or its target." and continues once a quota is raised
+- backups: part uploads through the API no longer end with a 504 after 60 seconds; the API site gives `/imaging/transfers/` `uwsgi_read_timeout 300s`
+- backups: new setting **Hold lock** (0-3650 days). A verified point is locked for that many days from its verification; the lock is set once and a later change of the setting never shortens it. Retention, the failed-point cleanup, the cleanup of deleted devices and a manual delete leave a locked point alone
+- backups: deleting a verified point waits for the deletion delay (Global Settings -> **System Images**, 1-720 hours, default 24). Until then the point stays restorable, any user with Manage System Images on the device can cancel the deletion, and protecting the point cancels it too. The request is audited and sends a notification. A failed point is still deleted at once
+- backups: two-factor confirmation is now also needed to save a policy or the device settings when the save lets retention keep less (lower keep last, tiers, hold lock or quota), to delete a policy, to confirm a held change that lets retention keep less, to create or delete a backup target or change its quota, to change the deletion delay and to acknowledge an abnormal change
+- backups: a membership change that lets retention keep less is always held for confirmation, whoever made it
+- backups: abnormal change. A verified native point with more than 3 times the median new data of the device's last five points on that target, and more than 20 % of its plain size, is marked and raises an error alert; retention of that device and target deletes nothing until a user acknowledges the point. `ULRMM_IMAGING_SUSPICIOUS_FACTOR` and `ULRMM_IMAGING_SUSPICIOUS_SHARE` set the two limits
+- backups: every imaging audit event is also written to a hash chain. `python manage.py imaging_events_verify` checks the chain against the audit log, prints its head and exits with 1 on a break, an audit row without its event or an event whose audit row is gone
+- backups: an hourly scrub reads stored blocks back, the oldest check first, for at most 10 minutes or 20 GiB per run (`ULRMM_IMAGING_SCRUB_SECONDS`, `ULRMM_IMAGING_SCRUB_BYTES`). A damaged block takes the corrupt path, a run stops with an error notification after 20 damaged blocks (`ULRMM_IMAGING_SCRUB_RETIRE_MAX`), and a notification says when the blocks of the kept points cannot be read within 30 days. The verification of a new point counts as a check. The Backups page shows the counts
+- backups: unused blocks are removed hourly instead of every minute, the database row first and the file after it. A daily file sweep removes block files without a row that are older than two days, in both folder layouts; it never touches image files, the store marker or files it does not recognise, and counts those
+- backups: the `parts/` answer lists the blocks the agent still has to upload (`unknown`), and the run counters keep the stage times, workers and streams of a parallel upload
+- new Go dependency of nats-api: github.com/klauspost/compress v1.18.7 (zstd)
+
+### Changes in behaviour
+
+- the `nats-api` service runs with group `www-data`, so nginx can reach `ingest.sock`; `update.sh` writes the unit and the API site again
+- Docker: `natsapi` mounts the images volume (`IMAGING_VOLUME`) at `/rmmimages`, read and write. A host folder must belong to uid 1000 as before
+- an existing installation with backup devices keeps a hold lock of 0 days: the migration sets it in the Global default policy. A new installation starts with 7 days
+- deleting a verified point takes effect after 24 hours by default, not at once
+- a protected or locked point cannot be deleted (409); remove the protection first. A protected point of a deleted device is no longer removed after 30 days, and a locked one waits for the end of its lock
+
 ## 1.06.12.2026 (2026-12-06)
 
 - agents update to 1.06.12.2026

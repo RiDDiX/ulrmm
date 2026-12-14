@@ -325,7 +325,9 @@ graph LR
 - PostgreSQL holds the RMM database and the MeshCentral database; Redis is the
   cache and broker with `requirepass` set by the installer.
 - NATS carries the agent messages; `nats-api` is built from source on the server
-  and uses the `ulrmm` database role.
+  and uses the `ulrmm` database role. It also takes the native backup blocks
+  that nginx passes on from `/imaging/ingest/` and writes them into the image
+  store.
 - MeshCentral in `/meshcentral` gives remote desktop, terminal and file access.
   The RustDesk server (`rustdesk-hbbs`, `rustdesk-hbbr`) is optional and lives in
   `/opt/rustdesk`.
