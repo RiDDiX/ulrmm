@@ -222,6 +222,22 @@ class Image(models.Model):
     snapshot_at = models.DateTimeField(null=True)
     protected = models.BooleanField(default=False)
     sealed_parts = models.PositiveIntegerField(null=True)
+    # set once at the first verification from the device's hold_days
+    locked_until = models.DateTimeField(null=True)
+    # a manual delete waits until then and can be cancelled
+    delete_after = models.DateTimeField(null=True)
+    delete_requested_by = models.CharField(
+        max_length=255, blank=True, default="", db_default=""
+    )
+    delete_reason = models.CharField(
+        max_length=255, blank=True, default="", db_default=""
+    )
+    # far more new data than the device's last points: retention waits for a user
+    suspicious_at = models.DateTimeField(null=True)
+    acknowledged_at = models.DateTimeField(null=True)
+    acknowledged_by = models.CharField(
+        max_length=255, blank=True, default="", db_default=""
+    )
 
     class Meta:
         constraints = [
@@ -383,6 +399,8 @@ class DeviceBackupState(models.Model):
     consecutive_interruptions = models.PositiveIntegerField(default=0)
     usage = models.JSONField(default=dict)
     alerts = models.JSONField(default=dict)
+    # {target id: new_bytes of the last verified, unmarked points, oldest first}
+    new_bytes_history = models.JSONField(default=dict, db_default={})
     updated_at = models.DateTimeField(auto_now=True)
 
 
@@ -474,6 +492,8 @@ class ImageBlock(models.Model):
     stored_size = models.PositiveIntegerField()
     # empty: the compression of the image that stored it
     codec = models.CharField(max_length=4, blank=True, default="", db_default="")
+    # the last full read back (scrub or seal); null: never
+    checked_at = models.DateTimeField(null=True, db_index=True)
 
     class Meta:
         constraints = [
@@ -495,3 +515,29 @@ class ImagePart(models.Model):
                 fields=["image", "index"], name="imaging_part_index"
             )
         ]
+
+
+class ImagingEvent(models.Model):
+    """The imaging audit trail as a hash chain: each row holds the SHA-256 of
+    the previous one, so a changed, removed or reordered row breaks it."""
+
+    seq = models.PositiveBigIntegerField(primary_key=True)
+    at = models.DateTimeField()
+    actor = models.CharField(max_length=255)
+    kind = models.CharField(max_length=32)
+    # canonical JSON, kept as the text that was hashed
+    data = models.TextField()
+    prev = models.CharField(max_length=64)
+    hash = models.CharField(max_length=64)
+
+
+class ImagingEventPending(models.Model):
+    """An imaging audit event committed with its audit row and not chained
+    yet: the append after the commit moves it into the chain, a failed append
+    leaves it for the next one."""
+
+    id = models.BigAutoField(primary_key=True)
+    at = models.DateTimeField()
+    actor = models.CharField(max_length=255)
+    kind = models.CharField(max_length=32)
+    data = models.TextField()

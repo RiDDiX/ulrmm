@@ -67,8 +67,14 @@ class CoreSettingsSerializer(HostedCoreMixin, serializers.ModelSerializer):
 
     class Meta:
         model = CoreSettings
-        # imaging_root changes only through /imaging/storage/ and its checks
-        exclude = ("imaging_root", "imaging_store_id", "imaging_store_fs")
+        # imaging_root changes only through /imaging/storage/ and its checks, the
+        # deletion delay through /imaging/protection/ with a two-factor step-up
+        exclude = (
+            "imaging_root",
+            "imaging_store_id",
+            "imaging_store_fs",
+            "imaging_delete_delay_hours",
+        )
         read_only_fields = ("sso_enabled", "block_local_user_logon")
 
     def to_representation(self, instance):
@@ -130,7 +136,12 @@ class CoreSerializer(HostedCoreMixin, serializers.ModelSerializer):
 
     class Meta:
         model = CoreSettings
-        exclude = ("imaging_root", "imaging_store_id", "imaging_store_fs")
+        exclude = (
+            "imaging_root",
+            "imaging_store_id",
+            "imaging_store_fs",
+            "imaging_delete_delay_hours",
+        )
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)

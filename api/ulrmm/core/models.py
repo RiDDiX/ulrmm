@@ -332,6 +332,10 @@ class CoreSettings(BaseAuditModel):
     imaging_root = models.CharField(blank=True, max_length=4096, default="")
     imaging_store_id = models.CharField(blank=True, max_length=32, default="")
     imaging_store_fs = models.CharField(blank=True, max_length=64, default="")
+    # a manual delete of a verified backup point waits this long
+    imaging_delete_delay_hours = models.PositiveSmallIntegerField(
+        default=24, db_default=24
+    )
 
     def __str__(self) -> str:
         return "Global Site Settings"
