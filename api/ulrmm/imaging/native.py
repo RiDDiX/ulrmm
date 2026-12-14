@@ -63,7 +63,7 @@ from .service import (
     set_status,
     usage_later,
 )
-from .storage import NO_SPACE, OTHER_STORE, StoreUnavailable, unavailable
+from .storage import NO_SPACE, OTHER_STORE, QUOTA_FULL, StoreUnavailable, unavailable
 from .views import (
     RENEW_LIMIT,
     _check_storage,
@@ -700,7 +700,7 @@ class NativePoll(_ImagingView):
                     expires_at__gt=timezone.now(),
                 ).update(expires_at=timezone.now())
             ):
-                if image.reason not in (NO_SPACE, OTHER_STORE):
+                if image.reason not in (NO_SPACE, OTHER_STORE, QUOTA_FULL):
                     reason = FAILURES[failure]
                     if failure == "upload" and image.network_mode == "internal":
                         reason = "Upload paused. Waiting for the permitted internal network and storage."

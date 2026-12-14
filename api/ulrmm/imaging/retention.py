@@ -23,17 +23,27 @@ def when(point):
 
 def plan(points, keep_last, gfs, zone, open_ids):
     """{point id: [rule, ...]}; a point without rules is deleted."""
+    now = datetime.now(UTC)
     order = sorted(
         points, key=lambda p: (when(p), p.created_at, str(p.id)), reverse=True
     )
     rules = {p.id: [] for p in order}
     if order:
         rules[order[0].id].append("newest")
+    # an unacknowledged abnormal change stops retention of the device and target
+    paused = any(p.suspicious_at and not p.acknowledged_at for p in order)
     for p in order:
         if p.protected:
             rules[p.id].append("protected")
         if p.id in open_ids:
             rules[p.id].append("restore")
+        if p.locked_until and p.locked_until > now:
+            rules[p.id].append("locked")
+        # a manual delete waits for its time, when the tick removes it
+        if p.delete_after:
+            rules[p.id].append("pending_delete")
+        if paused:
+            rules[p.id].append("suspicious")
     for p in order[:keep_last]:
         rules[p.id].append("keep_last")
     for tier, fmt in TIERS:
@@ -53,3 +63,24 @@ def plan(points, keep_last, gfs, zone, open_ids):
         for p in order:
             rules[p.id].append("all")
     return rules
+
+
+def shortens(old, new):
+    """Whether the effective settings `new` let retention keep less than `old`:
+    fewer points per rule, a shorter hold or a lower quota (0: none)."""
+
+    def counts(v):
+        gfs = v.get("gfs") or {}
+        kept = [v.get("keep_last", 0), *(gfs.get(tier, 0) for tier, _ in TIERS)]
+        # no rule keeps every point
+        return kept if any(kept) else None
+
+    def quota(v):
+        return v.get("quota_bytes") or float("inf")
+
+    a, b = counts(old), counts(new)
+    return (
+        (b is not None and (a is None or any(y < x for x, y in zip(a, b))))
+        or new.get("hold_days", 0) < old.get("hold_days", 0)
+        or quota(new) < quota(old)
+    )

@@ -5,12 +5,14 @@ import asyncio
 import logging
 from datetime import timedelta
 from itertools import groupby
+from statistics import median
 from zoneinfo import ZoneInfo
 
 from celery import shared_task
+from django.conf import settings
 from django.core.cache import cache
 from django.db import OperationalError, transaction
-from django.db.models import Exists, F, OuterRef
+from django.db.models import Exists, F, OuterRef, Sum
 from django.utils import timezone
 
 from .blocks import verify_point
@@ -25,6 +27,7 @@ from .models import (
     ImageBlock,
     ImagePart,
     ImageStatus,
+    ImagingEventPending,
     Profile,
     RunStatus,
     StorageTarget,
@@ -34,6 +37,7 @@ from .models import (
 from .retention import plan, when
 from .service import (
     NO_INTERNAL,
+    append_events,
     audit,
     backup_rows,
     capability,
@@ -58,6 +62,8 @@ logger = logging.getLogger(__name__)
 DEVICE_DELETED = "Device deleted. Removed after 30 days."
 SCHEDULER = "imaging scheduler"
 PRUNE_LIMIT = 20
+# verified points per device and target whose new_bytes the abnormal-change rule keeps
+HISTORY = 10
 
 
 @shared_task
@@ -92,9 +98,10 @@ def verify_image(image_id, *, recheck=False, retried=False):
                     (image_id,), {"recheck": True, "retried": True}, countdown=60
                 )
             return
+        read = []
         try:
             verified, failure = (
-                verify_point(image) if image.native else (verify(image), None)
+                verify_point(image, read) if image.native else (verify(image), None)
             )
         except OSError as error:
             logger.warning("Imaging verification storage error for image %s", image_id)
@@ -114,9 +121,13 @@ def verify_image(image_id, *, recheck=False, retried=False):
             )
             set_status(image, status, reason)
             return
+        checked(read)
         if verified:
             image.verified_at = timezone.now()
-            image.save(update_fields=["verified_at"])
+            fields = ["verified_at"]
+            if not recheck:
+                fields += _first_verified(image)
+            image.save(update_fields=fields)
             set_status(image, ImageStatus.VERIFIED, "")
             if not recheck:
                 from .runs import finish, point_verified
@@ -150,6 +161,126 @@ def verify_image(image_id, *, recheck=False, retried=False):
             "imaging",
             f"Image {image.id} verification status: {image.status}.",
         )
+
+
+def checked(block_ids, at=None):
+    at = at or timezone.now()
+    for start in range(0, len(block_ids), 5000):
+        ImageBlock.objects.filter(pk__in=block_ids[start : start + 5000]).update(
+            checked_at=at
+        )
+
+
+def _first_verified(image):
+    """The lock of the device's hold_days and the abnormal-change mark (contract
+    4.1), set once; returns the changed fields."""
+    fields = []
+    hold = (
+        Profile.objects.filter(agent_id=image.agent_id)
+        .values_list("effective", flat=True)
+        .first()
+        or {}
+    ).get("hold_days", 0)
+    if hold and image.locked_until is None:
+        image.locked_until = image.verified_at + timedelta(days=hold)
+        fields.append("locked_until")
+    if image.native and image.agent_id and image.suspicious_at is None:
+        key = str(image.target_id or 0)
+        stored = (
+            DeviceBackupState.objects.filter(agent_id=image.agent_id)
+            .values_list("new_bytes_history", flat=True)
+            .first()
+            or {}
+        )
+        # kept apart from the points, so retention that keeps few points
+        # still leaves five to compare with
+        history = stored.get(key)
+        if history is None:
+            history = _seed(image)
+        previous = history[-5:]
+        # counted here, not taken from the agent's raw size
+        plain = image.parts.aggregate(total=Sum("block__size"))["total"] or 0
+        agent_pk, pk = image.agent_id, image.pk
+        if (
+            len(previous) == 5
+            and image.new_bytes
+            > settings.ULRMM_IMAGING_SUSPICIOUS_FACTOR * median(previous)
+            and image.new_bytes > settings.ULRMM_IMAGING_SUSPICIOUS_SHARE * plain
+        ):
+            image.suspicious_at = image.verified_at
+            fields.append("suspicious_at")
+            transaction.on_commit(lambda: _suspicious(agent_pk, pk), robust=True)
+        else:
+            # after the commit, like the alert of a mark: no state row lock
+            # while the image row is held for the verification
+            seed, new_bytes = history, image.new_bytes
+            transaction.on_commit(
+                lambda: _remember(agent_pk, key, seed, new_bytes), robust=True
+            )
+    return fields
+
+
+def _seed(image):
+    """The history of a device and target that has none yet: its surviving
+    verified points that were never marked."""
+    return list(
+        reversed(
+            Image.objects.filter(
+                agent_id=image.agent_id,
+                target_id=image.target_id,
+                status=ImageStatus.VERIFIED,
+                created_at__lt=image.created_at,
+                suspicious_at__isnull=True,
+            )
+            .exclude(pk=image.pk)
+            .order_by("-created_at")
+            .values_list("new_bytes", flat=True)[:HISTORY]
+        )
+    )
+
+
+def _remember(agent_pk, key, seed, new_bytes):
+    with transaction.atomic():
+        state = (
+            DeviceBackupState.objects.select_for_update()
+            .filter(agent_id=agent_pk)
+            .first()
+        )
+        if state is None:
+            return
+        history = state.new_bytes_history.get(key, seed) + [new_bytes]
+        state.new_bytes_history = {
+            **state.new_bytes_history,
+            key: history[-HISTORY:],
+        }
+        state.save(update_fields=["new_bytes_history", "updated_at"])
+
+
+def _suspicious(agent_pk, image_pk):
+    from agents.models import Agent
+
+    from .runs import alert
+
+    agent = Agent.objects.filter(pk=agent_pk).first()
+    image = Image.objects.filter(pk=image_pk).first()
+    if agent is None or image is None:
+        return
+    audit(
+        agent,
+        "imaging",
+        f"Image {image.pk} marked suspicious: {image.new_bytes} new bytes.",
+    )
+    with transaction.atomic():
+        _, state = backup_rows(agent, lock=True)
+        alert(
+            agent,
+            state,
+            "suspicious",
+            f"Point {image.pk} stored {image.new_bytes} new bytes, far more than "
+            "the points before it. Retention of this device and target waits until "
+            "the point is acknowledged.",
+        )
+        state.save(update_fields=["alerts", "updated_at"])
 
 
 def _advance(profile_id, now):
@@ -236,12 +367,16 @@ def _expire_uploads(now):
             updated_at__lt=stale,
         )[:100]
         for image in images:
-            try:
-                remove_image_file(image)
-            except OSError:
-                logger.warning("Imaging cleanup storage error for image %s", image.pk)
-                continue
-            image.parts.all().delete()
+            # protect/ takes any status: a protected point keeps what it stored
+            if not image.protected:
+                try:
+                    remove_image_file(image)
+                except OSError:
+                    logger.warning(
+                        "Imaging cleanup storage error for image %s", image.pk
+                    )
+                    continue
+                image.parts.all().delete()
             set_status(image, ImageStatus.FAILED, "Incomplete upload expired.")
             audit(image.agent, "imaging", f"Incomplete image {image.id} expired.")
             if image.agent_id:
@@ -325,11 +460,19 @@ def prune_device(agent_pk, now, limit=PRUNE_LIMIT, keep=()):
     )
     rules, newest, _ = retention_plan(profile, profile.effective or {}, points, keep)
     doomed = [pk for pk, kept in rules.items() if not kept]
+    # an unacknowledged abnormal change: nothing of that target goes
+    paused = {_target(p) for p in points if p.suspicious_at and not p.acknowledged_at}
     removed = 0
     with transaction.atomic():
         for image in (
             Image.objects.select_for_update(skip_locked=True)
-            .filter(pk__in=doomed, status=ImageStatus.VERIFIED, protected=False)
+            .filter(
+                pk__in=doomed,
+                status=ImageStatus.VERIFIED,
+                protected=False,
+                delete_after__isnull=True,
+            )
+            .exclude(locked_until__gt=now)
             .exclude(Exists(_restoring(now)))[:limit]
         ):
             # storage that refuses ends the device's turn: one failed try a tick
@@ -337,12 +480,17 @@ def prune_device(agent_pk, now, limit=PRUNE_LIMIT, keep=()):
                 break
             removed += 1
         else:
-            for image in Image.objects.select_for_update(skip_locked=True).filter(
-                agent_id=agent_pk,
-                status=ImageStatus.FAILED,
-                updated_at__lt=now - timedelta(days=7),
-            )[: max(0, limit - removed)]:
-                if failed_due(image, newest, now):
+            for image in (
+                Image.objects.select_for_update(skip_locked=True)
+                .filter(
+                    agent_id=agent_pk,
+                    status=ImageStatus.FAILED,
+                    updated_at__lt=now - timedelta(days=7),
+                    protected=False,
+                )
+                .exclude(locked_until__gt=now)[: max(0, limit - removed)]
+            ):
+                if _target(image) not in paused and failed_due(image, newest, now):
                     if not _remove(
                         image, f"Failed image {image.id} removed after 7 days."
                     ):
@@ -402,21 +550,48 @@ def _remove_deleted_devices(now):
             reason=DEVICE_DELETED, updated_at=now
         )
     with transaction.atomic():
-        for image in Image.objects.select_for_update(skip_locked=True).filter(
-            agent__isnull=True,
-            reason=DEVICE_DELETED,
-            updated_at__lt=now - timedelta(days=30),
-        )[:20]:
+        for image in (
+            Image.objects.select_for_update(skip_locked=True)
+            .filter(
+                agent__isnull=True,
+                reason=DEVICE_DELETED,
+                updated_at__lt=now - timedelta(days=30),
+                protected=False,
+            )
+            .exclude(locked_until__gt=now)[:20]
+        ):
             _remove(image, f"Image {image.id} of a deleted device removed.")
 
 
-def _sweep_blocks(now):
-    # A restarted upload can leave immutable blocks without a manifest. Give
-    # reconnecting clients a day to reuse them. Referenced blocks are retained.
-    # shortcut: with no orphans the query still checks every block older than a
-    # day each minute; move it to an hourly beat entry when blocks reach millions.
-    for _ in range(20):
-        removed = 0
+def _tombstones(now):
+    """Manual deletes whose delay ended (contract 4.1); a protected, locked or
+    restoring point stays. An open abnormal-change mark does not hold them:
+    it pauses retention only, a user asked for these with step-up and could
+    cancel them during the delay."""
+    with transaction.atomic():
+        for image in (
+            Image.objects.select_for_update(skip_locked=True)
+            .filter(
+                delete_after__lte=now,
+                protected=False,
+                status__in=(ImageStatus.VERIFIED, ImageStatus.FAILED),
+            )
+            .exclude(locked_until__gt=now)
+            .exclude(Exists(_restoring(now)))[:20]
+        ):
+            by = image.delete_requested_by or "a user"
+            if not _remove(image, f"Image {image.id} deleted as requested by {by}."):
+                break
+            if image.agent_id:
+                usage_later(image.agent_id)
+
+
+def sweep_blocks(now):
+    """Blocks no point references, a day after their last use (contract 4.3).
+    A restarted upload or an ingest that was never attached leaves them. The
+    row goes first and commits, then the file: a crash in between leaves a
+    file without a row, which the file sweep removes."""
+    for _ in range(1000):
         with transaction.atomic():
             orphaned = list(
                 ImageBlock.objects.select_for_update(skip_locked=True)
@@ -425,16 +600,17 @@ def _sweep_blocks(now):
                     :100
                 ]
             )
-            for block in orphaned:
-                if block.imagepart_set.exists():
-                    continue
-                try:
-                    remove_image_file(block)
-                except OSError:
-                    continue
-                block.delete()
-                removed += 1
-        if len(orphaned) < 100 or not removed:
+            # checked again under the row lock: an attach locks the row first
+            gone = [b for b in orphaned if not b.imagepart_set.exists()]
+            ImageBlock.objects.filter(pk__in=[b.pk for b in gone]).delete()
+        for block in gone:
+            try:
+                remove_image_file(block)
+            except OSError:
+                logger.warning(
+                    "Imaging block file %s left for the file sweep", block.pk
+                )
+        if len(orphaned) < 100:
             return
 
 
@@ -496,6 +672,12 @@ def _clear_logs(now):
     BackupRun.objects.filter(pk__in=list(old)).update(log=[], updated_at=now)
 
 
+def _pending_events():
+    # an append that failed after its commit is taken up again
+    if ImagingEventPending.objects.exists():
+        append_events()
+
+
 @shared_task
 def imaging_resolve_all():
     from agents.models import Agent
@@ -506,9 +688,33 @@ def imaging_resolve_all():
 
 
 @shared_task
+def imaging_sweep():
+    """The hourly row sweep of unreferenced blocks."""
+    sweep_blocks(timezone.now())
+
+
+@shared_task
+def imaging_file_sweep():
+    from .integrity import sweep_files
+
+    sweep_files()
+
+
+@shared_task
+def imaging_scrub():
+    from .integrity import scrub
+
+    scrub()
+
+
+@shared_task
 def imaging_tick():
     # enrolment must never keep the schedule, uploads and retention from running
-    for name, step in (("rows", _ensure_rows), ("first resolve", _first_resolve)):
+    for name, step in (
+        ("rows", _ensure_rows),
+        ("first resolve", _first_resolve),
+        ("events", _pending_events),
+    ):
         try:
             step()
         except Exception:
@@ -539,8 +745,8 @@ def imaging_tick():
             _failed(profile_id, now)
     _expire_uploads(now)
     _prune(now)
+    _tombstones(now)
     _remove_deleted_devices(now)
-    _sweep_blocks(now)
     retry_after = now - timedelta(minutes=5)
     with transaction.atomic():
         images = Image.objects.select_for_update(skip_locked=True).filter(

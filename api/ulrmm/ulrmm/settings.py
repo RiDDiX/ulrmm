@@ -57,7 +57,7 @@ ULRMM_VERSION = VERSION_FILE.read_text().strip()
 # to alert user they need to manually refresh their browser
 APP_VER = "0.0.203"
 
-LATEST_AGENT_VER = "1.06.12.2026"
+LATEST_AGENT_VER = "1.14.12.2026"
 
 # first agent that installs from winget, older ones only get Chocolatey
 WINGET_MIN_AGENT = "3.20.10.2026"
@@ -250,6 +250,28 @@ ULRMM_IMAGING_ENCRYPTED_DESTINATIONS = ()
 ULRMM_IMAGING_MAX_BYTES = 16 * 1024**4
 # writes stop while the imaging volume would keep less than this free
 ULRMM_IMAGING_RESERVE_BYTES = 10 * 1024**3
+# where nats-api takes the native backup blocks: "unix:<socket>" or
+# "<address>:<port>" (docker/ sets "0.0.0.0:9236"); empty: agents upload
+# through Django one block at a time
+ULRMM_IMAGING_INGEST_LISTEN = f"unix:{BASE_DIR / 'ingest.sock'}"
+# where Django checks that nats-api listens before it hands out tokens; empty:
+# the listen address
+ULRMM_IMAGING_INGEST_PROBE = ""
+# parallel uploads (1..8, the ingest handler takes at most 8 per transfer),
+# blocks in flight and lookup batch of an agent
+ULRMM_IMAGING_INGEST_STREAMS = 4
+ULRMM_IMAGING_INGEST_WINDOW = 32
+ULRMM_IMAGING_INGEST_LOOKUP = 256
+# a verified point with more new bytes than FACTOR times the median of the
+# device's last five points and more than SHARE of the plain bytes of its
+# blocks is suspicious
+ULRMM_IMAGING_SUSPICIOUS_FACTOR = 3
+ULRMM_IMAGING_SUSPICIOUS_SHARE = 0.2
+# the hourly block scrub stops after this many seconds or bytes read
+ULRMM_IMAGING_SCRUB_SECONDS = 600
+ULRMM_IMAGING_SCRUB_BYTES = 20 * 1024**3
+# a scrub run that retires this many damaged blocks stops and raises an alert
+ULRMM_IMAGING_SCRUB_RETIRE_MAX = 20
 
 from sso.settings import *  # noqa
 

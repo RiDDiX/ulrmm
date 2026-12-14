@@ -7,11 +7,15 @@ import hashlib
 import io
 import os
 import re
+import socket
+import time
 import zlib
 
 import zstandard
 from django.conf import settings
+from django.core.cache import cache
 from django.db import transaction
+from django.db.models import Exists, OuterRef
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
@@ -23,17 +27,23 @@ from .models import (
     SPARSE_METHODS,
     STREAM_METHODS,
     WINDOWS_VSS_METHOD,
+    DeviceBackupState,
     Image,
     ImageBlock,
     ImagePart,
     ImageStatus,
+    Profile,
+    StorageTarget,
 )
 from .service import audit, set_status
 from .storage import (
     NO_SPACE,
     OTHER_STORE,
+    QUOTA_FULL,
     DamagedFile,
     StoreUnavailable,
+    _holds,
+    directory,
     image_file,
     read_twice,
     remove_image_file,
@@ -52,6 +62,9 @@ SEAL_V2 = b"ulrmm-seal-2\n"
 PARTS_PAGE = 2048
 # one decoder per process: every frame is checked against the caps first
 ZSTD = zstandard.ZstdDecompressor(max_window_size=BLOCK)
+INGEST_TTL = 600
+INGEST_TYP = "ulrmm-ingest"
+INGEST_UP = "imaging:ingest-up:"
 
 
 class CorruptBlock(ValueError):
@@ -97,12 +110,63 @@ def load_block(image, block):
     return decode(data, block.codec or image.compression, block.size, block.digest)
 
 
+def _referenced():
+    return ImageBlock.objects.exclude(namespace__startswith="corrupt/").filter(
+        Exists(ImagePart.objects.filter(block_id=OuterRef("pk")))
+    )
+
+
+def store_holds(block):
+    """Whether the destination of a missing block file is still the store: it
+    holds one of the newest other blocks stored there. A sub-mount that went
+    away leaves an empty folder, which is no damage of the blocks. Every path
+    asks before a missing file retires its block."""
+    others = list(
+        _referenced()
+        .filter(destination=block.destination)
+        .exclude(pk=block.pk)
+        .order_by("-created_at")
+        .values_list("pk", "stored_size")[:3]
+    )
+    if not others:
+        return True
+    try:
+        with directory(
+            block.destination, internal=block.network_mode == "internal"
+        ) as folder:
+            path = f"/proc/self/fd/{folder}"
+            return any(_holds(path, str(pk), size, True) for pk, size in others)
+    except OSError:
+        return False
+
+
+def checked_block(image, block):
+    """load_block before a failure retires the block: the failure must repeat
+    on a second read, and a missing file counts only while store_holds, else
+    StoreUnavailable and nothing is retired. The caller retires the block on
+    CorruptBlock or FileNotFoundError."""
+    try:
+        return load_block(image, block)
+    except (CorruptBlock, FileNotFoundError):
+        pass
+    try:
+        return load_block(image, block)
+    except FileNotFoundError:
+        if not store_holds(block):
+            raise StoreUnavailable(OTHER_STORE) from None
+        raise
+
+
 def stored(image, block):
     block.network_mode = image.network_mode
     try:
         with image_file(block) as file:
             return os.fstat(file.fileno()).st_size == block.stored_size
-    except (FileNotFoundError, DamagedFile):
+    except DamagedFile:
+        return False
+    except FileNotFoundError:
+        if not store_holds(block):
+            raise StoreUnavailable(OTHER_STORE) from None
         return False
 
 
@@ -135,10 +199,12 @@ def seal_hasher(raw_size, count):
     return hashlib.sha256(SEAL_V2 + u64(raw_size) + u64(count))
 
 
-def verify_point(image):
-    """(ok, reason or None) of the full check of a native point."""
+def verify_point(image, read=None):
+    """(ok, reason or None) of the full check of a native point; `read` gets
+    the ids of the blocks read back intact."""
+    read = [] if read is None else read
     if image.native["method"] in SPARSE_METHODS:
-        return _verify_sparse(image)
+        return _verify_sparse(image, read)
     digest = hashlib.sha256()
     # the files method seals the digest over the block digests in order
     files = image.native["method"] == LINUX_FILES_METHOD
@@ -149,10 +215,11 @@ def verify_point(image):
         if part.index != count or total != count * BLOCK:
             return False, None
         try:
-            data = load_block(image, part.block)
+            data = checked_block(image, part.block)
         except (CorruptBlock, FileNotFoundError):
             report_corrupt_dependency(part.block)
             return False, None
+        read.append(part.block.pk)
         digest.update(bytes.fromhex(part.block.digest) if files else data)
         total += len(data)
         stored += part.block.stored_size
@@ -165,7 +232,7 @@ def verify_point(image):
     ), None
 
 
-def _verify_sparse(image):
+def _verify_sparse(image, read):
     raw_size, sealed = image.raw_size, image.sealed_parts
     if raw_size is None or sealed is None:
         return False, None
@@ -184,10 +251,11 @@ def _verify_sparse(image):
         ):
             return False, None
         try:
-            load_block(image, part.block)
+            checked_block(image, part.block)
         except (CorruptBlock, FileNotFoundError):
             report_corrupt_dependency(part.block)
             return False, None
+        read.append(part.block.pk)
         digest.update(u64(part.index) + bytes.fromhex(part.block.digest))
         stored += part.block.stored_size
         count += 1
@@ -237,7 +305,7 @@ def read_range(image, offset, length, last=None):
             data = last["data"]
         elif index in blocks:
             try:
-                data = load_block(image, blocks[index])
+                data = checked_block(image, blocks[index])
             except (CorruptBlock, FileNotFoundError):
                 report_corrupt_dependency(blocks[index])
                 raise CorruptBlock from None
@@ -278,15 +346,131 @@ def _refused(image, index, size):
 
 
 def _namespace(image):
-    # A namespace cannot be probed across devices, destinations, compression settings or routes.
-    scope = (
-        image.agent_id,
-        image.destination,
-        image.network_mode,
-        image.compression,
-        image.compression_level,
-    )
+    # A namespace cannot be probed across devices, destinations or routes. The
+    # codec is stored per block, so a compression change keeps the dedup.
+    scope = (image.agent_id, image.destination, image.network_mode)
     return hashlib.sha256(repr(scope).encode()).hexdigest()
+
+
+def _over_quota(image):
+    """The claim-time quotas of the device and its target, with this point's new
+    bytes added; the point waits like on a full disk until a quota is raised."""
+    effective = (
+        Profile.objects.filter(agent_id=image.agent_id)
+        .values_list("effective", flat=True)
+        .first()
+    ) or {}
+    quota = effective.get("quota_bytes") or 0
+    if quota:
+        usage = (
+            DeviceBackupState.objects.filter(agent_id=image.agent_id)
+            .values_list("usage", flat=True)
+            .first()
+        ) or {}
+        if usage.get(str(image.target_id), 0) + image.new_bytes > quota:
+            return True
+    target = (
+        image.target_id and StorageTarget.objects.filter(pk=image.target_id).first()
+    )
+    return bool(
+        target
+        and target.quota_bytes
+        and target.used_bytes + image.new_bytes > target.quota_bytes
+    )
+
+
+def _quota_full(image):
+    set_status(image, ImageStatus.UPLOADING, QUOTA_FULL)
+    return Response({"detail": image.reason, "reason": "QUOTA"}, status=507)
+
+
+def _limit(name, low, high):
+    return min(max(int(getattr(settings, name)), low), high)
+
+
+def _listening(address):
+    try:
+        path = address.removeprefix("unix:")
+        if path != address:
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(1)
+                sock.connect(path)
+        else:
+            host, _, port = address.rpartition(":")
+            socket.create_connection(
+                (host.strip("[]") or "localhost", int(port)), timeout=1
+            ).close()
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def ingest_up():
+    """Whether nats-api takes connections, probed at most every 30 s; any failure
+    reads as down, so agents keep the serial upload instead of retrying 502s."""
+    try:
+        address = (
+            settings.ULRMM_IMAGING_INGEST_PROBE or settings.ULRMM_IMAGING_INGEST_LISTEN
+        )
+        key = INGEST_UP + hashlib.sha256(address.encode()).hexdigest()[:16]
+        up = cache.get(key)
+        if up is None:
+            up = _listening(address)
+            cache.set(key, up, 30)
+        return up
+    except Exception:
+        return False
+
+
+def ingest(request, grant, image):
+    """POST ingest/: a token for the block uploads to nats-api (contract 2.3).
+    404 keeps the agent on the serial path."""
+    if request.method != "POST":
+        return Response(status=405)
+    if (
+        not image.native
+        or image.network_mode == "internal"
+        or not settings.ULRMM_IMAGING_INGEST_LISTEN
+        or not settings.ENROLL_SIGNING_KEY
+        or not ingest_up()
+    ):
+        return Response(status=404)
+    # nats-api takes blocks only while uploading; the agent asks after begin/
+    if image.status != ImageStatus.UPLOADING:
+        return Response(status=409)
+    from deploy.signing import mint
+
+    from .service import origin
+
+    now = int(time.time())
+    expires = now + INGEST_TTL
+    limit = image.native.get("stream_limit") or image.native["size"]
+    token = mint(
+        {
+            "tid": str(grant.pk),
+            "img": str(image.pk),
+            "ns": _namespace(image),
+            "dst": image.destination,
+            # the bound of _refused
+            "max": 2 * limit,
+            "iat": now,
+            "exp": expires,
+        },
+        typ=INGEST_TYP,
+    )
+    response = Response(
+        {
+            "url": f"{origin(image.network_mode)}/imaging/ingest/{grant.pk}/",
+            "token": token,
+            "expires": expires,
+            # the ingest handler takes at most 8 uploads of a transfer at once
+            "streams": _limit("ULRMM_IMAGING_INGEST_STREAMS", 1, 8),
+            "window": _limit("ULRMM_IMAGING_INGEST_WINDOW", 4, 256),
+            "lookup": _limit("ULRMM_IMAGING_INGEST_LOOKUP", 16, 512),
+        }
+    )
+    response["Cache-Control"] = "no-store"
+    return response
 
 
 def append_parts(request, image):
@@ -328,6 +512,8 @@ def append_parts(request, image):
         refused = _refused(image, e["i"], e["size"])
         if refused:
             return refused
+    if _over_quota(image):
+        return _quota_full(image)
     namespace = _namespace(image)
     # one query for the whole batch, so a repeated id costs nothing more
     known = {
@@ -373,6 +559,12 @@ def append_parts(request, image):
             "attached": len(attached),
             "missing": [e["i"] for e in entries if e["i"] not in done],
             "offset": image.offset,
+            # the blocks to upload: not in the namespace or found damaged here
+            "unknown": [
+                e["i"]
+                for e in entries
+                if e["id"] not in known or present.get(known[e["id"]].pk) is False
+            ],
         }
     )
 
@@ -391,6 +583,8 @@ def append_part(request, image):
     refused = _refused(image, index, size)
     if refused:
         return refused
+    if _over_quota(image):
+        return _quota_full(image)
     if (
         index * BLOCK < image.offset or image.offset % BLOCK
         if image.native["method"] in SPARSE_METHODS
@@ -608,7 +802,7 @@ def download(image, offset):
             data = bytes(min(BLOCK, image.raw_size - index * BLOCK))
         else:
             try:
-                data = load_block(image, part.block)
+                data = checked_block(image, part.block)
             except (CorruptBlock, FileNotFoundError):
                 report_corrupt_dependency(part.block)
                 raise

@@ -8,6 +8,8 @@ from .models import Transfer
 
 urlpatterns = [
     path("storage/", views.storage),
+    path("protection/", views.protection),
+    path("scrub/", views.scrub_status),
     path("policies/", policies.policies),
     path("policies/<int:pk>/", policies.policies),
     path("targets/", views.targets),
@@ -39,6 +41,13 @@ urlpatterns = [
     path("agents/<str:agent_id>/images/<uuid:image_id>/cancel/", views.cancel),
     path("agents/<str:agent_id>/images/<uuid:image_id>/recheck/", views.recheck),
     path("agents/<str:agent_id>/images/<uuid:image_id>/protect/", views.protect),
+    path(
+        "agents/<str:agent_id>/images/<uuid:image_id>/cancel-delete/",
+        views.cancel_delete,
+    ),
+    path(
+        "agents/<str:agent_id>/images/<uuid:image_id>/acknowledge/", views.acknowledge
+    ),
     path("agents/<str:agent_id>/images/<uuid:image_id>/", views.delete_image),
     path("transfers/<uuid:transfer_id>/", views.transfer, name="imaging-transfer"),
     path("transfers/<uuid:transfer_id>/data/", views.transfer, {"operation": "data"}),
@@ -61,5 +70,5 @@ urlpatterns = [
 
 urlpatterns += [
     path("transfers/<uuid:transfer_id>/" + op + "/", views.transfer, {"operation": op})
-    for op in ("begin", "part", "parts", "parts/list", "seal", "progress")
+    for op in ("begin", "part", "parts", "parts/list", "seal", "progress", "ingest")
 ]

@@ -42,6 +42,7 @@ MESSAGES = {
     "quota_exceeded": "The backup quota is used up.",
     "quota_high": "The backup quota is over 90 % used.",
     "smart_warning": "A disk of the backup source reports a SMART warning.",
+    "suspicious": "A backup point holds far more changed data than usual.",
 }
 SEVERITY = {
     "run_failed": AlertSeverity.WARNING,
@@ -52,6 +53,7 @@ SEVERITY = {
     "quota_exceeded": AlertSeverity.ERROR,
     "quota_high": AlertSeverity.WARNING,
     "smart_warning": AlertSeverity.WARNING,
+    "suspicious": AlertSeverity.ERROR,
 }
 CLEARED_BY_SUCCESS = (
     "run_failed",
@@ -82,6 +84,16 @@ class CountersSerializer(serializers.Serializer):
     expected_bytes = _count(allow_null=True)
     dedup_permille = _count()
     compression_permille = _count()
+    # stage times of the parallel upload, summed over workers and streams;
+    # keys this list does not name are dropped, so older and newer agents pass
+    ms_read = _count()
+    ms_pack = _count()
+    ms_lookup = _count()
+    ms_upload = _count()
+    ms_wait = _count()
+    ms_throttle = _count()
+    streams = _count()
+    workers = _count()
 
 
 class WarningSerializer(serializers.Serializer):

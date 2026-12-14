@@ -4,6 +4,7 @@
 import os
 
 from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from django.core.management.base import BaseCommand
 
 
@@ -11,6 +12,7 @@ class Command(BaseCommand):
     help = "Write the nats-api configuration file consumed by the Go service"
 
     def handle(self, *args, **options):
+        from deploy.signing import public_key_b64
         from ulrmm.helpers import get_nats_server_password, get_nats_url
         from ulrmm.utils import _write_conf_atomic
 
@@ -18,6 +20,11 @@ class Command(BaseCommand):
 
         db = settings.DATABASES["default"]
         sslmode = getattr(settings, "DB_SSL", None) or os.getenv("DB_SSL") or "disable"
+        # the block upload checks the tokens Django signs with this key
+        try:
+            pubkey = public_key_b64()
+        except ImproperlyConfigured:
+            pubkey = ""
         config = {
             "key": get_nats_server_password(),
             "natsurl": get_nats_url(),
@@ -27,6 +34,10 @@ class Command(BaseCommand):
             "port": int(db["PORT"] or 5432),
             "dbname": db["NAME"],
             "sslmode": sslmode,
+            "ingest_listen": settings.ULRMM_IMAGING_INGEST_LISTEN if pubkey else "",
+            "ingest_pubkey": pubkey,
+            "imaging_root": settings.ULRMM_IMAGING_ROOT,
+            "imaging_reserve": settings.ULRMM_IMAGING_RESERVE_BYTES,
         }
 
         # holds the db password: written 0600 from the start, then swapped in

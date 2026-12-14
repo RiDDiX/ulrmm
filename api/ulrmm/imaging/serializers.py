@@ -271,6 +271,7 @@ class ConfigSerializer(serializers.Serializer):
     timezone = serializers.CharField(max_length=64, allow_blank=True)
     keep_last = serializers.IntegerField(min_value=0, max_value=365)
     gfs = serializers.JSONField()
+    hold_days = serializers.IntegerField(min_value=0, max_value=3650)
     quota_bytes = serializers.IntegerField(min_value=0, max_value=2**63 - 1)
     volumes = serializers.ListField(
         child=serializers.CharField(max_length=255, trim_whitespace=False),
@@ -413,6 +414,21 @@ class ImageSerializer(serializers.ModelSerializer):
             "protected",
             "snapshot_at",
             "target",
+        )
+
+
+class PointSerializer(ImageSerializer):
+    """A point as the dashboard shows it; agents get ImageSerializer only."""
+
+    class Meta(ImageSerializer.Meta):
+        fields = ImageSerializer.Meta.fields + (
+            "locked_until",
+            "delete_after",
+            "delete_requested_by",
+            "delete_reason",
+            "suspicious_at",
+            "acknowledged_at",
+            "acknowledged_by",
         )
 
 

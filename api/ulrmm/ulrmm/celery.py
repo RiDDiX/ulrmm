@@ -82,6 +82,13 @@ BEAT_TABLE = (
     ("imaging-tick", "imaging.tasks.imaging_tick", every_minute),
     ("imaging-resolve", "imaging.tasks.imaging_resolve_all", every_five_minutes),
     ("imaging-watch", "imaging.tasks.imaging_watch", crontab(minute="*/15")),
+    ("imaging-sweep", "imaging.tasks.imaging_sweep", crontab(minute=25)),
+    ("imaging-scrub", "imaging.tasks.imaging_scrub", crontab(minute=45)),
+    (
+        "imaging-file-sweep",
+        "imaging.tasks.imaging_file_sweep",
+        crontab(minute=5, hour=3),
+    ),
     ("metrics-sample", "metrics.tasks.sample_metrics_task", every_five_minutes),
     ("metrics-prune", "metrics.tasks.prune_metrics_task", crontab(minute=40, hour=2)),
     (

@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: 2026 RiDDiX / Maximilian Hammerschmid
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
+from copy import copy
+from types import SimpleNamespace
+
 from django.db import transaction
 from django.db.models import Prefetch
 from django.shortcuts import get_object_or_404
@@ -28,6 +31,7 @@ from .models import (
     PolicyScope,
     Profile,
 )
+from .retention import shortens
 from .serializers import ENFORCEABLE, ConfigSerializer, HookConfirmSerializer
 from .service import (
     audit,
@@ -42,6 +46,7 @@ from .service import (
 
 SCOPE_KEYS = ("client", "site", "group", "tag")
 WARNINGS_SHOWN = 100
+RETENTION_STEPUP = "Lower retention removes backup points sooner."
 
 
 class PolicyInput(serializers.Serializer):
@@ -257,6 +262,78 @@ def _key(policy):
     return getattr(policy, f"{policy.scope}_id") if policy.scope in SCOPE_KEYS else None
 
 
+def effective_values(profile, members, tab):
+    fields = resolver.compute(profile, members, tab, False)[0]
+    return {k: f["value"] for k, f in fields.items()}
+
+
+def _swapped(tab, pk, row):
+    """The policy table with the row of policy `pk` replaced by `row`."""
+    out = {**tab, "policies": {**tab["policies"]}}
+    out["global"] = (
+        None if tab["global"] and tab["global"]["id"] == pk else tab["global"]
+    )
+    for level in ("client", "site"):
+        out[level] = {k: r for k, r in tab[level].items() if r["id"] != pk}
+    for level in ("group", "tag"):
+        out[level] = {
+            k: [r for r in rows if r["id"] != pk] for k, rows in tab[level].items()
+        }
+    out["policies"][pk] = row
+    scope = row["scope"]
+    if scope == "global":
+        out["global"] = row
+    elif scope in ("client", "site"):
+        out[scope][row[scope]] = row
+    elif scope in ("group", "tag"):
+        out[scope].setdefault(row[scope], []).append(row)
+    return out
+
+
+def retention_cut(policy, row, agents):
+    """Whether saving `row` in place of `policy` (None: a new one) lets
+    retention keep less on any device it reaches before or after (contract 4.1)."""
+    pk, scope = row["id"], row["scope"]
+    tab = resolver.table()
+    after = _swapped(tab, pk, row)
+    assigned = {a.pk for a in agents}
+    reached = resolver.reach(policy) if policy else set()
+    reached |= (
+        assigned
+        if scope == "assigned"
+        else resolver.reach(
+            SimpleNamespace(scope=scope, **{f"{scope}_id": row.get(scope)})
+        )
+    )
+    snapshots = dict(
+        DeviceBackupState.objects.filter(agent_id__in=reached).values_list(
+            "agent_id", "memberships"
+        )
+    )
+    groups = None
+    for profile in Profile.objects.filter(agent_id__in=reached).select_related(
+        "agent__site"
+    ):
+        members = snapshots.get(profile.agent_id)
+        if not members:
+            groups = resolver.group_sets() if groups is None else groups
+            members = resolver.memberships(profile.agent, groups)
+        moved = copy(profile)
+        # the save gives an assigned policy exactly the listed devices
+        if profile.policy_id == pk and (
+            scope != "assigned" or profile.agent_id not in assigned
+        ):
+            moved.policy_id = None
+        if scope == "assigned" and profile.agent_id in assigned:
+            moved.policy_id = pk
+        if shortens(
+            effective_values(profile, members, tab),
+            effective_values(moved, members, after),
+        ):
+            return True
+    return False
+
+
 def policy_row(p, reached, user, ctx=None, scripts_by_id=None):
     agents = [pr.agent for pr in p.profile_set.all()]
     config = dict(p.config)
@@ -366,6 +443,8 @@ def policies(request, pk=None):
             denied := hook_rights(request, hook_state(policy), None)
         ):
             return denied
+        if denied := stepup_denied(request, RETENTION_STEPUP):
+            return denied
         before = resolver.reach(policy)
         policy.delete()
         resolver.invalidate()
@@ -463,6 +542,21 @@ def policies(request, pk=None):
             raise PermissionDenied()
         if denied := stepup_denied(request, "Backup hooks run scripts on devices."):
             return denied
+    row = {
+        "id": policy.pk if policy else 0,
+        "name": data["name"],
+        "scope": scope,
+        **{k: getattr(data[k], "pk", None) for k in SCOPE_KEYS},
+        "priority": data["priority"],
+        "created_at": policy.created_at if policy else timezone.now(),
+        "config": config,
+        "enforced": data["enforced"],
+        "hooks_pinned": {},
+    }
+    if (denied := stepup_denied(request, RETENTION_STEPUP)) and retention_cut(
+        policy, row, agents
+    ):
+        return denied
     policy = policy or BackupPolicy(owner=user)
     policy.name = data["name"]
     policy.scope = scope

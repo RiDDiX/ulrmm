@@ -8,6 +8,7 @@ import hmac
 import os
 import re
 import secrets
+from copy import copy
 from datetime import timedelta
 
 from django.conf import settings
@@ -30,6 +31,7 @@ from rest_framework.exceptions import (
     PermissionDenied,
     ValidationError,
 )
+from rest_framework import serializers
 from rest_framework.response import Response
 
 from agents.models import Agent
@@ -66,7 +68,8 @@ from .models import (
     StorageTarget,
     Transfer,
 )
-from .policies import caller, may_save
+from .policies import RETENTION_STEPUP, caller, effective_values, may_save
+from .retention import shortens
 from .serializers import (
     CaptureGrantSerializer,
     CompleteCaptureSerializer,
@@ -74,6 +77,7 @@ from .serializers import (
     ConfigSerializer,
     HookConfirmSerializer,
     ImageSerializer,
+    PointSerializer,
     ManifestSerializer,
     ProfileSerializer,
     RestoreGrantSerializer,
@@ -85,7 +89,10 @@ from .service import (
     NO_INTERNAL,
     agent_allowed,
     audit,
+    backup_rows,
     capability,
+    chain_event,
+    clear_alert,
     check_path,
     covers,
     has_flag,
@@ -135,6 +142,9 @@ STORED = Q(offset__gt=0) | Q(status__in=(ImageStatus.VERIFYING, ImageStatus.VERI
 REPLACED = "The store that held this point was replaced in Global Settings."
 DISCARDABLE = (ImageStatus.WAITING, ImageStatus.UPLOADING, ImageStatus.FAILED)
 NO_VOLUME = "Choose a backed-up volume of another disk."
+# bounds of the deletion delay of verified points, in hours
+DELAY_HOURS = (1, 720)
+TARGET_STEPUP = "Backup targets and their quotas decide what is kept."
 
 
 class ImageBusy(APIException):
@@ -338,7 +348,7 @@ def _device_answer(request, agent, supported, profile, state, storage):
         ),
         "at_rest": storage_encryption(profile.destination),
         "pairing": _pairing_metadata(agent, user),
-        "images": ImageSerializer(
+        "images": PointSerializer(
             Image.objects.filter(agent=agent).order_by("-created_at"), many=True
         ).data,
         "effective": masked_view(view, show_args),
@@ -466,6 +476,19 @@ def _device_save(request, agent, supported, profile, fields):
         }
         profile.hooks_approved_by = request.user
         profile.hooks_approved_at = timezone.now()
+    if denied := stepup_denied(request, RETENTION_STEPUP):
+        _, state = resolver.rows(agent)
+        members = state.memberships or resolver.memberships(
+            agent, resolver.group_sets()
+        )
+        moved = copy(profile)
+        moved.overrides = overrides
+        tab = resolver.table()
+        if shortens(
+            effective_values(profile, members, tab),
+            effective_values(moved, members, tab),
+        ):
+            return denied
     profile.overrides = overrides
     profile.operator = request.user
     profile.save()
@@ -558,6 +581,9 @@ def hold_confirm(request, pk):
         if not agent_allowed(request.user, agent, "can_run_scripts"):
             raise PermissionDenied()
         if denied := stepup_denied(request, "Backup hooks run scripts on devices."):
+            return denied
+    if action == "confirm" and resolver.hold_shortens(agent, hold):
+        if denied := stepup_denied(request, RETENTION_STEPUP):
             return denied
     hold.status = HoldStatus.CONFIRMED if action == "confirm" else HoldStatus.REJECTED
     hold.confirmed_by = request.user
@@ -768,6 +794,8 @@ def targets(request, pk=None):
             return _problem("The default backup target cannot be deleted.", 409)
         if _target_in_use(target):
             return _problem("This backup target is in use.", 409)
+        if denied := stepup_denied(request, TARGET_STEPUP):
+            return denied
         name = target.name
         target.delete()
         resolver.invalidate()
@@ -790,11 +818,17 @@ def targets(request, pk=None):
         )
     if target is not None and target.is_default and data.get("is_default") is False:
         raise ValidationError({"is_default": ["One target must be the default."]})
+    quota = target.quota_bytes if target else None
     target = target or StorageTarget()
     was_default = target.is_default
     for key, value in data.items():
         setattr(target, key, value)
     _require_target_scope(user, target, ctx)
+    # creating one or changing its quota changes what may be stored
+    if (quota is None or target.quota_bytes != quota) and (
+        denied := stepup_denied(request, TARGET_STEPUP)
+    ):
+        return denied
     if target.is_default and not was_default:
         StorageTarget.objects.filter(is_default=True).update(is_default=False)
     target.save()
@@ -825,7 +859,7 @@ def capture(request, agent_id):
     if profile.network_mode == "internal" and not internal_available():
         return _problem(NO_INTERNAL, 409)
     return Response(
-        ImageSerializer(
+        PointSerializer(
             queue_capture(profile, request.user.username, request.user)
         ).data,
         status=202,
@@ -933,13 +967,19 @@ def storage(request):
                 raise ValidationError(
                     {"path": [f"The folder cannot be marked: {error}"]}
                 )
-            AuditLog.objects.create(
+            row = AuditLog.objects.create(
                 username=request.user.username,
                 object_type=AuditObjType.CORE,
                 action=AuditActionType.MODIFY,
                 message=message[:255],
                 before_value={"imaging_root": state["current"]},
                 after_value={"imaging_root": state["path"]},
+            )
+            chain_event(
+                request.user.username,
+                AuditActionType.MODIFY,
+                {"message": message[:255], "imaging_root": state["path"]},
+                row.pk,
             )
     finally:
         # after the commit, or after a refused claim rolled back: a reader in
@@ -1316,6 +1356,8 @@ def cancel(request, agent_id, image_id):
 def _discard(request, agent, image):
     from .runs import finish
 
+    if refused := _locked(image):
+        return refused
     try:
         remove_image_file(image)
     except OSError as error:
@@ -1409,7 +1451,10 @@ def protect(request, agent_id, image_id):
         request.user.username,
         f"Image {image.id} {'protected' if value else 'unprotected'}.",
     )
-    return Response(ImageSerializer(image).data)
+    if value and image.delete_after:
+        # protecting keeps the point, so a waiting delete ends
+        _clear_delete(image, request.user.username)
+    return Response(PointSerializer(image).data)
 
 
 @api_view(["POST"])
@@ -1513,16 +1558,47 @@ def recheck(request, agent_id, image_id):
     return Response(status=202)
 
 
+def _refusal(detail, reason):
+    return Response({"detail": detail, "reason": reason}, status=409)
+
+
+def _locked(image):
+    """The 409 of a point within its hold time, or None (contract 4.1)."""
+    if image.locked_until and image.locked_until > timezone.now():
+        return _refusal(
+            f"This point is locked until {image.locked_until:%Y-%m-%d %H:%M} UTC.",
+            "LOCKED",
+        )
+    return None
+
+
+def _kept(image):
+    if image.protected:
+        return _refusal("Unprotect this point before deleting it.", "PROTECTED")
+    return _locked(image)
+
+
+def _delete_reason(request):
+    body = request.data if isinstance(request.data, dict) else {}
+    reason = body.get("reason", "")
+    if not isinstance(reason, str) or len(reason) > 255:
+        raise ValidationError({"reason": ["Enter at most 255 characters."]})
+    return reason.strip()
+
+
 @api_view(["DELETE"])
 @transaction.atomic
 def delete_image(request, agent_id, image_id):
     agent = _agent(request.user, agent_id, MANAGE)
     image = _lock_image(get_object_or_404(Image, agent=agent, pk=image_id))
-    denied = stepup_denied(request, "This permanently deletes a restore point.")
-    if denied is not None:
-        return denied
+    # the refusals first, so a request that cannot succeed costs no code
     if image.status not in (ImageStatus.VERIFIED, ImageStatus.FAILED):
         return _problem("Only verified or failed images can be deleted.", 409)
+    if refused := _kept(image):
+        return refused
+    if image.delete_after:
+        return _refusal("This point is already waiting for its deletion.", "PENDING")
+    reason = _delete_reason(request)
     # Transfers serve data of verified images only, so a failed one has no reader.
     if (
         image.status == ImageStatus.VERIFIED
@@ -1537,6 +1613,38 @@ def delete_image(request, agent_id, image_id):
             "A restore of this image is in progress. Delete it after the restore finishes or its access expires.",
             409,
         )
+    denied = stepup_denied(request, "This permanently deletes a restore point.")
+    if denied is not None:
+        return denied
+    if image.status == ImageStatus.VERIFIED:
+        # a verified point waits; the tick deletes it unless someone cancels
+        hours = get_core_settings().imaging_delete_delay_hours
+        image.delete_after = timezone.now() + timedelta(hours=hours)
+        image.delete_requested_by = request.user.username[:255]
+        image.delete_reason = reason
+        image.save(
+            update_fields=["delete_after", "delete_requested_by", "delete_reason"]
+        )
+        audit(
+            agent,
+            request.user.username,
+            f"Client image {image.id} deletion requested for "
+            f"{image.delete_after:%Y-%m-%d %H:%M} UTC."
+            + (f" Reason: {reason}" if reason else ""),
+            AuditActionType.DELETE,
+        )
+        from .tasks import _notice
+
+        # one notice per request, sent once the row lock is gone
+        key = f"backup:delete:{image.id}:{image.delete_after.isoformat()}"
+        title = f"Backup point of {agent.hostname} will be deleted"
+        body = (
+            f"{request.user.username} requested the deletion of point {image.id}. "
+            f"It is deleted at {image.delete_after:%Y-%m-%d %H:%M} UTC unless "
+            "a user cancels it before."
+        )
+        transaction.on_commit(lambda: _notice(key, "warning", title, body), robust=True)
+        return Response(PointSerializer(image).data, status=202)
     try:
         remove_image_file(image)
     except OSError as error:
@@ -1546,6 +1654,102 @@ def delete_image(request, agent_id, image_id):
     audit(agent, request.user.username, f"Client image {image_id} deleted.")
     usage_later(agent.pk)
     return Response(status=204)
+
+
+@api_view(["POST"])
+@transaction.atomic
+def cancel_delete(request, agent_id, image_id):
+    agent = _agent(request.user, agent_id, MANAGE)
+    image = _lock_image(get_object_or_404(Image, agent=agent, pk=image_id))
+    if not image.delete_after:
+        return _refusal("This point is not waiting for its deletion.", "NOT_PENDING")
+    _clear_delete(image, request.user.username)
+    return Response(PointSerializer(image).data)
+
+
+def _clear_delete(image, username):
+    image.delete_after = None
+    image.delete_requested_by = image.delete_reason = ""
+    image.save(update_fields=["delete_after", "delete_requested_by", "delete_reason"])
+    audit(image.agent, username, f"Client image {image.id} deletion cancelled.")
+
+
+@api_view(["POST"])
+@transaction.atomic
+def acknowledge(request, agent_id, image_id):
+    agent = _agent(request.user, agent_id, MANAGE)
+    image = _lock_image(get_object_or_404(Image, agent=agent, pk=image_id))
+    if not image.suspicious_at or image.acknowledged_at:
+        return _refusal(
+            "This point has no unacknowledged abnormal change.", "NOT_SUSPICIOUS"
+        )
+    if denied := stepup_denied(
+        request, "Retention of this device then deletes points again."
+    ):
+        return denied
+    image.acknowledged_at = timezone.now()
+    image.acknowledged_by = request.user.username[:255]
+    image.save(update_fields=["acknowledged_at", "acknowledged_by"])
+    audit(
+        agent,
+        request.user.username,
+        f"Abnormal change of client image {image.id} acknowledged.",
+    )
+    if not Image.objects.filter(
+        agent=agent, suspicious_at__isnull=False, acknowledged_at__isnull=True
+    ).exists():
+        _, state = backup_rows(agent, lock=True)
+        clear_alert(state, "suspicious")
+        state.save(update_fields=["alerts", "updated_at"])
+    return Response(PointSerializer(image).data)
+
+
+@api_view(["GET", "PUT"])
+@transaction.atomic
+def protection(request):
+    """The deletion delay of verified points (contract 4.1)."""
+    if request.method == "GET":
+        if not (
+            _has_perm(request, "can_view_core_settings")
+            or has_flag(request.user, MANAGE)
+        ):
+            raise PermissionDenied()
+        return Response(
+            {"delete_delay_hours": get_core_settings().imaging_delete_delay_hours}
+        )
+    if not _has_perm(request, "can_edit_core_settings"):
+        raise PermissionDenied()
+    if denied := stepup_denied(request, "The deletion delay protects backup points."):
+        return denied
+    body = request.data if isinstance(request.data, dict) else {}
+    field = serializers.IntegerField(min_value=DELAY_HOURS[0], max_value=DELAY_HOURS[1])
+    try:
+        hours = field.run_validation(body.get("delete_delay_hours", serializers.empty))
+    except ValidationError as error:
+        raise ValidationError({"delete_delay_hours": error.detail}) from None
+    core = CoreSettings.objects.select_for_update().get()
+    before = core.imaging_delete_delay_hours
+    core.imaging_delete_delay_hours = hours
+    core.save(update_fields=["imaging_delete_delay_hours"])
+    # after the commit, so no reader caches the old row again
+    transaction.on_commit(lambda: cache.delete(CORESETTINGS_CACHE_KEY), robust=True)
+    audit(
+        None,
+        request.user.username,
+        f"Backup point deletion delay changed from {before} to {hours} hours.",
+    )
+    return Response({"delete_delay_hours": hours})
+
+
+@api_view(["GET"])
+def scrub_status(request):
+    if not (
+        _has_perm(request, "can_view_core_settings") or has_flag(request.user, MANAGE)
+    ):
+        raise PermissionDenied()
+    from .integrity import status
+
+    return _no_cache(Response(status()))
 
 
 def _policy_authorized(grant, image):
@@ -1701,6 +1905,8 @@ def _operate(request, grant, image, operation):
             return blocks.part_list(request, image)
         return _problem("This operation is unavailable for this transfer.", 409)
     if grant.direction == CAPTURE:
+        if operation == "ingest":
+            return blocks.ingest(request, grant, image)
         if image.native:
             return blocks.capture(request, image, operation)
         if operation == "complete" and request.method == "POST":

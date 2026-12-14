@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
 import hashlib
+import json
+import logging
 import secrets
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address, ip_network
@@ -9,7 +11,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import BigIntegerField, Sum
 from django.db.models.expressions import RawSQL
 from django.db.models.functions import Cast
@@ -33,6 +35,8 @@ from .models import (
     ImageBlock,
     ImagePart,
     ImageStatus,
+    ImagingEvent,
+    ImagingEventPending,
     NativeInventory,
     Pairing,
     Profile,
@@ -40,6 +44,7 @@ from .models import (
     Trigger,
 )
 
+logger = logging.getLogger(__name__)
 CHANGED_PATH = "Waiting for the configured internal imaging ingress."
 VOLUME_KEYS = {"id", "mount", "kind", "size"}
 BAD_REPORT = (
@@ -592,7 +597,7 @@ def queue_capture(profile, username, operator=None, trigger=Trigger.MANUAL):
 
 
 def audit(agent, username, message, action=AuditActionType.MODIFY):
-    AuditLog.objects.create(
+    row = AuditLog.objects.create(
         object_type=AuditObjType.AGENT,
         action=action,
         message=message,
@@ -600,6 +605,158 @@ def audit(agent, username, message, action=AuditActionType.MODIFY):
         agent=agent.hostname if agent else "",
         agent_id=agent.agent_id if agent else "",
     )
+    chain_event(
+        username,
+        action,
+        {
+            "agent_id": agent.agent_id if agent else "",
+            "hostname": agent.hostname if agent else "",
+            "message": message,
+        },
+        row.pk,
+    )
+
+
+# pg_advisory_xact_lock(bigint) key of the one event chain writer ("ulrmmev1")
+EVENT_LOCK = 0x756C726D6D657631
+GENESIS = "0" * 64
+# events moved into the chain by one append
+APPEND_BATCH = 500
+# a pending event older than this lost its append
+PENDING_GRACE = timedelta(minutes=10)
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def event_hash(seq, at, actor, kind, data, prev):
+    fields = [seq, at.isoformat(), actor, kind, data, prev]
+    return hashlib.sha256(_canonical(fields).encode()).hexdigest()
+
+
+def chain_event(actor, kind, data, audit_id):
+    """Queues one imaging audit event in the transaction of its audit row and
+    appends it to the hash chain once that commits, in a transaction of its
+    own: the advisory lock that serialises the writers is then never held
+    while other rows are locked. `audit_id` is the AuditLog row it mirrors."""
+    ImagingEventPending.objects.create(
+        at=timezone.now(),
+        actor=str(actor)[:255],
+        kind=str(kind)[:32],
+        data=_canonical({**data, "audit_id": audit_id}),
+    )
+    transaction.on_commit(append_events, robust=True)
+
+
+def append_events():
+    """Moves the committed pending events into the chain, oldest first;
+    returns how many. A failure is logged and the events wait for the next."""
+    try:
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_xact_lock(%s)", [EVENT_LOCK])
+            pending = list(ImagingEventPending.objects.order_by("pk")[:APPEND_BATCH])
+            if not pending:
+                return 0
+            last = (
+                ImagingEvent.objects.order_by("-seq").values_list("seq", "hash").first()
+            )
+            seq, prev = last or (0, GENESIS)
+            rows = []
+            for event in pending:
+                seq += 1
+                digest = event_hash(
+                    seq, event.at, event.actor, event.kind, event.data, prev
+                )
+                rows.append(
+                    ImagingEvent(
+                        seq=seq,
+                        at=event.at,
+                        actor=event.actor,
+                        kind=event.kind,
+                        data=event.data,
+                        prev=prev,
+                        hash=digest,
+                    )
+                )
+                prev = digest
+            ImagingEvent.objects.bulk_create(rows)
+            ImagingEventPending.objects.filter(pk__in=[e.pk for e in pending]).delete()
+        return len(pending)
+    except Exception:
+        logger.exception(
+            "Imaging event chain append failed; the events wait for the next append"
+        )
+        return 0
+
+
+def chain_breaks(rows):
+    """The sequence numbers where a chain of ImagingEvent rows breaks, in order."""
+    breaks, expected, prev = [], 1, GENESIS
+    for row in rows:
+        if (
+            row.seq != expected
+            or row.prev != prev
+            or row.hash
+            != event_hash(row.seq, row.at, row.actor, row.kind, row.data, row.prev)
+        ):
+            breaks.append(row.seq)
+        expected, prev = row.seq + 1, row.hash
+    return breaks
+
+
+def _audit_id(data):
+    try:
+        value = json.loads(data).get("audit_id")
+    except (ValueError, AttributeError):
+        return None
+    return value if type(value) is int else None
+
+
+def chain_report(now=None):
+    """The chain against the audit log: breaks, imaging audit rows whose event
+    never reached the chain, chain rows whose audit row is gone although the
+    audit log keeps rows of that age, and the head (seq, hash)."""
+    from core.models import CoreSettings
+
+    now = now or timezone.now()
+    days = CoreSettings.objects.values_list("audit_log_prune_days", flat=True).first()
+    # a day of slack: the prune runs once a day
+    kept_from = now - timedelta(days=days - 1) if days and days > 0 else None
+    rows = ImagingEvent.objects.order_by("seq")
+    breaks = chain_breaks(rows.iterator(chunk_size=2000))
+    gone, page = [], []
+
+    def check(page):
+        ids = {a for _, a in page}
+        found = set(AuditLog.objects.filter(pk__in=ids).values_list("pk", flat=True))
+        return [seq for seq, a in page if a not in found]
+
+    for seq, at, data in rows.values_list("seq", "at", "data").iterator(
+        chunk_size=2000
+    ):
+        audit_id = _audit_id(data)
+        if audit_id is not None and (kept_from is None or at >= kept_from):
+            page.append((seq, audit_id))
+        if len(page) >= 1000:
+            gone += check(page)
+            page = []
+    gone += check(page) if page else []
+    unchained = [
+        _audit_id(data)
+        for data in ImagingEventPending.objects.filter(at__lt=now - PENDING_GRACE)
+        .order_by("pk")
+        .values_list("data", flat=True)
+    ]
+    head = rows.reverse().values_list("seq", "hash").first() or (0, GENESIS)
+    return {
+        "events": rows.count(),
+        "breaks": breaks,
+        "unchained": unchained,
+        "gone": gone,
+        "head": head,
+    }
 
 
 def set_status(image, status, reason):

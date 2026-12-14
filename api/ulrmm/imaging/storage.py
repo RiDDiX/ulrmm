@@ -11,7 +11,7 @@ import secrets
 import shlex
 import stat
 import time
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from re import compile
 from zlib import error as ZlibError
@@ -22,6 +22,7 @@ CHUNK_SIZE = 4 * 1024**2
 LOCAL_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs"}
 UNCONFIRMED_STORAGE = "Waiting for a confirmed local disk on the imaging server."
 NO_SPACE = "Waiting for free space on the imaging server."
+QUOTA_FULL = "Waiting for a higher backup quota of this device or its target."
 # a usable store holds this file with the store id, so a moved or remounted
 # copy is recognised and an unmounted disk is not taken for the store
 MARKER = ".ulrmm-images"
@@ -380,11 +381,15 @@ def _encodable(path):
 
 
 def _holds(path, relative, size, exact):
-    with suppress(OSError):
-        info = os.lstat(os.path.join(path, relative))
-        return stat.S_ISREG(info.st_mode) and (
-            info.st_size == size if exact else info.st_size >= size
-        )
+    folder, slash, name = relative.rpartition("/")
+    # a block file lies in its fan-out folders or, stored before them, flat;
+    # without a folder the fan-out stays relative to path
+    for candidate in (folder + slash + fanned(name), relative):
+        with suppress(OSError):
+            info = os.lstat(os.path.join(path, candidate))
+            return stat.S_ISREG(info.st_mode) and (
+                info.st_size == size if exact else info.st_size >= size
+            )
     return False
 
 
@@ -554,30 +559,81 @@ def _private(fd):
         raise OSError("Imaging storage must be private to the backend service user")
 
 
+def fanned(name):
+    """<aa>/<bb>/<name>, the place of a block file below its destination folder.
+
+    The two folder names are two hex digits each, so they never equal a block
+    or image file name (a full uuid) or the marker, which lies in the root."""
+    return f"{name[:2]}/{name[2:4]}/{name}"
+
+
+def _is_block(row):
+    from .models import ImageBlock
+
+    return isinstance(row, ImageBlock)
+
+
+def _fan_folder(folder, name, create):
+    """The open <aa>/<bb> folder of a block file; made 0700 on demand, each new
+    folder fsynced with its parent."""
+    fd = folder
+    try:
+        for part in fanned(name).split("/")[:2]:
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(part, mode=0o700, dir_fd=fd)
+                    os.fsync(fd)
+            sub = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            if fd != folder:
+                os.close(fd)
+            fd = sub
+            _private(fd)
+    except BaseException:
+        if fd != folder:
+            os.close(fd)
+        raise
+    return fd
+
+
 @contextmanager
 def image_file(image, *, write=False, incoming=0):
     with directory(
         image.destination, create=write, internal=image.network_mode == "internal"
-    ) as folder:
-        # shortcut: one flat folder per destination; ext4 without large_dir caps
-        # it near 10-20 million blocks, fan out when a destination nears 20 TB.
+    ) as folder, ExitStack() as stack:
         name = str(image.id)
         flags = os.O_NOFOLLOW | os.O_NONBLOCK
         if write:
             # Keep a reserve so a full volume does not take the server down with it.
             if free_bytes(folder) - incoming < settings.ULRMM_IMAGING_RESERVE_BYTES:
                 raise OSError(errno.ENOSPC, NO_SPACE)
+        parent = folder
+        if _is_block(image):
+            # new block files go to the fan-out folders; reads, the presence
+            # check and verification also find the flat ones stored before
+            try:
+                parent = _fan_folder(folder, name, write)
+            except FileNotFoundError:
+                if write:
+                    raise
+            else:
+                stack.callback(os.close, parent)
+        if write:
             try:
                 fd = os.open(
                     name,
                     flags | os.O_RDWR | os.O_CREAT | os.O_EXCL,
                     0o600,
-                    dir_fd=folder,
+                    dir_fd=parent,
                 )
             except FileExistsError:
-                fd = os.open(name, flags | os.O_RDWR, dir_fd=folder)
+                fd = os.open(name, flags | os.O_RDWR, dir_fd=parent)
         else:
-            fd = os.open(name, flags | os.O_RDONLY, dir_fd=folder)
+            try:
+                fd = os.open(name, flags | os.O_RDONLY, dir_fd=parent)
+            except FileNotFoundError:
+                if parent == folder:
+                    raise
+                fd = os.open(name, flags | os.O_RDONLY, dir_fd=folder)
         with os.fdopen(fd, "r+b" if write else "rb") as output:
             _private(fd)
             if image.network_mode == "internal":
@@ -598,15 +654,26 @@ def image_file(image, *, write=False, incoming=0):
                     errno.EIO, "Stored imaging data cannot be read"
                 ) from error
             if write:
-                os.fsync(folder)
+                os.fsync(parent)
 
 
 def remove_image_file(image):
+    name = str(image.id)
     try:
         with directory(
             image.destination, internal=image.network_mode == "internal"
         ) as folder:
-            os.unlink(str(image.id), dir_fd=folder)
+            if _is_block(image):
+                with suppress(FileNotFoundError):
+                    parent = _fan_folder(folder, name, False)
+                    try:
+                        os.unlink(name, dir_fd=parent)
+                        return
+                    except FileNotFoundError:
+                        pass
+                    finally:
+                        os.close(parent)
+            os.unlink(name, dir_fd=folder)
     except FileNotFoundError:
         pass
 

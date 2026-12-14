@@ -30,6 +30,7 @@ from .models import (
     PolicyChangeHold,
     StorageTarget,
 )
+from .retention import shortens
 
 logger = logging.getLogger(__name__)
 VER_KEY = "imaging:polver"
@@ -53,6 +54,8 @@ DEFAULTS = {
     "timezone": "",
     "keep_last": 0,
     "gfs": {"hourly": 0, "daily": 0, "weekly": 0, "monthly": 0, "yearly": 0},
+    # days a verified point stays locked against retention and deletion
+    "hold_days": 7,
     "quota_bytes": 0,
     "volumes": [],
     "auto_setup": "safe",
@@ -522,6 +525,8 @@ def _hold(agent, profile, state, current, cause, author, tab, groups, files):
             author = refused[0] if refused else None
     else:
         editors_ok = author is not None and may(author)
+    # less retention never applies by itself, whoever causes it (contract 4.1)
+    editors_ok = editors_ok and not shortens(held, proposed)
     # while a change is held nothing applies by itself, whoever causes the next event
     if hold is None:
         if held_hash == proposed_hash or editors_ok:
@@ -716,6 +721,15 @@ def _hold_view(agent, profile, state, tab, files):
             if held[k] != proposed[k]
         ],
     }
+
+
+def hold_shortens(agent, hold):
+    """Whether confirming a held change lets retention keep less."""
+    profile, state = rows(agent)
+    tab, files = table(), _files(agent)
+    held = values(compute(profile, state.memberships, tab, files)[0], agent)
+    proposed = values(compute(profile, hold.proposed_memberships, tab, files)[0], agent)
+    return shortens(held, proposed)
 
 
 def live_hash(agent, profile, hold, tab):
