@@ -508,6 +508,37 @@ class TestTexts(Base):
         body = conf.split("location ^~ /imaging/transfers/ {\n", 1)[1].split("    }")[0]
         self.assertIn("client_body_buffer_size 4m;", body)
         self.assertNotIn("uwsgi_request_buffering", conf)
+        # a verification read or a slow seal answer past 60 s is no 504
+        self.assertIn("uwsgi_read_timeout 300s;", body)
+
+    def test_imaging_ingest_streams_to_nats_api(self):
+        conf = self.render(
+            "rmm_nginx_conf api.example.com rmm.example.com /c/cert.pem /c/key.pem"
+        )
+        body = conf.split("location ^~ /imaging/ingest/ {\n", 1)[1].split("    }")[0]
+        for line in (
+            "client_max_body_size 4m;",
+            "proxy_request_buffering off;",
+            "proxy_http_version 1.1;",
+            "proxy_set_header Host $host;",
+            "proxy_set_header X-Forwarded-Proto $scheme;",
+            "proxy_read_timeout 120s;",
+            "proxy_send_timeout 120s;",
+            "proxy_pass http://unix:/rmm/api/ulrmm/ingest.sock:;",
+        ):
+            self.assertIn(f"        {line}\n", body)
+        # nginx reaches the socket through the group, as it reaches ulrmm.sock
+        for unit in ("rmm", "nats-api"):
+            self.assertIn("Group=www-data\n", self.render(f"unit_text {unit}"), unit)
+
+    def test_docker_sites_name_services_not_sockets(self):
+        entry = (DOCKER / "nginx" / "entrypoint.sh").read_text()
+        render = re.search(r"^render\(\) \{\n.*?^\}\n", entry, re.S | re.M).group(0)
+        conf = self.render(
+            render + "render rmm_nginx_conf api.example.com rmm.example.com /c/cert.pem /c/key.pem"
+        )
+        self.assertNotIn("unix:", conf)
+        self.assertIn("proxy_pass http://natsapi:9236;", conf)
 
     def test_logrotate_takes_the_django_debug_logs(self):
         text = self.render("logrotate_text")
@@ -795,7 +826,7 @@ class TestIpMode(Base):
         r = self.lib(sites)
         self.assertEqual(
             hashlib.sha256(r.stdout.encode()).hexdigest(),
-            "939ea649e4a63ea349c9433ea5dde51be04e5ad2bdd6a73857515673bc66517a",
+            "00d3e0181647ef6c0ed07f00f33924dac93be0a3b27000cedde188cd408faebd",
         )
         jq = re.search(r"^jq -n --arg mesh .*?^}'", INSTALL.read_text(), re.S | re.M)
         r = self.bash(

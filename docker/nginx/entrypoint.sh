@@ -44,6 +44,7 @@ render() {
   "$@" | sed \
     -e 's#unix:////rmm/api/ulrmm/ulrmm.sock#api:8000#' \
     -e 's#http://unix:/rmm/daphne.sock#http://ws:8001#' \
+    -e 's#http://unix:/rmm/api/ulrmm/ingest.sock:#http://natsapi:9236#' \
     -e 's#127\.0\.0\.1:9235#nats:9235#' \
     -e 's#127\.0\.0\.1:4430#mesh:4430#' \
     -e 's#/rmm/api/ulrmm/ulrmm/private/log/#/var/log/nginx/#'

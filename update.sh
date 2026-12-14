@@ -806,10 +806,10 @@ EOF
   sudo mkdir -p "$AGENT_ROOT"
   sudo chown "${USER}:$(id -gn)" "$AGENT_ROOT"
   if [ "$RELEASE" = true ]; then
-    tar -C "$RELEASE_TREE" -cf "${natsapi_dir}/src.tar" main.go go.mod go.sum natsapi VERSION \
+    tar -C "$RELEASE_TREE" -cf "${natsapi_dir}/src.tar" main.go go.mod go.sum natsapi ingest VERSION \
       riddix/scripts/go_toolchain.sh riddix/scripts/build_natsapi.sh
   else
-    git -C /rmm archive -o "${natsapi_dir}/src.tar" "$TARGET_COMMIT" main.go go.mod go.sum natsapi VERSION \
+    git -C /rmm archive -o "${natsapi_dir}/src.tar" "$TARGET_COMMIT" main.go go.mod go.sum natsapi ingest VERSION \
       riddix/scripts/go_toolchain.sh riddix/scripts/build_natsapi.sh
   fi &&
     tar -xf "${natsapi_dir}/src.tar" -C "$natsapi_dir" &&

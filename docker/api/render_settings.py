@@ -102,6 +102,10 @@ def entries() -> list[tuple[str, str]]:
         ("ULRMM_AGENT_PUBIP_URL", s(f"https://{api}/pubip")),
         # IMAGING_VOLUME in .env picks what compose mounts there
         ("ULRMM_IMAGING_ROOT", s("/rmmimages")),
+        # nats-api takes the backup blocks on the compose network
+        ("ULRMM_IMAGING_INGEST_LISTEN", s("0.0.0.0:9236")),
+        # where Django checks that listener; 0.0.0.0 is the api container itself
+        ("ULRMM_IMAGING_INGEST_PROBE", s("natsapi:9236")),
         ("ULRMM_DOCKER", "True"),
         ("CERT_FILE", s("/certs/fullchain.pem")),
         ("KEY_FILE", s("/certs/privkey.pem")),

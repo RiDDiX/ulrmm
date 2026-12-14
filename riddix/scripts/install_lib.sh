@@ -556,7 +556,8 @@ unit_text() {
       'ExecReload=/usr/bin/kill -s HUP $MAINPID' 'ExecStop=/usr/bin/kill -s SIGINT $MAINPID'
     ;;
   nats-api)
-    _service_unit "Nats Api v1" "nats.service $db" 5s "$USER" Type=simple ExecStart=/usr/local/bin/nats-api
+    # group www-data like rmm: nginx reaches ingest.sock (mode 0660) as it reaches ulrmm.sock
+    _service_unit "Nats Api v1" "nats.service $db" 5s www-data Type=simple ExecStart=/usr/local/bin/nats-api
     ;;
   celery)
     _service_unit "Celery Service V2" "network.target redis-server.service $db" 10s "$USER" Type=forking \
@@ -859,6 +860,20 @@ $(nginx_uwsgi_api)
         client_max_body_size 4m;
         client_body_buffer_size 4m;
 $(nginx_uwsgi_api)
+        uwsgi_read_timeout 300s;
+    }
+
+    # Native backup blocks go straight to nats-api, which checks the ingest
+    # token Django signed and reads at most one block per request.
+    location ^~ /imaging/ingest/ {
+        client_max_body_size 4m;
+        proxy_request_buffering off;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_pass http://unix:/rmm/api/ulrmm/ingest.sock:;
     }
 
     # anonymous requests: logins, the monitoring status, agent token and

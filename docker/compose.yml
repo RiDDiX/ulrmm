@@ -98,6 +98,8 @@ services:
     command: ["/usr/local/bin/nats-api", "-config", "/conf/nats-api.conf"]
     volumes:
       - conf:/conf:ro
+      # native backup blocks, nginx sends /imaging/ingest/ to port 9236
+      - ${IMAGING_VOLUME:-images}:/rmmimages
     depends_on:
       init:
         condition: service_completed_successfully
@@ -285,6 +287,8 @@ services:
       mesh:
         condition: service_started
       nats:
+        condition: service_started
+      natsapi:
         condition: service_started
 
 # ULRMM_WEB_TOKEN from .env, read by the nginx build when the dashboard repo
