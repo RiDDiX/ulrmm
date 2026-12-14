@@ -4,10 +4,14 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
+	"os/signal"
 	"runtime/debug"
+	"syscall"
 
+	"git.riddix.de/RiDDiX/ulrmm/ingest"
 	"git.riddix.de/RiDDiX/ulrmm/natsapi"
 	"github.com/sirupsen/logrus"
 )
@@ -34,7 +38,19 @@ func main() {
 
 	setupLogging(logLevel)
 
+	// the block upload stops with the check-ins; its failure never stops them
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := ingest.Serve(ctx, log, *cfg); err != nil {
+			log.Errorln("ingest:", err)
+		}
+	}()
+
 	api.Svc(log, *cfg)
+	stop()
+	<-done
 }
 
 func setupLogging(level *string) {

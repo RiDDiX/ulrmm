@@ -4,7 +4,7 @@
 
 # nats-api for this host, pinned Go. Install user, no sudo.
 # Does not copy the binary to /usr/local/bin.
-# <src-tree>: checkout or git archive with main.go, go.mod, go.sum, natsapi/, VERSION.
+# <src-tree>: checkout or git archive with main.go, go.mod, go.sum, natsapi/, ingest/, VERSION.
 #
 #   build_natsapi.sh <src-tree> <out-file>
 set -euo pipefail
