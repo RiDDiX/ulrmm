@@ -4,6 +4,7 @@
 import asyncio
 import uuid
 
+from django.conf import settings
 from django.core.cache import cache
 from django.db import IntegrityError, transaction
 from django.shortcuts import get_object_or_404
@@ -23,7 +24,7 @@ from ulrmm.constants import (
     AgentPlat,
     AuditObjType,
 )
-from ulrmm.helpers import notify_error
+from ulrmm.helpers import agent_ver, notify_error
 from ulrmm.middleware import get_debug_info
 from winupdate.posix import (
     REMOVABLE_SOURCES,
@@ -232,7 +233,9 @@ class GetSoftware(APIView):
 
 class _WindowsUninstall(serializers.Serializer):
     name = serializers.CharField(max_length=255, trim_whitespace=False)
-    command = serializers.CharField(max_length=8192, trim_whitespace=False)
+    command = serializers.CharField(
+        max_length=InstalledSoftware.MAX_UNINSTALL_COMMAND, trim_whitespace=False
+    )
     timeout = serializers.IntegerField(min_value=1, max_value=86400)
     run_as_user = serializers.BooleanField()
 
@@ -312,6 +315,11 @@ class UninstallSoftware(APIView):
             return notify_error(
                 "The UniversalLocal RMM Agent cannot be uninstalled from here."
             )
+        if agent_ver(agent.version) < agent_ver(settings.UNINSTALL_MIN_AGENT):
+            return notify_error(
+                f"Uninstalling software needs agent {settings.UNINSTALL_MIN_AGENT} "
+                f"or newer on {agent.hostname}, update the agent first."
+            )
 
         user = request.user.username
         hist = AgentHistory(
@@ -321,13 +329,20 @@ class UninstallSoftware(APIView):
         hist.save()
         dbg = {"ip": request._client_ip}
         AuditLog.audit_raw_command(
-            username=user, agent=agent, cmd=uninstall_cmd, shell="cmd", debug_info=dbg
+            username=user,
+            agent=agent,
+            cmd=uninstall_cmd,
+            shell="uninstall",
+            debug_info=dbg,
         )
         nats_data = dict(func="rawcmd", id=hist.pk, timeout=data["timeout"])
-        nats_data["payload"] = {"command": uninstall_cmd, "shell": "cmd"}
+        nats_data["payload"] = {"command": uninstall_cmd, "shell": "uninstall"}
         nats_data["run_as_user"] = data["run_as_user"]
         asyncio.run(agent.nats_cmd(nats_data, wait=False))
-        return Response(f"{name} will now be uninstalled on {agent.hostname}.")
+        return Response(
+            f"Uninstall requested for {name} on {agent.hostname}. "
+            "Check History for the command output."
+        )
 
 
 class Drivers(APIView):

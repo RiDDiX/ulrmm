@@ -5853,7 +5853,7 @@
     "logs_auditlog(username,action,object_type,agent_id,message,before_value,after_value) where id=(select max(id) from logs_auditlog)"
    ]
   },
-  "setup": "from ulrmm.agent_ident import agent_ident\nfrom agents.models import Agent\nAgent.objects.filter(pk__in=[1, 8]).update(agent_ident=agent_ident()['identSvcName'])\nprint('ident set')",
+  "setup": "from ulrmm.agent_ident import agent_ident\nfrom agents.models import Agent\nAgent.objects.filter(pk__in=[1, 8]).update(agent_ident=agent_ident()['identSvcName'])\nfrom django.conf import settings\nAgent.objects.filter(pk=1).update(version=settings.UNINSTALL_MIN_AGENT)\nprint('ident set')",
   "timeout": 60
  },
  {

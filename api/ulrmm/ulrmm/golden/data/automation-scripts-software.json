@@ -1597,10 +1597,10 @@
  },
  "automation-scripts-software-350": {
   "status": 200,
-  "body_masked": "\"7-Zip 19.00 (x64) will now be uninstalled on NW-DC01.\"",
+  "body_masked": "\"Uninstall requested for 7-Zip 19.00 (x64) on NW-DC01. Check History for the command output.\"",
   "db_masked": {
    "agents_agenthistory(agent_id,type,command,username) where id=(select max(id) from agents_agenthistory)": "[\n {\n  \"agent_id\": 1,\n  \"command\": \"\\\"C:\\\\Program Files\\\\7-Zip\\\\Uninstall.exe\\\" /S\",\n  \"type\": \"cmd_run\",\n  \"username\": \"admin\"\n }\n]",
-   "logs_auditlog(username,action,object_type,agent_id,message,before_value,after_value) where id=(select max(id) from logs_auditlog)": "[\n {\n  \"action\": \"execute_command\",\n  \"after_value\": \"\\\"C:\\\\Program Files\\\\7-Zip\\\\Uninstall.exe\\\" /S\",\n  \"agent_id\": \"demo00xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",\n  \"before_value\": null,\n  \"message\": \"admin issued cmd command on NW-DC01.\",\n  \"object_type\": \"agent\",\n  \"username\": \"admin\"\n }\n]"
+   "logs_auditlog(username,action,object_type,agent_id,message,before_value,after_value) where id=(select max(id) from logs_auditlog)": "[\n {\n  \"action\": \"execute_command\",\n  \"after_value\": \"\\\"C:\\\\Program Files\\\\7-Zip\\\\Uninstall.exe\\\" /S\",\n  \"agent_id\": \"demo00xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",\n  \"before_value\": null,\n  \"message\": \"admin issued uninstall command on NW-DC01.\",\n  \"object_type\": \"agent\",\n  \"username\": \"admin\"\n }\n]"
   }
  },
  "automation-scripts-software-351": {

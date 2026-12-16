@@ -946,6 +946,15 @@ class SupersededWinUpdate(AgentTokenView):
         return Response("ok")
 
 
+def _software_value(key, value):
+    if not isinstance(value, str):
+        return value
+    if key in ("uninstall", "quiet_uninstall"):
+        # A clipped command can still run, with different arguments.
+        return value if len(value) <= InstalledSoftware.MAX_UNINSTALL_COMMAND else ""
+    return value[:MAX_SOFTWARE_TEXT]
+
+
 class Software(AgentTokenView):
     def post(self, request):
         software = _data(request).get("software")
@@ -956,12 +965,7 @@ class Software(AgentTokenView):
         ):
             return notify_error("software must be a list")
         software = [
-            {
-                str(key)[:100]: (
-                    value[:MAX_SOFTWARE_TEXT] if isinstance(value, str) else value
-                )
-                for key, value in item.items()
-            }
+            {str(key)[:100]: _software_value(key, value) for key, value in item.items()}
             for item in software
         ]
 

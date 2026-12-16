@@ -18,6 +18,8 @@ class ChocoSoftware(models.Model):
 
 
 class InstalledSoftware(models.Model):
+    MAX_UNINSTALL_COMMAND = 8192
+
     objects = PermissionQuerySet.as_manager()
 
     id = models.BigAutoField(primary_key=True)

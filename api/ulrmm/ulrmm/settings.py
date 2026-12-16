@@ -68,6 +68,9 @@ KEEPAWAKE_AC_MIN_AGENT = "2.03.11.2026"
 # first agent that installs approved SDIO pack drivers
 SDIO_MIN_AGENT = "5.20.10.2026"
 
+# first agent that splits registry uninstall commands itself instead of cmd
+UNINSTALL_MIN_AGENT = "2.16.12.2026"
+
 # first agent that checks in on <agent_id>.checkin, verifies signed updates
 # and pins the server certificates; older ones keep publishing on <agent_id>
 SEC_R1_MIN_AGENT = "2.25.10.2026"
