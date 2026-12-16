@@ -1,0 +1,427 @@
+# SPDX-FileCopyrightText: 2026 RiDDiX / Maximilian Hammerschmid
+# SPDX-License-Identifier: FSL-1.1-ALv2
+
+"""Asynchronous recovery artifacts, isolated from the immutable CAS."""
+
+import contextlib
+import fcntl
+import grp
+import logging
+import os
+import posixpath
+import stat
+import re
+import subprocess
+import tarfile
+import uuid
+from datetime import timedelta
+from pathlib import Path
+
+from celery import shared_task
+from django.conf import settings
+from django.db import transaction
+from django.db.models import Q
+from django.utils import timezone
+
+from . import blocks, browse, recovery_vm, unlock, vault
+from .models import Image, ImageStatus, RecoveryJob
+from .service import audit
+from .storage import free_bytes, verify
+
+# nginx_conf_text in riddix/scripts/install_lib.sh runs the nginx workers as www-data
+WEB_GROUP = "www-data"
+UUID = re.compile("[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+# Jobs that write a plaintext file; one runs at a time across all workers.
+BUILDS = ("export", "files", "push")
+BUILDING = {"stage": "building"}
+KEEP = {"export": ("ready",), "files": ("ready",), "push": ("queued", "running")}
+NO_SPACE = "The recovery folder reached the imaging free-space reserve. Select fewer files or free space."
+DEAD = "The recovery worker stopped before the file was complete. Start a new job."
+
+
+def web_gid():
+    try:
+        return grp.getgrnam(WEB_GROUP).gr_gid
+    except KeyError:
+        return None
+
+
+def directory():
+    root = Path(settings.ISO_DIR).parent / "recovery"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = root.lstat()
+    browse.require(
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and not info.st_mode & 0o022
+    )
+    gid = web_gid()
+    if gid is not None and info.st_gid != gid:
+        # Only a member of the nginx group (uWSGI) can hand the folder over.
+        with contextlib.suppress(PermissionError):
+            os.chown(root, -1, gid, follow_symlinks=False)
+            info = root.lstat()
+    mode = 0o710 if info.st_gid == gid else 0o700
+    if stat.S_IMODE(info.st_mode) != mode:
+        root.chmod(mode)
+    return root
+
+
+def artifact(job):
+    return directory() / f"{job.id}.export"
+
+
+def published(job):
+    """The finished file of a job, open. nginx reads it through the group:
+    0640 with the nginx group in a 0710 folder, nobody else."""
+    directory()
+    file = os.fdopen(
+        os.open(
+            artifact(job), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        ),
+        "rb",
+    )
+    try:
+        info = os.fstat(file.fileno())
+        browse.require(
+            stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1
+            and info.st_uid == os.geteuid()
+            and not stat.S_IMODE(info.st_mode) & 0o137
+        )
+        if not settings.DEBUG:
+            gid = web_gid()
+            browse.require(gid is not None, "The nginx group www-data is missing.")
+            try:
+                if info.st_gid != gid:
+                    os.fchown(file.fileno(), -1, gid)
+                os.fchmod(file.fileno(), 0o640)
+            except PermissionError:
+                raise browse.Invalid(
+                    "The API service is not in the nginx group www-data."
+                ) from None
+        return file
+    except BaseException:
+        file.close()
+        raise
+
+
+def lifetime(operation):
+    if operation not in ("export", "files"):
+        return timedelta(days=1)
+    seconds = getattr(settings, "RECOVERY_EXPORT_TTL_SECONDS", 86400)
+    browse.require(
+        type(seconds) is int and 1 <= seconds <= 31536000,
+        "Invalid recovery export lifetime.",
+    )
+    return timedelta(seconds=seconds)
+
+
+def remove_export(job, actor):
+    artifact(job).unlink(missing_ok=True)
+    job.status, job.result = "expired", {}
+    job.expires_at = min(job.expires_at, timezone.now())
+    job.save(update_fields=["status", "result", "expires_at"])
+    audit(
+        job.image.agent,
+        actor,
+        f"Recovery {job.operation} {job.pk} removed for image {job.image_id}.",
+    )
+
+
+@contextlib.contextmanager
+def exclusive():
+    """True while this process holds the build lock. The kernel releases it
+    when the worker dies."""
+    fd = os.open(
+        directory() / "builds.lock",
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+    )
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = True
+        except BlockingIOError:
+            held = False
+        yield held
+    finally:
+        os.close(fd)
+
+
+def working():
+    return Q(operation__in=("export", "files"), status="running") | Q(
+        operation="push", status="preparing", result=BUILDING
+    )
+
+
+def waiting():
+    return Q(operation__in=("export", "files"), status="queued") | Q(
+        operation="push", status="preparing", result={}
+    )
+
+
+def dispatch():
+    pk = (
+        RecoveryJob.objects.filter(waiting(), expires_at__gt=timezone.now())
+        .order_by("created_at")
+        .values_list("pk", flat=True)
+        .first()
+    )
+    if pk:
+        run_recovery.delay(str(pk))
+
+
+def scrub(point):
+    try:
+        return check_parts(point)
+    finally:
+        vault.forget(point)
+
+
+def check_parts(point):
+    if not point.native:
+        browse.require(verify(point), "Legacy image checksum failed.")
+        return dict(status="verified", blocks=1)
+    complete = True
+    count = 0
+    for part in (
+        point.parts.select_related("block").order_by("index").iterator(chunk_size=128)
+    ):
+        try:
+            blocks.checked_block(point, part.block)
+        except unlock.Locked:
+            # Envelope fields, block length and key/domain references have
+            # been validated. Claim no authenticity without verifying the tag.
+            complete = False
+        count += 1
+    browse.require(
+        count and (point.sealed_parts is None or point.sealed_parts == count)
+    )
+    if complete:
+        browse.require(blocks.verify_point(point)[0], "Point seal did not match.")
+    return dict(status="verified" if complete else "structure_only", blocks=count)
+
+
+def write(chunks, dest):
+    """Writes chunks into a new private file; stops at the free-space reserve."""
+    size = 0
+    with recovery_vm.create_private(dest) as out:
+        for data in chunks:
+            if (
+                free_bytes(out.fileno()) - len(data)
+                < settings.ULRMM_IMAGING_RESERVE_BYTES
+            ):
+                raise browse.Invalid(NO_SPACE)
+            out.write(data)
+            size += len(data)
+    return size
+
+
+def files(src, options, dest):
+    """A plain file for one regular file without archive, else tar.gz."""
+    with browse.volume(src, options["partition"], wait=True) as fs:
+        nodes = [fs.lookup(p) for p in options["paths"]]
+        if options.get("archive", True) or len(nodes) > 1 or nodes[0].directory:
+            name = "recovery.tar.gz"
+            chunks = browse.gzip_stream(browse.archive(src, fs, nodes))
+        else:
+            name = posixpath.basename(nodes[0].path)
+            chunks = browse.contents(src, fs, nodes[0])
+        return dict(status="ready", name=name, size=write(chunks, dest))
+
+
+@shared_task(soft_time_limit=86400, time_limit=86500)
+def run_recovery(job_id):
+    jobs = RecoveryJob.objects.filter(
+        pk=job_id,
+        expires_at__gt=timezone.now(),
+        operation__in=["boot", "scrub", *BUILDS],
+    )
+    operation = jobs.values_list("operation", flat=True).first()
+    if operation in BUILDS:
+        with exclusive() as held:
+            if held:
+                run(jobs)
+        # A job that missed the lock stays waiting; the tick or the next end
+        # of a build dispatches it.
+        if held:
+            dispatch()
+    elif operation:
+        run(jobs)
+
+
+def run(jobs):
+    job = jobs.first()
+    if job is None:
+        return
+    push = job.operation == "push"
+    if push:
+        claimed = jobs.filter(status="preparing", result={}).update(result=BUILDING)
+    else:
+        claimed = jobs.filter(status="queued").update(status="running")
+    if not claimed:
+        return
+    job = RecoveryJob.objects.select_related("image__agent", "image__storage_key").get(
+        pk=job.pk
+    )
+    point = job.image
+    result = dict(status="failed")
+    pending = None
+    try:
+        browse.require(point.status == ImageStatus.VERIFIED)
+        if job.operation == "scrub":
+            result = scrub(point)
+        else:
+            with browse.Source(point) as src:
+                if job.operation == "boot":
+                    result = recovery_vm.verify_boot(src, job.options["timeout"])
+                else:
+                    pending = artifact(job).with_suffix(".partial")
+                    if job.operation == "export":
+                        result = recovery_vm.export(src, job.options["format"], pending)
+                    else:
+                        result = files(src, job.options, pending)
+                    if result["status"] == "ready":
+                        browse.unlocked(point)
+                        info = pending.lstat()
+                        browse.require(
+                            stat.S_ISREG(info.st_mode)
+                            and info.st_nlink == 1
+                            and stat.S_IMODE(info.st_mode) == 0o600
+                        )
+                        pending.replace(artifact(job))
+    except unlock.Locked:
+        result = dict(status="locked", detail="Unlock the key and start a new job.")
+    except FileNotFoundError:
+        result = dict(
+            status="unavailable_host_capability",
+            detail="Missing recovery host tools or storage.",
+        )
+    except browse.Invalid as e:
+        result = dict(status="failed", detail=str(e))
+    except (
+        OSError,
+        ValueError,
+        blocks.CorruptBlock,
+        subprocess.SubprocessError,
+        tarfile.TarError,
+    ):
+        result = dict(status="failed")
+        logging.getLogger(__name__).warning("Recovery job %s failed", job.pk)
+    finally:
+        if pending:
+            pending.unlink(missing_ok=True)
+        status = result["status"]
+        if push:
+            # the agent takes a finished archive as before
+            status = "queued" if status == "ready" else "failed"
+            if status == "queued":
+                result = dict(size=result["size"])
+        current = (
+            Q(status="preparing", result=BUILDING) if push else Q(status="running")
+        )
+        changed = jobs.filter(current, expires_at__gt=timezone.now()).update(
+            status=status, result=result
+        )
+        if not changed:
+            result = dict(status="expired")
+            if pending:
+                artifact(job).unlink(missing_ok=True)
+        audit(
+            point.agent,
+            job.actor,
+            f"Recovery {job.operation} {job.pk} for {point.pk}: {result.get('status', status)}.",
+        )
+
+
+def reap(now):
+    """Under the build lock: a build still marked as working lost its worker."""
+    for job in RecoveryJob.objects.filter(working(), expires_at__gt=now).select_related(
+        "image__agent"
+    ):
+        if RecoveryJob.objects.filter(working(), pk=job.pk).update(
+            status="failed", result=dict(status="failed", detail=DEAD)
+        ):
+            for path in (artifact(job), artifact(job).with_suffix(".partial")):
+                path.unlink(missing_ok=True)
+            audit(
+                job.image.agent,
+                "imaging",
+                f"Recovery {job.operation} {job.pk} for {job.image_id}: worker stopped.",
+            )
+
+
+@transaction.atomic
+def collect(path, now, idle):
+    if path.suffix == ".partial":
+        # Only a running build writes one, and it holds the lock.
+        if idle:
+            path.unlink(missing_ok=True)
+            audit(None, "imaging", f"Removed abandoned recovery file {path.name}.")
+        return
+    job = (
+        RecoveryJob.objects.select_for_update()
+        .filter(pk=uuid.UUID(path.stem), operation__in=BUILDS)
+        .first()
+    )
+    if job and job.expires_at > now and job.status in ("running", "preparing"):
+        # The worker renames its file just before it reports.
+        return
+    if job and job.expires_at > now and job.status in KEEP[job.operation]:
+        # Tighten pre-upgrade files in place. Never follow a symlink.
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            if stat.S_IMODE(info.st_mode) & 0o137:
+                path.chmod(0o600)
+            return
+    if job and job.status == "ready":
+        remove_export(job, "imaging")
+    else:
+        path.unlink(missing_ok=True)
+        audit(None, "imaging", f"Removed abandoned recovery file {path.name}.")
+
+
+def purge_recovery():
+    from .file_index import SUFFIXES
+
+    now = timezone.now()
+    # Also collect unreferenced files after point deletion or worker death.
+    root = Path(settings.ISO_DIR).parent / "recovery"
+    if root.exists():
+        indexes = {}
+        with exclusive() as idle:
+            if idle:
+                reap(now)
+            for path in directory().iterdir():
+                if not UUID.fullmatch(path.stem):
+                    continue
+                if path.suffix in SUFFIXES:
+                    indexes.setdefault(path.stem, []).append(path)
+                    continue
+                if path.suffix not in (".partial", ".export"):
+                    continue
+                try:
+                    collect(path, now, idle)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    logging.getLogger(__name__).error(
+                        "Recovery cleanup failed for %s", path.name
+                    )
+        if idle:
+            dispatch()
+        existing = {
+            str(pk)
+            for pk in Image.objects.filter(pk__in=list(indexes)).values_list(
+                "pk", flat=True
+            )
+        }
+        for stem, paths in indexes.items():
+            if stem not in existing:
+                for path in paths:
+                    path.unlink(missing_ok=True)
+    RecoveryJob.objects.filter(expires_at__lte=now).exclude(status="expired").update(
+        status="expired", ticket="", result={}
+    )
+    RecoveryJob.objects.filter(expires_at__lt=now - timedelta(days=30)).delete()
