@@ -20,10 +20,11 @@ import (
 // a Go test checks this list against that file.
 var columns = map[string][]string{
 	"core_coresettings":  {"id", "imaging_root", "imaging_store_fs", "imaging_store_id"},
+	"imaging_backuprun":  {"counters", "id"},
 	"imaging_image":      {"destination", "id", "native", "network_mode", "new_bytes", "reason", "status", "updated_at"},
 	"imaging_imageblock": {"codec", "created_at", "destination", "digest", "id", "namespace", "network_mode", "size", "stored_size"},
 	"imaging_imagepart":  {"block_id", "image_id"},
-	"imaging_transfer":   {"completed_at", "direction", "expires_at", "id", "image_id"},
+	"imaging_transfer":   {"completed_at", "direction", "expires_at", "id", "image_id", "run_id"},
 }
 
 const (
@@ -50,9 +51,21 @@ WHERE status = 'verified' AND id IN (SELECT image_id FROM imaging_imagepart WHER
 	qInsert = `INSERT INTO imaging_imageblock
 (id, created_at, network_mode, namespace, destination, digest, size, stored_size, codec)
 VALUES ($1, now(), $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (namespace, digest) DO NOTHING`
-	// only while the point uploads and stays within its bound
-	qAddBytes = `UPDATE imaging_image SET new_bytes = new_bytes + $2
-WHERE id = $1 AND status = 'uploading' AND new_bytes + $2 <= $3`
+	// Count only committed inserts, in the same round trip and lock order
+	// (image, run) as Django. Old transfers need no run or accumulator.
+	qAddBytes = `WITH added AS (
+  UPDATE imaging_image SET new_bytes = new_bytes + $2
+  WHERE id = $1 AND status = 'uploading' AND new_bytes + $2 <= $3 RETURNING id
+), metered AS (
+  UPDATE imaging_backuprun r SET counters = jsonb_set(counters, '{_ingest}',
+    (counters->'_ingest') || jsonb_build_object(
+      'blocks', (counters#>>'{_ingest,blocks}')::bigint + 1,
+      'bytes', (counters#>>'{_ingest,bytes}')::bigint + $2,
+      'write_ns', (counters#>>'{_ingest,write_ns}')::bigint + $5::bigint,
+      'sync_ns', (counters#>>'{_ingest,sync_ns}')::bigint + $6::bigint))
+  FROM imaging_transfer t JOIN added a ON a.id = t.image_id
+  WHERE t.id = $4 AND r.id = t.run_id AND counters ? '_ingest'
+) SELECT EXISTS(SELECT 1 FROM added)`
 	qCore = `SELECT imaging_root, imaging_store_id, imaging_store_fs FROM core_coresettings ORDER BY id LIMIT 1`
 
 	corruptReason = "A required backup block is missing or corrupt."
@@ -66,16 +79,18 @@ var (
 	errCommit = errors.New("commit failed")
 )
 
-// Block is a row of imaging_imageblock.
+// Block is a row of imaging_imageblock with the measurements for Insert.
 type Block struct {
-	ID          string
-	NetworkMode string
-	Namespace   string
-	Destination string
-	Digest      string
-	Size        int64
-	StoredSize  int64
-	Codec       string
+	ID                  string
+	NetworkMode         string
+	Namespace           string
+	Destination         string
+	Digest              string
+	Size                int64
+	StoredSize          int64
+	Codec               string
+	transferID          string
+	writeTime, syncTime time.Duration
 }
 
 // DB is what the handler needs from PostgreSQL.
@@ -180,11 +195,10 @@ func (p *pgDB) Insert(ctx context.Context, b *Block, img string, limit int64) (b
 	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		return false, err
 	}
-	res, err = tx.ExecContext(ctx, qAddBytes, img, b.StoredSize, limit)
-	if err != nil {
-		return false, err
-	}
-	if n, err := res.RowsAffected(); err != nil || n != 1 {
+	var added bool
+	err = tx.QueryRowContext(ctx, qAddBytes, img, b.StoredSize, limit, b.transferID,
+		b.writeTime.Nanoseconds(), b.syncTime.Nanoseconds()).Scan(&added)
+	if err != nil || !added {
 		// the rollback takes the row along: no part can reference it yet
 		return false, cmp.Or(err, errRefused)
 	}

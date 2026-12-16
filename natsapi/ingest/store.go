@@ -43,9 +43,11 @@ type Store struct {
 	reserve int64
 	read    func(context.Context) (coreRow, error)
 
-	mu     sync.Mutex
-	core   coreRow
-	readAt time.Time
+	mu      sync.Mutex
+	core    coreRow
+	readAt  time.Time
+	flushMu sync.Mutex
+	pending map[[2]uint64]*flushGroup
 }
 
 func NewStore(root string, reserve int64, read func(context.Context) (coreRow, error)) *Store {
@@ -154,13 +156,15 @@ func (s *Store) Check(ctx context.Context) error {
 
 // subdir opens a private folder below dir, made 0700 when create; a new
 // folder is fsynced with its parent.
-func subdir(dir int, name string, create bool) (int, error) {
+func subdir(dir int, name string, create bool, syncTime *time.Duration) (int, error) {
 	if create {
 		err := syscall.Mkdirat(dir, name, 0o700)
 		if err == nil {
+			start := time.Now()
 			if err := syscall.Fsync(dir); err != nil {
 				return -1, err
 			}
+			since(syncTime, start)
 		} else if err != syscall.EEXIST {
 			return -1, err
 		}
@@ -185,7 +189,7 @@ func fanOut(id string) (string, string) {
 
 // folders opens the destination folder and the fan-out folder of id; when
 // reading, fan is -1 while the fan-out folder does not exist.
-func (s *Store) folders(ctx context.Context, dst, id string, create bool) (dest, fan int, err error) {
+func (s *Store) folders(ctx context.Context, dst, id string, create bool, syncTime *time.Duration) (dest, fan int, err error) {
 	if !destinRe.MatchString(dst) || !uuidRe.MatchString(id) {
 		return -1, -1, errOtherStore
 	}
@@ -194,14 +198,14 @@ func (s *Store) folders(ctx context.Context, dst, id string, create bool) (dest,
 		return -1, -1, err
 	}
 	defer syscall.Close(root)
-	dest, err = subdir(root, dst, create)
+	dest, err = subdir(root, dst, create, syncTime)
 	if err == syscall.ENOENT && !create {
 		return -1, -1, os.ErrNotExist
 	}
 	if err != nil {
 		return -1, -1, mapDirErr(err)
 	}
-	fan, err = fanDir(dest, id, create)
+	fan, err = fanDir(dest, id, create, syncTime)
 	if err == syscall.ENOENT && !create {
 		return dest, -1, nil
 	}
@@ -212,14 +216,14 @@ func (s *Store) folders(ctx context.Context, dst, id string, create bool) (dest,
 	return dest, fan, nil
 }
 
-func fanDir(dest int, id string, create bool) (int, error) {
+func fanDir(dest int, id string, create bool, syncTime *time.Duration) (int, error) {
 	aa, bb := fanOut(id)
-	a, err := subdir(dest, aa, create)
+	a, err := subdir(dest, aa, create, syncTime)
 	if err != nil {
 		return -1, err
 	}
 	defer syscall.Close(a)
-	return subdir(a, bb, create)
+	return subdir(a, bb, create, syncTime)
 }
 
 func mapDirErr(err error) error {
@@ -233,7 +237,7 @@ func mapDirErr(err error) error {
 // the flat one of a block stored before it. os.ErrNotExist when missing,
 // errDamaged when it is no single-linked regular file (storage.DamagedFile).
 func (s *Store) Size(ctx context.Context, dst, id string) (int64, error) {
-	dest, fan, err := s.folders(ctx, dst, id, false)
+	dest, fan, err := s.folders(ctx, dst, id, false, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -270,8 +274,9 @@ func (s *Store) Size(ctx context.Context, dst, id string) (int64, error) {
 
 // Written is a block file on disk until Remove or Keep.
 type Written struct {
-	dir int
-	id  string
+	writeTime, syncTime time.Duration
+	dir                 int
+	id                  string
 }
 
 // Remove unlinks the file again: its row was not inserted.
@@ -291,15 +296,90 @@ func (w *Written) Keep() {
 	}
 }
 
+// A group retains the original file descriptors (including delayed write
+// errors) until every data sync and the shared directory barrier succeed.
+// Group by open directory identity so a changed mount cannot join a group.
+type flushGroup struct {
+	files    []*os.File
+	done     chan struct{}
+	err      error
+	duration time.Duration
+}
+
+func (s *Store) flush(dir int, file *os.File) (time.Duration, error) {
+	var st syscall.Stat_t
+	if err := syscall.Fstat(dir, &st); err != nil {
+		return 0, err
+	}
+	key := [2]uint64{uint64(st.Dev), uint64(st.Ino)}
+	s.flushMu.Lock()
+	if s.pending == nil {
+		s.pending = make(map[[2]uint64]*flushGroup)
+	}
+	group := s.pending[key]
+	leader := group == nil
+	if leader {
+		group = &flushGroup{done: make(chan struct{})}
+		s.pending[key] = group
+	}
+	group.files = append(group.files, file)
+	s.flushMu.Unlock()
+	if leader {
+		time.Sleep(2 * time.Millisecond)
+		s.flushMu.Lock()
+		delete(s.pending, key)
+		s.flushMu.Unlock()
+		start := time.Now()
+		results := make(chan error, len(group.files))
+		for _, f := range group.files {
+			go func() { results <- f.Sync() }()
+		}
+		for range group.files {
+			if err := <-results; err != nil {
+				group.err = err
+			}
+		}
+		if group.err == nil {
+			group.err = syscall.Fsync(dir)
+		}
+		group.duration = time.Since(start)
+		close(group.done)
+	}
+	<-group.done
+	return group.duration / time.Duration(len(group.files)), group.err
+}
+
 // Write stores data as block file id of destination dst: created exclusively,
 // 0600, fsynced with its folder.
 func (s *Store) Write(ctx context.Context, dst, id string, data []byte) (*Written, error) {
-	dest, fan, err := s.folders(ctx, dst, id, true)
-	if err != nil {
-		return nil, err
+	return s.write(ctx, dst, id, data, false)
+}
+
+func (s *Store) write(ctx context.Context, dst, id string, data []byte, batch bool) (*Written, error) {
+	w := &Written{id: id}
+	var fan int
+	if batch {
+		if !destinRe.MatchString(dst) || !uuidRe.MatchString(id) {
+			return nil, errOtherStore
+		}
+		root, err := s.openRoot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		fan, err = subdir(root, dst, true, &w.syncTime)
+		syscall.Close(root)
+		if err != nil {
+			return nil, mapDirErr(err)
+		}
+	} else {
+		dest, folder, err := s.folders(ctx, dst, id, true, &w.syncTime)
+		if err != nil {
+			return nil, err
+		}
+		syscall.Close(dest)
+		fan = folder
 	}
-	syscall.Close(dest)
-	w := &Written{dir: fan, id: id}
+	w.dir = fan
 	var st syscall.Statfs_t
 	if err := syscall.Fstatfs(fan, &st); err != nil {
 		w.Keep()
@@ -326,13 +406,25 @@ func (s *Store) Write(ctx context.Context, dst, id string, data []byte) (*Writte
 			info.Mode&syscall.S_IFMT != syscall.S_IFREG || info.Nlink != 1 {
 			return errOtherStore
 		}
+		start := time.Now()
 		if _, err := f.Write(data); err != nil {
 			return err
 		}
-		return f.Sync()
+		since(&w.writeTime, start)
+		if batch {
+			d, err := s.flush(fan, f)
+			w.syncTime += d
+			return err
+		}
+		start = time.Now()
+		err := f.Sync()
+		since(&w.syncTime, start)
+		return err
 	}()
-	if err == nil {
+	if err == nil && !batch {
+		start := time.Now()
 		err = syscall.Fsync(fan)
+		since(&w.syncTime, start)
 	}
 	if err != nil {
 		w.Remove()

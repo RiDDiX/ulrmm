@@ -311,7 +311,7 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, c *Claims, dige
 		return fail(http.StatusBadRequest, "Send size and codec once each.")
 	}
 	codec := q["codec"]
-	if !sizeRe.MatchString(q["size"]) || (codec != "zstd" && codec != "gzip" && codec != "none") {
+	if !sizeRe.MatchString(q["size"]) || (c.Domain == "" && codec != "zstd" && codec != "gzip" && codec != "none") || (c.Domain != "" && codec != "v2") {
 		return fail(http.StatusBadRequest, "Invalid block length or codec.")
 	}
 	size, _ := strconv.Atoi(q["size"])
@@ -415,8 +415,16 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, c *Claims, dige
 	defer func() { <-h.slots }()
 
 	step = time.Now()
-	plain, err := decode(codec, body, size)
-	ok := err == nil && hexSum(plain) == digest
+	var ok bool
+	if c.Domain != "" {
+		// The signed token permits staging only. Django authenticates the
+		// envelope and recomputes the keyed id before publishing a reference.
+		ok = len(body) > 72 && string(body[:4]) == "ULBK" && body[4] == 2 && body[5] == 1 &&
+			body[6] <= 2 && body[7] == 1 && hex.EncodeToString(body[8:24]) == c.Domain
+	} else {
+		plain, err := decode(codec, body, size)
+		ok = err == nil && hexSum(plain) == digest
+	}
 	since(&t.decode, step)
 	if !ok {
 		return fail(http.StatusUnprocessableEntity, "Invalid block digest or encoding.")
@@ -427,7 +435,7 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, c *Claims, dige
 		return h.internal(w, c, "uuid", err)
 	}
 	step = time.Now()
-	written, err := h.store.Write(ctx, c.Dst, id, body)
+	written, err := h.store.write(ctx, c.Dst, id, body, c.Batch)
 	since(&t.write, step)
 	switch {
 	case errors.Is(err, errNoSpace):
@@ -444,6 +452,7 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, c *Claims, dige
 	inserted, err := h.db.Insert(bg, &Block{
 		ID: id, NetworkMode: mode, Namespace: c.NS, Destination: c.Dst, Digest: digest,
 		Size: int64(size), StoredSize: length, Codec: codec,
+		transferID: c.TID, writeTime: written.writeTime, syncTime: written.syncTime,
 	}, c.Img, c.Max)
 	since(&t.db, step)
 	switch {

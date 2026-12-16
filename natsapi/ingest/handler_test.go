@@ -214,6 +214,25 @@ func expect(t *testing.T, rec *httptest.ResponseRecorder, status int, body strin
 	}
 }
 
+func TestEncryptedStaging(t *testing.T) {
+	r := newRig(t, 4)
+	body := make([]byte, 80)
+	copy(body, []byte("ULBK\x02\x01\x00\x01"))
+	expect(t, r.put(body, "v2", body), 400, "")
+	r.token = r.key.mint(t, func(h, c map[string]interface{}) { c["domain"] = strings.Repeat("0", 32); c["batch"] = true })
+	expect(t, r.put(body, "none", body), 400, "")
+	body[8] = 42
+	expect(t, r.put(body, "v2", body), 422, "")
+	body[8] = 0
+	expect(t, r.put(body, "v2", body), 201, "")
+	b := r.db.blocks[testNS+hexSum(body)]
+	data, err := os.ReadFile(filepath.Join(r.store.root, "images", b.ID))
+	if err != nil || !bytes.Equal(data, body) || b.Codec != "v2" {
+		t.Fatal("staged envelope", err)
+	}
+	expect(t, r.put(body, "v2", body), 200, "")
+}
+
 func TestIngestStoresAndDedups(t *testing.T) {
 	r := newRig(t, 4)
 	plain := bytes.Repeat([]byte("dedup block "), 50000)

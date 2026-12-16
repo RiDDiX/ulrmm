@@ -34,12 +34,15 @@ var (
 // Claims of a token from deploy/signing.py mint(..., typ="ulrmm-ingest").
 type Claims struct {
 	TID string `json:"tid"`
-	Img string `json:"img"`
-	NS  string `json:"ns"`
-	Dst string `json:"dst"`
-	Max int64  `json:"max"`
-	Iat int64  `json:"iat"`
-	Exp int64  `json:"exp"`
+	// Sealed chunks may only enter the private staging namespace signed by Django.
+	Domain string `json:"domain,omitempty"`
+	Batch  bool   `json:"batch,omitempty"`
+	Img    string `json:"img"`
+	NS     string `json:"ns"`
+	Dst    string `json:"dst"`
+	Max    int64  `json:"max"`
+	Iat    int64  `json:"iat"`
+	Exp    int64  `json:"exp"`
 }
 
 type header struct {
