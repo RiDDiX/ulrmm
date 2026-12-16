@@ -1,4 +1,6 @@
 import datetime as dt
+from django.core.management.color import no_style
+from django.db import connection
 from django.utils import timezone
 from agents.models import Agent
 from clients.models import Client, Site
@@ -7,6 +9,12 @@ from imaging import resolver
 from imaging.models import (BackupPolicy, DeviceBackupState, Image, NativeInventory, PolicyChangeHold,
                             Profile, StorageTarget)
 from imaging.service import backup_rows
+
+# The prelude runs before GoldenCase.setUp resets the sequences. Start
+# generated IDs at the seed values even after other imaging tests ran.
+with connection.cursor() as cursor:
+    for sql in connection.ops.sequence_reset_sql(no_style(), [BackupPolicy, StorageTarget]):
+        cursor.execute(sql)
 
 # --- targets: the default store and one scoped to Nordwind
 nordwind = Client.objects.get(name="Nordwind Logistics")

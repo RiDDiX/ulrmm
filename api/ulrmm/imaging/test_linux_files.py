@@ -225,6 +225,14 @@ class LinuxFilesTests(ULRMMTestCase):
         self.assertEqual(image.status, ImageStatus.VERIFIED, image.reason)
         return image
 
+    def test_verified_file_point_queues_its_index(self):
+        with (
+            patch("imaging.tasks.build_index.delay") as delay,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            image = self.point([b"x"])
+        delay.assert_called_once_with(str(image.pk))
+
     def test_report_is_stored_with_volumes_and_checked(self):
         stored = NativeInventory.objects.get(agent=self.agent).capability
         self.assertEqual(stored["volumes"], CAP["volumes"])

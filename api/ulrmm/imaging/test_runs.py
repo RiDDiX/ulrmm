@@ -534,6 +534,143 @@ class TestParts(RunBase):
     def entry(self, i, data):
         return {"i": i, "size": len(data), "id": sha256(data).hexdigest()}
 
+    def seal(self, data, **extra):
+        return self.op(
+            "seal/",
+            {"size": len(data), "sha256": sha256(data).hexdigest(), **extra},
+            "post",
+        )
+
+    def test_seal_freezes_exact_totals_before_cleanup(self):
+        image = self.claim()
+        with patch("imaging.views.filesystem_type", return_value="9p"):
+            self.assertEqual(self.op("begin/", method="post").status_code, 204)
+        data = b"x" * BLOCK + b"tail"
+        self.assertEqual(self.put_part(data[:BLOCK], 0).status_code, 204)
+        self.progress(counters={"blocks_read": 1, "blocks_new": 1, "fsync_ms": 999999})
+        self.assertEqual(self.put_part(data[BLOCK:], 1).status_code, 204)
+        image.refresh_from_db()
+        times = dict(
+            snapshot_ms=11,
+            read_ms=12,
+            hash_dedup_ms=13,
+            compress_ms=14,
+            encrypt_ms=0,
+            net_transfer_ms=15,
+        )
+        self.assertEqual(self.seal(data, counters=times).status_code, 202)
+        # Simulate a PATCH authorized before the seal committed.
+        grant = Transfer.objects.get(pk=self.grant["claim"])
+        with patch("imaging.views._authorized_transfer", return_value=(grant, image)):
+            self.progress(step="transfer", counters={"blocks_read": 1})
+        for step in ("transfer", "cleanup"):
+            self.assertEqual(
+                self.progress(
+                    step=step, counters={"blocks_read": 0, "read_ms": 0}
+                ).status_code,
+                200,
+            )
+        self.run.refresh_from_db()
+        result = self.run.counters
+        self.assertEqual(self.run.step, "verify")
+        for key, value in dict(
+            times,
+            blocks_read=2,
+            blocks_written=2,
+            blocks_deduped=0,
+            bytes_read=len(data),
+            bytes_transferred=image.new_bytes,
+            storage_fs="9p",
+        ).items():
+            self.assertEqual(result[key], value)
+        self.assertGreaterEqual(result["ingest_write_ms"], 0)
+        self.assertGreaterEqual(result["fsync_ms"], 0)
+        self.assertNotEqual(result["fsync_ms"], 999999)
+
+    def test_optional_diagnostics_never_block_a_valid_seal(self):
+        self.claim()
+        with (
+            patch("imaging.views.filesystem_type", side_effect=OSError),
+            self.assertLogs("imaging.runs", "WARNING"),
+        ):
+            self.assertEqual(self.op("begin/", method="post").status_code, 204)
+        self.assertEqual(self.put_part(b"tail", 0).status_code, 204)
+        with self.assertLogs("imaging.runs", "WARNING"):
+            self.assertEqual(
+                self.seal(b"tail", counters={"read_ms": -1}).status_code, 202
+            )
+        self.run.refresh_from_db()
+        self.assertNotIn("read_ms", self.run.counters)
+        self.assertIsNone(self.run.counters["storage_fs"])
+        self.assertEqual(self.run.counters["blocks_written"], 1)
+
+    def test_old_ingest_measurements_are_unknown(self):
+        from .runs import seal_counters
+
+        image = self.claim()
+        self.assertEqual(self.op("begin/", method="post").status_code, 204)
+        image.raw_size = BLOCK
+        image.new_bytes = 99
+        with self.assertLogs("imaging.runs", "WARNING"):
+            seal_counters(self.run.pk, image, {})
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.counters["bytes_transferred"], 99)
+        for key in ("blocks_written", "ingest_write_ms", "fsync_ms"):
+            self.assertNotIn(key, self.run.counters)
+
+    def test_legacy_seal_without_progress_all_dedup(self):
+        self.claim()
+        data = b"x" * BLOCK
+        self.assertEqual(self.op("begin/", method="post").status_code, 204)
+        self.assertEqual(self.put_part(data, 0).status_code, 204)
+        self.assertEqual(self.op("begin/", method="post").status_code, 204)
+        batch = [self.entry(i, data) for i in range(2)]
+        self.assertEqual(
+            self.op("parts/", {"parts": batch}, "post").data["attached"], 2
+        )
+        self.assertEqual(self.seal(data * 2).status_code, 202)
+        for ms in (32, 0):
+            self.progress(step="cleanup", counters={"blocks_read": 0, "ms_pack": ms})
+        self.run.refresh_from_db()
+        result = self.run.counters
+        for key, value in dict(
+            blocks_read=2,
+            blocks_written=0,
+            blocks_deduped=2,
+            bytes_read=2 * BLOCK,
+            bytes_transferred=0,
+            ingest_write_ms=0,
+            fsync_ms=0,
+            ms_pack=32,
+        ).items():
+            self.assertEqual(result[key], value)
+        self.assertNotIn("compress_ms", result)
+
+    def test_ingest_restart_keeps_submillisecond_writes(self):
+        from .runs import record_write, seal_counters
+
+        image = self.claim()
+        self.assertEqual(self.op("begin/", method="post").status_code, 204)
+        # Each transaction loads the durable accumulator again, just as a new
+        # process would. A stale PATCH must not overwrite either contribution.
+        for n in range(2):
+            record_write(self.run.pk, 100, {"write_ns": 600000, "sync_ns": 1800000})
+            self.progress(counters={"blocks_new": n, "_ingest": {}, "bytes_read": 0})
+        image.raw_size = BLOCK * 3
+        image.new_bytes = 200
+        seal_counters(self.run.pk, image, {"counters": {}})
+        self.run.refresh_from_db()
+        for key, value in dict(
+            blocks_read=3,
+            blocks_written=2,
+            blocks_deduped=1,
+            bytes_read=3 * BLOCK,
+            bytes_transferred=200,
+            ingest_write_ms=1,
+            fsync_ms=3,
+        ).items():
+            self.assertEqual(self.run.counters[key], value)
+
     def test_parts_batch(self):
         image = self.claim()
         known = b"A" * BLOCK
