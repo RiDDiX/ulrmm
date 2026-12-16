@@ -1,5 +1,17 @@
 # Server changelog
 
+## 3.16.12.2026 (2026-12-16)
+
+- agents update to 2.16.12.2026
+- software, Windows: uninstalling a program whose registry command has spaces but no quotes, such as `C:\Program Files\UrBackup\Uninstall.exe`, failed because `cmd.exe` cut the path at the first space. The agent now finds the program in the command and starts it itself
+- software, Windows: the software list also holds the quiet uninstall command of a program. Uninstall commands over 8192 characters are stored empty instead of cut off
+- software, Windows: the answer to an uninstall says that it was requested and points to the history of the device for the output. The audit log shows it as an uninstall command
+- docs: new showcase images and PDFs, with a section on backups
+
+### Changes in behaviour
+
+- uninstalling software on Windows needs agent 2.16.12.2026 or newer. Older agents get an error that asks to update the agent first
+
 ## 2.16.12.2026 (2026-12-16)
 
 - docs: new guides for encrypted backups and recovery (`docs/BACKUP_RECOVERY.md`) and for code and driver signing (`docs/CODE_SIGNING.md`)
