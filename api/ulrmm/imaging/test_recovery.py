@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
 import base64
-import grp
 import gzip
 import hashlib
 import hmac
@@ -48,6 +47,8 @@ def admin(db, settings, tmp_path, monkeypatch):
     settings.RECOVERY_MEDIA_DIR = tmp_path
     monkeypatch.setattr(recovery, "stepup_denied", lambda *a: None)
     monkeypatch.setattr(recovery, "origin", lambda *a: "https://restore.invalid")
+    # stands in for www-data, which the user running the tests may not be in
+    monkeypatch.setattr(recovery_jobs, "web_gid", os.getegid)
     monkeypatch.setattr(recovery_jobs.run_recovery, "delay", lambda *a: None)
     monkeypatch.setattr(file_index.build_index, "delay", lambda *a: None)
     c = APIClient()
@@ -446,8 +447,8 @@ def test_export_lifetime_and_download_revocation(admin, settings, manual):
     assert path.stat().st_mode & 0o777 == 0o600
     response = post(admin, point, "artifact", job=job.pk)
     assert response["X-Accel-Redirect"] == f"/private/recovery/{job.pk}.export"
-    # nginx reads through the www-data group, nobody else
-    group = grp.getgrnam("www-data").gr_gid
+    # nginx reads through its group, nobody else
+    group = recovery_jobs.web_gid()
     assert (path.stat().st_mode & 0o777, path.stat().st_gid) == (0o640, group)
     folder = path.parent.stat()
     assert (folder.st_mode & 0o777, folder.st_gid) == (0o710, group)
