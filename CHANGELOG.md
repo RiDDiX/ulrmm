@@ -1,5 +1,11 @@
 # Server changelog
 
+## 2.16.12.2026 (2026-12-16)
+
+- docs: new guides for encrypted backups and recovery (`docs/BACKUP_RECOVERY.md`) and for code and driver signing (`docs/CODE_SIGNING.md`)
+- docs: the imaging guides, the README and the showcase follow the new device backup tab and the names Remote Control and Remote Tools
+- no server code or database change and no new agent; the changes are in the dashboard
+
 ## 1.16.12.2026 (2026-12-16)
 
 - agents update to 1.16.12.2026
