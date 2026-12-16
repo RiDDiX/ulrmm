@@ -16,7 +16,11 @@ from django.db.models import Exists, F, OuterRef, Sum
 from django.utils import timezone
 
 from .blocks import verify_point
+from .file_index import build_index
+from .recovery_jobs import purge_recovery
+from .driver_rollout import tick as driver_tick
 from .models import (
+    LINUX_FILES_METHOD,
     NATIVE_RECEIVING_REASON,
     OPEN_RUNS,
     RECEIVING_REASON,
@@ -35,6 +39,7 @@ from .models import (
     Trigger,
 )
 from .retention import plan, when
+from .unlock import Locked
 from .service import (
     NO_INTERNAL,
     append_events,
@@ -119,6 +124,13 @@ def verify_image(image_id, *, recheck=False, retried=False):
                 if isinstance(error, UnconfirmedStorage)
                 else "Waiting for imaging storage before retrying verification."
             )
+            if isinstance(error, Locked):
+                reason = "Unlock this backup key to continue verification."
+                audit(
+                    image.agent,
+                    "imaging",
+                    f"Verification waiting for key on {image.pk}.",
+                )
             set_status(image, status, reason)
             return
         checked(read)
@@ -129,6 +141,11 @@ def verify_image(image_id, *, recheck=False, retried=False):
                 fields += _first_verified(image)
             image.save(update_fields=fields)
             set_status(image, ImageStatus.VERIFIED, "")
+            if (image.native or {}).get("method") == LINUX_FILES_METHOD or (
+                image.capture_manifest or {}
+            ).get("mode") == "files":
+                pk = str(image.pk)
+                transaction.on_commit(lambda: build_index.delay(pk), robust=True)
             if not recheck:
                 from .runs import finish, point_verified
 
@@ -181,7 +198,13 @@ def _first_verified(image):
         .first()
         or {}
     ).get("hold_days", 0)
-    if hold and image.locked_until is None:
+    if hold and (
+        image.locked_until is None
+        or (
+            image.domain_ref
+            and image.locked_until < image.verified_at + timedelta(days=hold)
+        )
+    ):
         image.locked_until = image.verified_at + timedelta(days=hold)
         fields.append("locked_until")
     if image.native and image.agent_id and image.suspicious_at is None:
@@ -393,6 +416,9 @@ def _expire_uploads(now):
 
 
 def _remove(image, message):
+    if image.locked_until and image.locked_until > timezone.now():
+        audit(image.agent, "imaging", f"GC denied by retention lock on {image.pk}.")
+        return False
     try:
         remove_image_file(image)
     except OSError:
@@ -590,19 +616,45 @@ def sweep_blocks(now):
     """Blocks no point references, a day after their last use (contract 4.3).
     A restarted upload or an ingest that was never attached leaves them. The
     row goes first and commits, then the file: a crash in between leaves a
-    file without a row, which the file sweep removes."""
+    file without a row, which the file sweep removes. Only the upload
+    namespace of an uploading point is leased; a dedup hit renews created_at
+    under its row lock (probe, ingest), so a waiting device never stops the
+    sweep of its whole domain."""
+    from .blocks import _namespace
+    from .vault import staging
+
+    def active_leases():
+        return {
+            staging(image) if image.domain_ref else _namespace(image)
+            for image in Image.objects.filter(
+                status=ImageStatus.UPLOADING, native__isnull=False
+            ).only("pk", "domain_ref", "agent_id", "destination", "network_mode")
+        }
+
+    leases = active_leases()
+    held = Image.objects.filter(locked_until__gt=now).count()
+    removed = 0
     for _ in range(1000):
         with transaction.atomic():
             orphaned = list(
                 ImageBlock.objects.select_for_update(skip_locked=True)
+                .exclude(namespace__in=leases)
                 .filter(created_at__lt=now - timedelta(days=1))
                 .filter(~Exists(ImagePart.objects.filter(block_id=OuterRef("pk"))))[
                     :100
                 ]
             )
-            # checked again under the row lock: an attach locks the row first
-            gone = [b for b in orphaned if not b.imagepart_set.exists()]
+            # A run could have started after marking. Recheck under the row
+            # locks shared with probe and attach before dropping any rows.
+            if orphaned:
+                leases.update(active_leases())
+            gone = [
+                b
+                for b in orphaned
+                if b.namespace not in leases and not b.imagepart_set.exists()
+            ]
             ImageBlock.objects.filter(pk__in=[b.pk for b in gone]).delete()
+        removed += len(gone)
         for block in gone:
             try:
                 remove_image_file(block)
@@ -611,7 +663,12 @@ def sweep_blocks(now):
                     "Imaging block file %s left for the file sweep", block.pk
                 )
         if len(orphaned) < 100:
-            return
+            break
+    audit(
+        None,
+        "imaging",
+        f"Block GC removed {removed} orphans. Retention locks blocked deletion of {held} points. Active namespaces: {len(leases)}.",
+    )
 
 
 def _ensure_rows():
@@ -711,6 +768,8 @@ def imaging_scrub():
 def imaging_tick():
     # enrolment must never keep the schedule, uploads and retention from running
     for name, step in (
+        ("recovery", purge_recovery),
+        ("signing", driver_tick),
         ("rows", _ensure_rows),
         ("first resolve", _first_resolve),
         ("events", _pending_events),

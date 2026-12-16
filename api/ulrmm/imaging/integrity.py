@@ -25,6 +25,8 @@ from .blocks import (
     report_corrupt_dependency,
 )
 from .models import Image, ImageBlock
+from .unlock import Locked
+from .vault import forget
 from .storage import DESTINATION, UnconfirmedStorage, _private, directory
 
 logger = logging.getLogger(__name__)
@@ -103,11 +105,13 @@ def scrub(now=None):
     limit = max(1, settings.ULRMM_IMAGING_SCRUB_RETIRE_MAX)
     if not cache.add(SCRUB_LOCK, 1, timeout=seconds + 300):
         return None
+    readers = {}
     try:
         now = now or timezone.now()
         start = time.monotonic()
         done = {"blocks": 0, "bytes": 0, "corrupt": 0}
         skipped, exhausted, stopped = [], False, False
+        structural = 0
         while not (exhausted or stopped):
             batch = list(_due(now, skipped)[:BATCH])
             if not batch:
@@ -120,11 +124,25 @@ def scrub(now=None):
                 point = SimpleNamespace(
                     network_mode=block.mode, compression=block.compression
                 )
+                if block.codec == "v2":
+                    if block.namespace not in readers:
+                        readers[block.namespace] = Image.objects.filter(
+                            parts__block=block
+                        ).first()
+                    point = readers[block.namespace]
+                    if point is None:
+                        skipped.append(block.pk)
+                        continue
                 done["bytes"] += block.stored_size
                 try:
                     failure = _read(point, block)
+                except Locked:
+                    # checked_block validates the entire envelope and stored
+                    # length before asking for the key. Don't advance checked_at.
+                    structural += 1
+                    skipped.append(block.pk)
+                    continue
                 except UnconfirmedStorage:
-                    # an internal point waits for its confirmed disk
                     skipped.append(block.pk)
                     continue
                 except OSError:
@@ -164,8 +182,18 @@ def scrub(now=None):
                 "within 30 days. Raise ULRMM_IMAGING_SCRUB_SECONDS or "
                 "ULRMM_IMAGING_SCRUB_BYTES, or use faster storage.",
             )
+        from .service import audit
+
+        audit(
+            None,
+            "imaging",
+            f"Scrub checked {done['blocks']} blocks, corrupt {done['corrupt']}, stopped {stopped}. Locked envelopes only: {structural}.",
+        )
         return {**done, "exhausted": exhausted, "stopped": stopped}
     finally:
+        for reader in readers.values():
+            if reader is not None:
+                forget(reader)
         cache.delete(SCRUB_LOCK)
 
 

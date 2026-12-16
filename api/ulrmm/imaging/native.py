@@ -18,6 +18,7 @@ from scripts.models import Script
 from ulrmm.constants import AlertSeverity, GoArch
 from .models import (
     ACTIVE_STATUSES,
+    CAPTURE_METHOD,
     LINUX_FILES_METHOD,
     LINUX_OFFLINE_METHOD,
     METHODS,
@@ -214,6 +215,10 @@ class CapabilitySerializer(serializers.Serializer):
 
 
 class PollSerializer(serializers.Serializer):
+    storage_v2 = serializers.BooleanField(default=False)
+    capture_v3 = serializers.BooleanField(default=False)
+    engine = CapabilitySerializer(required=False)
+    resume_image = serializers.UUIDField(required=False)
     protocol = serializers.IntegerField(min_value=PROTOCOL, required=False)
     capabilities = CapabilitySerializer(many=True, max_length=4, required=False)
     config = ConfigAckSerializer(required=False)
@@ -360,6 +365,13 @@ def readiness(agent, state, fields, tab, cap):
     """(ready, reason) of contract 6.3."""
     for check in shown_checks(agent, state, fields, tab):
         blocking = check["blocking"]
+        if (
+            cap.get("method") == CAPTURE_METHOD
+            and check["source"] == "agent"
+            and check["id"].startswith(("method.", "win.bitlocker", "linux.tools"))
+        ):
+            # The selected engine performs its own source preflight.
+            continue
         if check["id"] == "smart.source":
             # the SMART level of the settings decides, not the device
             blocking = fields["smart"]["value"] == "abort"
@@ -534,14 +546,40 @@ class NativePoll(_ImagingView):
             .first()
         )
         before = stored.get("method") if isinstance(stored, dict) else None
-        NativeInventory.objects.update_or_create(
+        # First enrollment derives the platform defaults from this report.
+        inventory, _ = NativeInventory.objects.update_or_create(
             agent=agent, defaults={"capability": cap}
         )
         profile, state = rows(agent)
+        engine = poll.get("engine")
+        if protocol and poll["capture_v3"] and poll["storage_v2"] and engine:
+            if engine["method"] != CAPTURE_METHOD or not engine["ready"]:
+                raise serializers.ValidationError("Invalid snapshot provider.")
+            capabilities = [*capabilities, engine]
+            from .protection import select_rule
+
+            try:
+                _, options = select_rule(profile, state.memberships, profile.target)
+            except serializers.ValidationError:
+                options = {}
+            if options.get("capture", {}).get("mode", "native") != "native":
+                cap = engine
+                inventory.capability = cap
+                inventory.save(update_fields=["capability"])
         state = DeviceBackupState.objects.select_for_update().get(pk=state.pk)
         response = self._process(
             request, agent, cap, poll, protocol, capabilities, profile, state, before
         )
+        if response.status_code == 204:
+            from .models import RecoveryJob
+
+            if RecoveryJob.objects.filter(
+                target=agent,
+                operation="push",
+                status="queued",
+                expires_at__gt=timezone.now(),
+            ).exists():
+                response["X-ULRMM-Recovery"] = "pending"
         if response.status_code in (200, 204):
             response[CONFIG_HEADER] = str(state.config_version)
         return response
@@ -708,6 +746,51 @@ class NativePoll(_ImagingView):
                 if run and run.status in OPEN_RUNS:
                     end_quietly(run, image, image.reason)
             return Response(status=204)
+        from . import vault, unlock, protection
+
+        if image.domain_ref:
+            try:
+                vault.bind(image, image, image.protection)
+            except serializers.ValidationError as exc:
+                return _fail(image, str(exc.detail[0]))
+        else:
+            try:
+                rule, options = protection.select_rule(
+                    profile, state.memberships, image.target
+                )
+                if rule:
+                    if image.status != ImageStatus.WAITING or image.offset:
+                        return _fail(
+                            image, "Storage protection changed. Start a new backup."
+                        )
+                    vault.bind(image, rule, options)
+                    image.save(
+                        update_fields=["domain_ref", "storage_key", "protection"]
+                    )
+            except serializers.ValidationError as exc:
+                return _fail(image, str(exc.detail[0]))
+        if image.domain_ref and not (protocol and poll.get("storage_v2")):
+            return _fail(
+                image,
+                "Encrypted backup policy requires a storage v2 agent. Upgrade the endpoint first.",
+            )
+        capture = image.protection.get("capture", {})
+        extended = capture.get("mode", "native") != "native"
+        if capture and not poll.get("capture_v3"):
+            return _fail(
+                image, "The capture and cache policy requires a phase 3 agent."
+            )
+        if extended != (image.native.get("method") == CAPTURE_METHOD):
+            return _fail(
+                image,
+                "Snapshot provider changed. Refresh the inventory and start a new backup.",
+            )
+        resume = bool(
+            image.domain_ref
+            and run
+            and run.status in OPEN_RUNS
+            and poll.get("resume_image") == image.pk
+        )
         # a protocol-2 agent polls only between runs: it no longer holds this one
         if (
             protocol
@@ -719,7 +802,11 @@ class NativePoll(_ImagingView):
                 end_quietly(run, image, AGENT_STOPPED)
                 return Response(status=204)
             # the snapshot of a live stream ended with the agent's process
-            if image.native.get("method") in (LINUX_FILES_METHOD, WINDOWS_VSS_METHOD):
+            if not resume and image.native.get("method") in (
+                CAPTURE_METHOD,
+                LINUX_FILES_METHOD,
+                WINDOWS_VSS_METHOD,
+            ):
                 return _fail(image, AGENT_STOPPED)
         if stale:
             refused = sealing_refused(state)
@@ -780,7 +867,9 @@ class NativePoll(_ImagingView):
             and run.updated_at > now - timedelta(minutes=run.pause_max_minutes + 15)
         )
         if not allowed or (
-            active.exists() and (image.updated_at > now - idle_limit or reporting)
+            not resume
+            and active.exists()
+            and (image.updated_at > now - idle_limit or reporting)
         ):
             return Response(status=204)
         if not protocol and fields["hooks"]["value"]:
@@ -796,7 +885,7 @@ class NativePoll(_ImagingView):
         # atomic, not a bare savepoint: a rollback also drops its on-commit callbacks
         try:
             with transaction.atomic():
-                if run and run.status in OPEN_RUNS:
+                if not resume and run and run.status in OPEN_RUNS:
                     if end_quietly(run, image, REPLACED_RUN):
                         return Response(status=204)
                     run = None
@@ -812,7 +901,13 @@ class NativePoll(_ImagingView):
                 run.policy_version = state.config_version
                 run.pause_max_minutes = fields["pause_max_minutes"]["value"]
                 run.agent_protocol = protocol
-                run.started_at = now
+                run.started_at = run.started_at if resume else now
+                if image.domain_ref and not resume:
+                    run.limits = {
+                        k: image.protection[k]
+                        for k in ("upload_mib", "cpu_percent", "priority", "throttle")
+                        if k in image.protection
+                    }
                 hooks, skipped = (
                     hook_bodies(agent, fields, profile, tab) if protocol else ([], [])
                 )
@@ -873,9 +968,21 @@ class NativePoll(_ImagingView):
                         nushell_enable_config=settings.NUSHELL_ENABLE_CONFIG,
                         deno_default_permissions=settings.DENO_DEFAULT_PERMISSIONS,
                     )
+                    if image.domain_ref:
+                        data["storage_v2"] = vault.claim(image)
+                        if capture:
+                            data["capture"] = capture
+                        if "priority" in run.limits:
+                            data["run_config"]["priority"] = run.limits["priority"]
+                        data["limits"] = run.limits
+                        data["paused"] = run.paused_by_user
                     if image.native.get("method") == WINDOWS_VSS_METHOD:
                         # drawn per claim: the device learns which files are checked only now
-                        seed = secrets.token_hex(16)
+                        seed = (
+                            image.native["file_check_seed"]
+                            if resume
+                            else secrets.token_hex(16)
+                        )
                         image.native = {**image.native, "file_check_seed": seed}
                         image.save(update_fields=["native"])
                         data["file_check_seed"] = seed
@@ -884,6 +991,17 @@ class NativePoll(_ImagingView):
                         raise _Unsealed
                 else:
                     response = Response(data)
+        except unlock.Locked:
+            image.refresh_from_db()
+            audit(agent, "imaging", f"Key locked for image {image.id}.")
+            if resume:
+                return Response(status=204)
+            return _defer(
+                image,
+                BackupRun.objects.filter(pk=prior).first(),
+                "not_ready",
+                "Unlock this backup key before capture.",
+            )
         except _Unsealed:
             image.refresh_from_db()
             run = BackupRun.objects.filter(pk=prior).first() if prior else None

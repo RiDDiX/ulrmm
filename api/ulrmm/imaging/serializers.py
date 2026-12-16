@@ -387,12 +387,19 @@ class TargetSerializer(serializers.ModelSerializer):
 
 
 class ImageSerializer(serializers.ModelSerializer):
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if data.get("capture_manifest") is None:
+            data.pop("capture_manifest", None)
+        return data
+
     class Meta:
         model = Image
         fields = (
             "id",
             "status",
             "native",
+            "capture_manifest",
             "new_bytes",
             "reason",
             "destination",
@@ -419,6 +426,14 @@ class ImageSerializer(serializers.ModelSerializer):
 
 class PointSerializer(ImageSerializer):
     """A point as the dashboard shows it; agents get ImageSerializer only."""
+
+    def to_representation(self, instance):
+        result = super().to_representation(instance)
+        if instance.storage_key_id:
+            result.update(
+                storage_v2=instance.protection, key=str(instance.storage_key_id)
+            )
+        return result
 
     class Meta(ImageSerializer.Meta):
         fields = ImageSerializer.Meta.fields + (

@@ -4,6 +4,7 @@
 import errno
 import gzip
 import hashlib
+import hmac
 import io
 import os
 import re
@@ -22,6 +23,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
 from .models import (
+    CAPTURE_METHOD,
     LINUX_FILES_METHOD,
     NATIVE_RECEIVING_REASON,
     SPARSE_METHODS,
@@ -47,6 +49,7 @@ from .storage import (
     image_file,
     read_twice,
     remove_image_file,
+    sync_file,
 )
 
 BLOCK = 2 * 1024**2
@@ -60,6 +63,8 @@ MEMBER_CAPS = {"layout": 1024**2, "filecheck": 1024**2, "report": 256 * 1024}
 LOCATIONS = "The stream member locations are invalid."
 SEAL_V2 = b"ulrmm-seal-2\n"
 PARTS_PAGE = 2048
+# a page of an encrypted point decrypts every block; the restore helper waits 60 s
+DECRYPTED_PAGE = 64
 # one decoder per process: every frame is checked against the caps first
 ZSTD = zstandard.ZstdDecompressor(max_window_size=BLOCK)
 INGEST_TTL = 600
@@ -80,7 +85,7 @@ def _zstd(data, size):
     return ZSTD.decompress(data, max_output_size=size, allow_extra_data=False)
 
 
-def decode(data, codec, size, digest):
+def decode(data, codec, size, digest, dedup_key=None):
     try:
         if codec == "gzip":
             with gzip.GzipFile(fileobj=io.BytesIO(data)) as file:
@@ -89,7 +94,12 @@ def decode(data, codec, size, digest):
             data = _zstd(data, size)
     except (EOFError, OSError, zlib.error, zstandard.ZstdError) as error:
         raise CorruptBlock from error
-    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+    actual = (
+        hmac.digest(dedup_key, data, "sha256").hex()
+        if dedup_key
+        else hashlib.sha256(data).hexdigest()
+    )
+    if len(data) != size or not hmac.compare_digest(actual, digest):
         raise CorruptBlock
     return data
 
@@ -106,6 +116,12 @@ def load_block(image, block):
     except DamagedFile as error:
         raise CorruptBlock from error
     if len(data) != block.stored_size:
+        raise CorruptBlock
+    if block.codec == "v2":
+        from .vault import open_chunk
+
+        return open_chunk(image, block, data)
+    if getattr(image, "domain_ref", None):
         raise CorruptBlock
     return decode(data, block.codec or image.compression, block.size, block.digest)
 
@@ -220,7 +236,7 @@ def verify_point(image, read=None):
             report_corrupt_dependency(part.block)
             return False, None
         read.append(part.block.pk)
-        digest.update(bytes.fromhex(part.block.digest) if files else data)
+        digest.update(hashlib.sha256(data).digest() if files else data)
         total += len(data)
         stored += part.block.stored_size
         count += 1
@@ -251,12 +267,12 @@ def _verify_sparse(image, read):
         ):
             return False, None
         try:
-            checked_block(image, part.block)
+            data = checked_block(image, part.block)
         except (CorruptBlock, FileNotFoundError):
             report_corrupt_dependency(part.block)
             return False, None
         read.append(part.block.pk)
-        digest.update(u64(part.index) + bytes.fromhex(part.block.digest))
+        digest.update(u64(part.index) + hashlib.sha256(data).digest())
         stored += part.block.stored_size
         count += 1
         previous = part.index
@@ -277,7 +293,7 @@ def _verify_sparse(image, read):
 def _complete(image):
     """A missing row of a sealed sparse point is a gap only while every sealed part is stored."""
     return (
-        image.native["method"] in SPARSE_METHODS
+        (image.native or {}).get("method") in SPARSE_METHODS
         and image.sealed_parts is not None
         and image.parts.count() == image.sealed_parts
     )
@@ -346,6 +362,10 @@ def _refused(image, index, size):
 
 
 def _namespace(image):
+    if getattr(image, "domain_ref", None):
+        from .vault import namespace
+
+        return namespace(image.domain_ref)
     # A namespace cannot be probed across devices, destinations or routes. The
     # codec is stored per block, so a compression change keeps the dedup.
     scope = (image.agent_id, image.destination, image.network_mode)
@@ -439,6 +459,7 @@ def ingest(request, grant, image):
     if image.status != ImageStatus.UPLOADING:
         return Response(status=409)
     from deploy.signing import mint
+    from .vault import staging
 
     from .service import origin
 
@@ -449,7 +470,15 @@ def ingest(request, grant, image):
         {
             "tid": str(grant.pk),
             "img": str(image.pk),
-            "ns": _namespace(image),
+            "ns": staging(image) if image.domain_ref else _namespace(image),
+            **(
+                {
+                    "domain": image.domain_ref.hex,
+                    "batch": image.protection["sync_mode"] == "checkpoint_batch",
+                }
+                if image.domain_ref
+                else {}
+            ),
             "dst": image.destination,
             # the bound of _refused
             "max": 2 * limit,
@@ -518,9 +547,9 @@ def append_parts(request, image):
     # one query for the whole batch, so a repeated id costs nothing more
     known = {
         b.digest: b
-        for b in ImageBlock.objects.select_for_update().filter(
-            namespace=namespace, digest__in={e["id"] for e in entries}
-        )
+        for b in ImageBlock.objects.select_for_update()
+        .filter(namespace=namespace, digest__in={e["id"] for e in entries})
+        .order_by("pk")
     }
     present = {}
     attached = []
@@ -569,7 +598,7 @@ def append_parts(request, image):
     )
 
 
-def append_part(request, image):
+def append_part(request, image, run_id=None):
     index = request.query_params.get("i", "")
     size = request.query_params.get("size", "")
     digest = request.query_params.get("sha256", "")
@@ -639,10 +668,15 @@ def append_part(request, image):
         )
         block.network_mode = image.network_mode
         try:
-            with image_file(block, write=True, incoming=len(body)) as file:
+            timings = {"sync_ns": 0}
+            with image_file(
+                block, write=True, incoming=len(body), timings=timings
+            ) as file:
+                start = time.monotonic_ns()
                 file.write(body)
                 file.flush()
-                os.fsync(file.fileno())
+                timings["write_ns"] = time.monotonic_ns() - start
+                sync_file(file.fileno(), timings)
         except StoreUnavailable:
             set_status(image, ImageStatus.UPLOADING, OTHER_STORE)
             return Response({"detail": image.reason}, status=503)
@@ -660,6 +694,10 @@ def append_part(request, image):
             if written:
                 block.save(force_insert=True)
                 image.new_bytes += block.stored_size
+                if run_id:
+                    from .runs import record_write
+
+                    record_write(run_id, block.stored_size, timings)
             ImagePart.objects.create(image=image, index=index, block=block)
             image.offset = index * BLOCK + size
             image.size = (image.size or 0) + block.stored_size
@@ -679,7 +717,7 @@ def append_part(request, image):
     return Response(status=204)
 
 
-def capture(request, image, operation):
+def capture(request, image, operation, run_id=None):
     if image.status not in (ImageStatus.WAITING, ImageStatus.UPLOADING):
         return Response(status=409)
     if operation == "begin" and request.method == "POST":
@@ -697,7 +735,7 @@ def capture(request, image, operation):
         return Response(status=204)
     if image.status == ImageStatus.UPLOADING:
         if operation == "part" and request.method in ("POST", "PUT"):
-            return append_part(request, image)
+            return append_part(request, image, run_id)
         if operation == "parts" and request.method == "POST":
             return append_parts(request, image)
         if operation == "seal" and request.method == "POST":
@@ -716,6 +754,11 @@ def capture(request, image, operation):
             if method not in STREAM_METHODS and size != image.native["size"]:
                 raise ValidationError("The capture does not cover the complete media.")
             fields = ["raw_size", "sha256", "raw_sha256"]
+            if method == CAPTURE_METHOD:
+                from .capture import validate_manifest
+
+                image.capture_manifest = validate_manifest(request.data, image, size)
+                fields.append("capture_manifest")
             if method == LINUX_FILES_METHOD:
                 index, report = request.data.get("index"), request.data.get("report")
                 if not (
@@ -825,15 +868,33 @@ def part_list(request, image):
     after = request.query_params.get("after", "-1")
     if not re.fullmatch(r"(-1|[0-9]{1,10})", after):
         raise ValidationError("Provide a valid part index.")
+    page = DECRYPTED_PAGE if image.domain_ref else PARTS_PAGE
     rows = list(
         image.parts.filter(index__gt=int(after))
         .order_by("index")
         .values_list("index", "block__digest", "block__size", "block__stored_size")[
-            : PARTS_PAGE + 1
+            : page + 1
         ]
     )
-    more = len(rows) > PARTS_PAGE
-    rows = rows[:PARTS_PAGE]
+    more = len(rows) > page
+    rows = rows[:page]
+    if image.domain_ref:
+        # Legacy restore helpers verify a plaintext map against the stream seal.
+        # Only an authorized, unlocked restore can obtain this translation.
+        parts = (
+            image.parts.select_related("block")
+            .filter(index__in=[row[0] for row in rows])
+            .order_by("index")
+        )
+        rows = [
+            (
+                p.index,
+                hashlib.sha256(checked_block(image, p.block)).hexdigest(),
+                p.block.size,
+                p.block.stored_size,
+            )
+            for p in parts
+        ]
     response = Response(
         {
             "raw_size": image.raw_size,

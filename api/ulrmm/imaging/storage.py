@@ -245,25 +245,39 @@ def claim_store(path, store=None, core=None):
         os.close(fd)
 
 
-def _local_disk(fd):
-    if not settings.ULRMM_IMAGING_INTERNAL_STORAGE_CONFIRMED:
-        raise UnconfirmedStorage(UNCONFIRMED_STORAGE)
+def filesystem_type(fd):
+    """Use the mount of the checked descriptor, including nested/bind mounts."""
     fdinfo = Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
     mount_id = next(
         (line.split()[1] for line in fdinfo if line.startswith("mnt_id:")), None
     )
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
         fields, _, filesystem = line.partition(" - ")
-        if fields.split()[0] == mount_id and filesystem.split()[0] in LOCAL_FS:
-            return
-    raise UnconfirmedStorage(UNCONFIRMED_STORAGE)
+        if fields.split()[0] == mount_id:
+            return filesystem.split()[0]
+    return None
+
+
+def _local_disk(fd):
+    if (
+        not settings.ULRMM_IMAGING_INTERNAL_STORAGE_CONFIRMED
+        or filesystem_type(fd) not in LOCAL_FS
+    ):
+        raise UnconfirmedStorage(UNCONFIRMED_STORAGE)
+
+
+def sync_file(fd, timings):
+    start = time.monotonic_ns()
+    os.fsync(fd)
+    if timings is not None:
+        timings["sync_ns"] += time.monotonic_ns() - start
 
 
 DESTINATION = compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 
 
 @contextmanager
-def directory(destination=None, *, create=False, internal=False):
+def directory(destination=None, *, create=False, internal=False, timings=None):
     core = _core()
     root = Path(imaging_root(core))
     if not root.is_absolute():
@@ -291,7 +305,7 @@ def directory(destination=None, *, create=False, internal=False):
         if create:
             try:
                 os.mkdir(destination, mode=0o700, dir_fd=root_fd)
-                os.fsync(root_fd)
+                sync_file(root_fd, timings)
             except FileExistsError:
                 pass
         fd = os.open(destination, flags, dir_fd=root_fd)
@@ -573,7 +587,7 @@ def _is_block(row):
     return isinstance(row, ImageBlock)
 
 
-def _fan_folder(folder, name, create):
+def _fan_folder(folder, name, create, timings=None):
     """The open <aa>/<bb> folder of a block file; made 0700 on demand, each new
     folder fsynced with its parent."""
     fd = folder
@@ -582,7 +596,7 @@ def _fan_folder(folder, name, create):
             if create:
                 with suppress(FileExistsError):
                     os.mkdir(part, mode=0o700, dir_fd=fd)
-                    os.fsync(fd)
+                    sync_file(fd, timings)
             sub = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             if fd != folder:
                 os.close(fd)
@@ -596,9 +610,12 @@ def _fan_folder(folder, name, create):
 
 
 @contextmanager
-def image_file(image, *, write=False, incoming=0):
+def image_file(image, *, write=False, incoming=0, timings=None):
     with directory(
-        image.destination, create=write, internal=image.network_mode == "internal"
+        image.destination,
+        create=write,
+        internal=image.network_mode == "internal",
+        timings=timings,
     ) as folder, ExitStack() as stack:
         name = str(image.id)
         flags = os.O_NOFOLLOW | os.O_NONBLOCK
@@ -611,7 +628,7 @@ def image_file(image, *, write=False, incoming=0):
             # new block files go to the fan-out folders; reads, the presence
             # check and verification also find the flat ones stored before
             try:
-                parent = _fan_folder(folder, name, write)
+                parent = _fan_folder(folder, name, write, timings)
             except FileNotFoundError:
                 if write:
                     raise
@@ -654,7 +671,7 @@ def image_file(image, *, write=False, incoming=0):
                     errno.EIO, "Stored imaging data cannot be read"
                 ) from error
             if write:
-                os.fsync(parent)
+                sync_file(parent, timings)
 
 
 def remove_image_file(image):

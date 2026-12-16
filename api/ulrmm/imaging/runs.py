@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 RiDDiX / Maximilian Hammerschmid
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
+import logging
+
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
@@ -11,6 +13,7 @@ from ulrmm.constants import AlertSeverity
 from .models import (
     OPEN_RUNS,
     BackupRun,
+    Image,
     ImageStatus,
     RunStatus,
     RunStep,
@@ -26,6 +29,8 @@ from .service import (
     set_status,
     usage_later,
 )
+
+logger = logging.getLogger(__name__)
 
 LOG_KEEP = 2000
 WARNINGS_KEEP = 64
@@ -74,7 +79,33 @@ def _count(**kw):
     )
 
 
+class Writer(serializers.Serializer):
+    name = serializers.CharField(max_length=256)
+    state = serializers.CharField(max_length=128)
+    error = serializers.CharField(max_length=128, allow_blank=True, default="")
+    included = serializers.BooleanField()
+
+
 class CountersSerializer(serializers.Serializer):
+    snapshot_engine = serializers.CharField(max_length=128, required=False)
+    cbt_mode = serializers.ChoiceField(
+        choices=(
+            "usn_journal",
+            "btrfs_diff",
+            "zfs_diff",
+            "blksnap",
+            "bitmap_hash",
+            "raw_full",
+        ),
+        required=False,
+    )
+    cbt_fallback_reason = serializers.CharField(
+        max_length=512, required=False, allow_blank=True
+    )
+    app_consistency_status = serializers.CharField(max_length=128, required=False)
+    blocks_skipped_unallocated = _count()
+    cache_peak_bytes = _count()
+    vss_writers = Writer(many=True, max_length=256, required=False)
     bytes_read = _count()
     blocks_read = _count()
     blocks_new = _count()
@@ -86,6 +117,12 @@ class CountersSerializer(serializers.Serializer):
     compression_permille = _count()
     # stage times of the parallel upload, summed over workers and streams;
     # keys this list does not name are dropped, so older and newer agents pass
+    snapshot_ms = _count()
+    read_ms = _count()
+    hash_dedup_ms = _count()
+    compress_ms = _count()
+    encrypt_ms = _count()
+    net_transfer_ms = _count()
     ms_read = _count()
     ms_pack = _count()
     ms_lookup = _count()
@@ -132,7 +169,7 @@ class ProgressSerializer(serializers.Serializer):
         choices=("snapshot", "scan", "transfer", "verify", "cleanup"), required=False
     )
     pause_reason = serializers.ChoiceField(
-        choices=("", "network", "battery"), required=False
+        choices=("", "network", "battery", "manual"), required=False
     )
     counters = CountersSerializer(required=False)
     log = serializers.ListField(
@@ -340,6 +377,88 @@ def _hook_audits(agent, run, results, origin):
         )
 
 
+def begin_counters(run_id, image, filesystem):
+    run = BackupRun.objects.select_for_update().get(pk=run_id)
+    # Private accumulator shared with the Go ingest transaction. Keep fractions
+    # until seal, even across a restart. new_bytes can span several attempts.
+    if not filesystem:
+        logger.warning("Storage filesystem unknown for backup run %s", run_id)
+    run.counters["_ingest"] = {
+        "base": image.new_bytes,
+        "blocks": 0,
+        "bytes": 0,
+        "write_ns": 0,
+        "sync_ns": 0,
+        "fs": filesystem,
+    }
+    run.save(update_fields=["counters"])
+
+
+def record_write(run_id, size, timings):
+    run = BackupRun.objects.select_for_update().get(pk=run_id)
+    stats = run.counters.get("_ingest")
+    if stats is not None:
+        stats["blocks"] += 1
+        stats["bytes"] += size
+        for key in ("write_ns", "sync_ns"):
+            stats[key] += timings[key]
+        run.save(update_fields=["counters"])
+
+
+def public_counters(counters):
+    result = counters.copy()
+    result.pop("_legacy_cleanup", None)
+    stats = result.pop("_ingest", None)
+    if stats is not None:
+        result.update(
+            storage_fs=stats["fs"],
+            blocks_written=stats["blocks"],
+            bytes_transferred=stats["bytes"],
+            ingest_write_ms=stats["write_ns"] // 1_000_000,
+            fsync_ms=stats["sync_ns"] // 1_000_000,
+        )
+    return result
+
+
+def seal_counters(run_id, image, body):
+    """Called under the image lock after validation, before verification queues."""
+    from .blocks import BLOCK
+
+    run = BackupRun.objects.select_for_update().get(pk=run_id)
+    counters = public_counters(run.counters)
+    stats = run.counters.get("_ingest")
+    if stats and image.new_bytes - stats["base"] != stats["bytes"]:
+        # Mixed rollout with an older ingest binary. Never present a partial
+        # measurement as a complete one.
+        for key in ("blocks_written", "ingest_write_ms", "fsync_ms"):
+            counters.pop(key, None)
+        counters["bytes_transferred"] = image.new_bytes - stats["base"]
+        logger.warning("Incomplete ingest measurements for backup run %s", run_id)
+    if "counters" in body:
+        serializer = CountersSerializer(data=body["counters"])
+        if serializer.is_valid():
+            counters.update(serializer.validated_data)
+        else:
+            # Optional metering must never invalidate a complete restore point.
+            logger.warning("Invalid seal counters for backup run %s", run_id)
+    else:
+        counters["_legacy_cleanup"] = True
+    read = (image.raw_size + BLOCK - 1) // BLOCK
+    counters.update(blocks_read=read, bytes_read=image.raw_size)
+    if "blocks_written" in counters:
+        written = counters["blocks_written"]
+        # Sparse zero blocks are read but never looked up.
+        parts = image.sealed_parts if image.sealed_parts is not None else read
+        hits = max(0, parts - written)
+        counters.update(
+            blocks_new=written,
+            blocks_deduped=hits,
+            dedup_permille=hits * 1000 // parts if parts else 0,
+        )
+    run.counters = counters
+    run.save(update_fields=["counters"])
+
+
 def progress(request, grant, image):
     """PATCH progress/ (contract 5.6.1); the caller holds the image lock for a final."""
     serializer = ProgressSerializer(data=request.data)
@@ -348,9 +467,13 @@ def progress(request, grant, image):
     if grant.run_id is None or data["run"] != grant.run_id:
         return Response({"detail": "This is not the run of this grant."}, status=404)
     run = BackupRun.objects.select_for_update().get(pk=grant.run_id)
-    live = run.status in OPEN_RUNS and image.status in (
-        ImageStatus.WAITING,
-        ImageStatus.UPLOADING,
+    # A PATCH can have passed authorization before seal acquired the image
+    # lock. Read the committed state again after locking the run.
+    live = (
+        run.status in OPEN_RUNS
+        and Image.objects.filter(
+            pk=image.pk, status__in=(ImageStatus.WAITING, ImageStatus.UPLOADING)
+        ).exists()
     )
     final = data.get("final")
     if final and not live:
@@ -376,9 +499,20 @@ def progress(request, grant, image):
     if live:
         if "state" in data:
             run.status = data["state"]
-        for key in ("step", "pause_reason", "counters"):
+        for key in ("step", "pause_reason"):
             if key in data:
                 setattr(run, key, data[key])
+        if "counters" in data:
+            run.counters.update(data["counters"])
+    elif (
+        data.get("step") == "cleanup"
+        and data.get("counters")
+        and run.counters.pop("_legacy_cleanup", False)
+    ):
+        # Pre-seal-telemetry clients report their last worker times here.
+        for key, value in data["counters"].items():
+            if key not in ("blocks_read", "bytes_read", "blocks_new", "dedup_permille"):
+                run.counters[key] = value
     run.save()
     if fresh:
         from .resolver import effective
@@ -403,7 +537,10 @@ def progress(request, grant, image):
         if any(w["code"] == "smart" for w in warnings):
             pk = run.pk
             transaction.on_commit(lambda: settle(pk, ended=False), robust=True)
-    return Response({"cancel": run.cancel_requested})
+    response = {"cancel": run.cancel_requested}
+    if run.limits or run.paused_by_user:
+        response.update(paused=run.paused_by_user, limits=run.limits)
+    return Response(response)
 
 
 def stale_runs(now):

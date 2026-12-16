@@ -915,6 +915,18 @@ $(nginx_uwsgi_api)
         alias /rmm/api/ulrmm/ulrmm/private/;
     }
 
+    # finished recovery files and push archives. Django checked job, expiry,
+    # key session and step-up; the folder is 0710 and the files 0640 for the
+    # www-data group. add_header replaces the server level headers.
+    location /private/recovery/ {
+        internal;
+        alias /rmm/api/ulrmm/ulrmm/private/recovery/;
+        types { }
+        default_type application/octet-stream;
+        ${cors}
+$(nginx_headers "        " "${all_headers[@]}")
+    }
+
     location /assets/ {
         internal;
         alias /opt/ulrmm-reporting/assets/;

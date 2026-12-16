@@ -25,6 +25,7 @@ from ulrmm.permissions import agent_perm_check
 
 from .models import (
     ACTIVE_STATUSES,
+    CAPTURE_METHOD,
     LINUX_FILES_METHOD,
     LINUX_OFFLINE_METHOD,
     SELECTABLE_KINDS,
@@ -572,6 +573,48 @@ def queue_capture(profile, username, operator=None, trigger=Trigger.MANUAL):
         compression=compression[0],
         compression_level=compression[1],
     )
+    from . import protection, vault
+    from .resolver import rows
+    from rest_framework.exceptions import ValidationError
+
+    try:
+        rule, options = protection.select_rule(
+            profile, rows(profile.agent)[1].memberships, image.target
+        )
+        if rule:
+            if options.get("capture", {}).get("mode", "native") != "native":
+                engine = next(
+                    (
+                        c
+                        for c in rows(profile.agent)[1].capabilities
+                        if c["method"] == CAPTURE_METHOD
+                    ),
+                    None,
+                )
+                if not engine:
+                    failed = "Snapshot capture requires a phase 3 agent. Refresh the inventory."
+                else:
+                    native = {
+                        **engine,
+                        "stream_limit": settings.ULRMM_IMAGING_MAX_BYTES,
+                    }
+                    image.native = native
+                    image.disk_id, image.device_uuid = (
+                        native["source_id"],
+                        native["device_uuid"],
+                    )
+                    image.save(update_fields=["native", "disk_id", "device_uuid"])
+            elif native and native["method"] == CAPTURE_METHOD:
+                failed = "The capture policy changed. Refresh the inventory."
+            if not native or native["method"] == LINUX_OFFLINE_METHOD:
+                failed = "Encrypted policies require a storage v2 native agent."
+            else:
+                vault.bind(image, rule, options)
+                image.save(update_fields=["domain_ref", "storage_key", "protection"])
+        elif native and native["method"] == CAPTURE_METHOD:
+            failed = "Snapshot capture requires an encrypted policy."
+    except ValidationError as error:
+        failed = str(error.detail[0])[:255]
     audit(
         profile.agent,
         username,
@@ -682,6 +725,13 @@ def append_events():
                 )
                 prev = digest
             ImagingEvent.objects.bulk_create(rows)
+            anchor = getattr(settings, "ULRMM_IMAGING_AUDIT_ANCHOR", None)
+            if anchor:
+                from django.utils.module_loading import import_string
+
+                transaction.on_commit(
+                    lambda: import_string(anchor)(seq=seq, digest=prev), robust=True
+                )
             ImagingEventPending.objects.filter(pk__in=[e.pk for e in pending]).delete()
         return len(pending)
     except Exception:

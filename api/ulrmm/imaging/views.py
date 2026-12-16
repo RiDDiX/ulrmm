@@ -121,6 +121,7 @@ from .storage import (
     check_root,
     claim_store,
     directory,
+    filesystem_type,
     free_bytes,
     image_file,
     imaging_root,
@@ -239,6 +240,8 @@ def sync_state(agent, state):
 
 def run_row(run, show_output, log_from=None):
     """A run for an answer; hook output only for callers who may run scripts."""
+    from .runs import public_counters
+
     # the name the claim carried; a result without one looks the script up
     known = {
         (h["phase"], h["script_id"]): h["script_name"]
@@ -274,7 +277,12 @@ def run_row(run, show_output, log_from=None):
         "deferred_reason": run.deferred_reason,
         "reason": run.reason,
         "pause_reason": run.pause_reason,
-        "counters": run.counters,
+        "counters": public_counters(run.counters),
+        **(
+            {"paused_by_user": run.paused_by_user, "limits": run.limits}
+            if run.paused_by_user or run.limits
+            else {}
+        ),
         "warnings": run.warnings,
         "hooks": hooks,
         "output_hidden": not show_output,
@@ -992,14 +1000,22 @@ def _problem(detail, status):
     return Response({"detail": detail}, status=status)
 
 
-def _check_storage(image):
+def _check_storage(image, *, diagnose=False):
     internal = image.network_mode == "internal"
+
+    def inspect(fd):
+        if diagnose:
+            try:
+                return filesystem_type(fd)
+            except (OSError, IndexError):
+                return None
+
     try:
-        with directory(image.destination, internal=internal):
-            pass
+        with directory(image.destination, internal=internal) as fd:
+            return inspect(fd)
     except FileNotFoundError:
-        with directory(internal=internal):
-            pass
+        with directory(internal=internal) as fd:
+            return inspect(fd)
 
 
 def _token_digest(token):
@@ -1146,6 +1162,8 @@ def poll(request, pair_id):
     )
     if image is None:
         return _no_cache(Response(status=204))
+    if image.domain_ref:
+        return _problem("This capture requires a storage v2 native agent.", 409)
     if image.network_mode != pairing.network_mode:
         return _problem(MODE_CHANGED, 409)
     if not _identity_matches(image, pairing.device_uuid, pairing.disk_id):
@@ -1317,6 +1335,8 @@ def access(request, agent_id, image_id, direction):
         target=selected,
         expires_at__gt=now,
     ).update(expires_at=now)
+    if direction == CAPTURE and image.domain_ref:
+        return _problem("This capture requires a storage v2 native agent.", 409)
     if direction == CAPTURE:
         _image_identity(image, confirmation["device_uuid"], confirmation["disk_id"])
     secret = secrets.token_urlsafe(32)
@@ -1595,6 +1615,12 @@ def delete_image(request, agent_id, image_id):
     if image.status not in (ImageStatus.VERIFIED, ImageStatus.FAILED):
         return _problem("Only verified or failed images can be deleted.", 409)
     if refused := _kept(image):
+        if image.locked_until and image.locked_until > timezone.now():
+            audit(
+                agent,
+                request.user.username,
+                f"Delete denied by retention lock on {image.id}.",
+            )
         return refused
     if image.delete_after:
         return _refusal("This point is already waiting for its deletion.", "PENDING")
@@ -1865,7 +1891,7 @@ def transfer(request, transfer_id, operation=""):
             ).update(reason=CHANGED_PATH)
         return _problem(str(error.detail), 403)
     try:
-        _check_storage(image)
+        filesystem = _check_storage(image, diagnose=operation == "begin")
     except UnconfirmedStorage:
         if grant.direction == CAPTURE:
             Image.objects.filter(pk=image.pk, status=image.status).exclude(
@@ -1876,8 +1902,31 @@ def transfer(request, transfer_id, operation=""):
         return _problem("Imaging storage is unavailable.", 503)
     if metadata:
         return _transfer_metadata(grant, image)
-    response = _operate(request, grant, image, operation)
-    renewing = operation in ("data", "part", "parts", "parts/list")
+    from .unlock import Locked
+
+    try:
+        with transaction.atomic():
+            response = _operate(request, grant, image, operation)
+    except Locked:
+        audit(image.agent, "imaging", f"Locked key access denied for image {image.pk}.")
+        return _problem("Unlock this backup key first.", 423)
+    except OSError:
+        if not image.domain_ref:
+            raise
+        return _problem("Backup storage did not confirm durability.", 503)
+    if grant.run_id and operation == "begin" and response.status_code == 204:
+        from .runs import begin_counters
+
+        begin_counters(grant.run_id, image, filesystem)
+    elif grant.run_id and operation == "seal" and response.status_code == 202:
+        from .runs import seal_counters
+
+        seal_counters(grant.run_id, image, request.data)
+        if image.domain_ref:
+            from .protection import retain
+
+            retain(image)
+    renewing = operation in ("probe", "data", "part", "parts", "parts/list")
     if renewing and response.status_code in (200, 204):
         window = timedelta(hours=1)
         total = image.raw_size if image.native else image.size
@@ -1902,13 +1951,20 @@ def _operate(request, grant, image, operation):
             and image.status == ImageStatus.VERIFIED
             and not grant.completed_at
         ):
-            return blocks.part_list(request, image)
+            try:
+                return blocks.part_list(request, image)
+            except (blocks.CorruptBlock, FileNotFoundError):
+                return _problem("A required backup block is missing or corrupt.", 409)
         return _problem("This operation is unavailable for this transfer.", 409)
     if grant.direction == CAPTURE:
         if operation == "ingest":
             return blocks.ingest(request, grant, image)
+        if image.domain_ref:
+            from .checkpoints import operate
+
+            return operate(request, grant, image, operation)
         if image.native:
-            return blocks.capture(request, image, operation)
+            return blocks.capture(request, image, operation, grant.run_id)
         if operation == "complete" and request.method == "POST":
             return _complete_capture(request, image)
         if image.status not in (ImageStatus.WAITING, ImageStatus.UPLOADING):

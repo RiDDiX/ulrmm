@@ -531,6 +531,24 @@ class TestTexts(Base):
         for unit in ("rmm", "nats-api"):
             self.assertIn("Group=www-data\n", self.render(f"unit_text {unit}"), unit)
 
+    def test_recovery_files_leave_through_an_internal_location(self):
+        conf = self.render(
+            "rmm_nginx_conf api.example.com rmm.example.com /c/cert.pem /c/key.pem"
+        )
+        body = conf.split("location /private/recovery/ {\n", 1)[1].split("    }")[0]
+        for line in (
+            "internal;",
+            "alias /rmm/api/ulrmm/ulrmm/private/recovery/;",
+            "default_type application/octet-stream;",
+            'add_header "Access-Control-Allow-Origin" "https://rmm.example.com";',
+            "add_header X-Content-Type-Options nosniff always;",
+        ):
+            self.assertIn(f"        {line}\n", body)
+        # the api reaches the www-data group of the nginx workers
+        self.assertIn("user www-data;", self.render("nginx_conf_text"))
+        dockerfile = (DOCKER / "Dockerfile").read_text()
+        self.assertIn("useradd -u 1000 -G www-data ", dockerfile)
+
     def test_docker_sites_name_services_not_sockets(self):
         entry = (DOCKER / "nginx" / "entrypoint.sh").read_text()
         render = re.search(r"^render\(\) \{\n.*?^\}\n", entry, re.S | re.M).group(0)
@@ -813,8 +831,9 @@ class TestIpMode(Base):
         self.assertEqual(r.stdout.split()[-2:], ["mesh.ex.com", "443"])
 
     def test_default_output_is_unchanged(self):
-        # sha256 of these renders before IP mode existed; any change to a
-        # default install's nginx sites or MeshCentral config shows up here
+        # sha256 of these renders before IP mode existed, plus the recovery
+        # location; any change to a default install's nginx sites or
+        # MeshCentral config shows up here
         sites = (
             # the curve list follows the host's OpenSSL
             "nginx_ecdh_curve() { echo X25519:prime256v1:secp384r1; }\n"
@@ -826,7 +845,7 @@ class TestIpMode(Base):
         r = self.lib(sites)
         self.assertEqual(
             hashlib.sha256(r.stdout.encode()).hexdigest(),
-            "00d3e0181647ef6c0ed07f00f33924dac93be0a3b27000cedde188cd408faebd",
+            "879c7e34146c3f46dc7b79d2949095e6b8c3252e61a0f8eeb7dbbff831c35ca5",
         )
         jq = re.search(r"^jq -n --arg mesh .*?^}'", INSTALL.read_text(), re.S | re.M)
         r = self.bash(

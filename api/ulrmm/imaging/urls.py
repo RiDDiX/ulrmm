@@ -3,10 +3,24 @@
 
 from django.urls import path
 
-from . import policies, views
+from . import policies, views, protection, recovery, signing
 from .models import Transfer
 
 urlpatterns = [
+    path("signing/<str:action>/", signing.admin),
+    path("recovery/drivers/", recovery.drivers),
+    path("recovery/media/<uuid:profile_id>/<str:operation>/", recovery.media),
+    path("recovery/file/<str:token>/", recovery.fetch),
+    path("recovery/<uuid:image_id>/<str:action>/", recovery.point_action),
+    path("protection/targets/<int:pk>/", protection.configure, {"kind": "target"}),
+    path("protection/policies/<int:pk>/", protection.configure, {"kind": "policy"}),
+    path("keys/<uuid:key_id>/unlock/", protection.session, {"action": "unlock"}),
+    path("keys/<uuid:key_id>/lock/", protection.session, {"action": "lock"}),
+    path("locks/<uuid:image_id>/release/", protection.release),
+    path("agents/<str:agent_id>/runs/<uuid:run_id>/control/", protection.control),
+    path(
+        "agents/<str:agent_id>/images/<uuid:image_id>/synthetic/", protection.synthetic
+    ),
     path("storage/", views.storage),
     path("protection/", views.protection),
     path("scrub/", views.scrub_status),
@@ -70,5 +84,14 @@ urlpatterns = [
 
 urlpatterns += [
     path("transfers/<uuid:transfer_id>/" + op + "/", views.transfer, {"operation": op})
-    for op in ("begin", "part", "parts", "parts/list", "seal", "progress", "ingest")
+    for op in (
+        "probe",
+        "begin",
+        "part",
+        "parts",
+        "parts/list",
+        "seal",
+        "progress",
+        "ingest",
+    )
 ]

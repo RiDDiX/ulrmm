@@ -5,6 +5,8 @@ from django.urls import path
 
 from deploy.integrity import Integrity
 from imaging.native import NativeConfig, NativePoll
+from imaging.recovery import AgentRestore
+from imaging.signing import DriverChannel
 
 from . import views
 
@@ -34,6 +36,8 @@ PER_AGENT = {
     "drivers": views.Drivers,
     "imaging": NativePoll,
     "imaging/config": NativeConfig,
+    "imaging/recovery": AgentRestore,
+    "imaging/drivers": DriverChannel,
     "security-event": views.SecurityEventReport,
     "cert": views.AgentCert,
     "identity": views.AgentIdentityView,

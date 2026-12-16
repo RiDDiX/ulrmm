@@ -17,12 +17,13 @@ FROM python:3.12-slim-bookworm AS api
 LABEL org.opencontainers.image.licenses="FSL-1.1-ALv2" \
       org.opencontainers.image.source="https://github.com/RiDDiX/ulrmm"
 # nsis: the agents service builds the Windows setups; osslsigncode signs them
-# when Windows signing is configured
+# when Windows signing is configured. Group www-data (gid 33, as in the nginx
+# image) lets the api hand finished recovery files to nginx and nobody else.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       git openssl curl ca-certificates postgresql-client jq \
       libpango-1.0-0 libpangoft2-1.0-0 nsis osslsigncode && \
     rm -rf /var/lib/apt/lists/* && \
-    useradd -u 1000 -m -s /bin/bash ulrmm
+    useradd -u 1000 -G www-data -m -s /bin/bash ulrmm
 COPY --from=api-builder /rmm/api/env /rmm/api/env
 COPY LICENSE.md NOTICE.md THIRD_PARTY_NOTICES.md /usr/share/doc/ulrmm/
 COPY --chown=ulrmm:ulrmm VERSION /rmm/VERSION

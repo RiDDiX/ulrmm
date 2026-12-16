@@ -16,11 +16,30 @@ class Command(BaseCommand):
         "event or an event whose audit row is gone"
     )
 
+    def add_arguments(self, parser):
+        parser.add_argument(
+            "--anchor",
+            help="Previously exported sequence:sha256 held outside this database",
+        )
+
     def handle(self, *args, **options):
         from imaging.service import chain_report
 
         report = chain_report()
         findings = []
+        if options.get("anchor"):
+            from imaging.models import ImagingEvent
+
+            n, _, expected = options["anchor"].partition(":")
+            if not (
+                n.isascii()
+                and n.isdigit()
+                and 1 <= len(n) <= 18
+                and ImagingEvent.objects.filter(seq=int(n), hash=expected).exists()
+            ):
+                raise CommandError(
+                    "The independently retained imaging audit head is missing or different."
+                )
         if report["breaks"]:
             findings.append(
                 f"Imaging event chain broken at {len(report['breaks'])} row(s): "

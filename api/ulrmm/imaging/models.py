@@ -35,7 +35,13 @@ METHODS = {
     "darwin": {MACOS_METHOD},
 }
 # wbadmin and the volume methods: stream length is not the disk size
-STREAM_METHODS = {WINDOWS_METHOD, LINUX_FILES_METHOD, WINDOWS_VSS_METHOD}
+CAPTURE_METHOD = "native-stream-v3"
+STREAM_METHODS = {
+    CAPTURE_METHOD,
+    WINDOWS_METHOD,
+    LINUX_FILES_METHOD,
+    WINDOWS_VSS_METHOD,
+}
 # all-zero blocks are not sent: part indices may skip
 SPARSE_METHODS = {WINDOWS_VSS_METHOD}
 VOLUME_KINDS = ("system", "extra", "network", "unsupported", "unmounted")
@@ -115,12 +121,26 @@ class PauseReason(models.TextChoices):
     NONE = ""
     NETWORK = "network"
     BATTERY = "battery"
+    MANUAL = "manual"
 
 
 OPEN_RUNS = (RunStatus.RUNNING, RunStatus.PAUSED)
 
 
+class StorageKey(models.Model):
+    """An immutable key generation. Old points retain their generation."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    mode = models.CharField(max_length=8)
+    wrapped = models.TextField()
+    kdf = models.JSONField(default=dict)
+    verifier = models.CharField(max_length=64)
+    created_at = models.DateTimeField(default=django_timezone.now)
+
+
 class StorageTarget(models.Model):
+    protection = models.JSONField(default=dict, db_default={})
+    storage_key = models.ForeignKey(StorageKey, null=True, on_delete=models.PROTECT)
     name = models.CharField(max_length=64, unique=True)
     kind = models.CharField(
         max_length=8, choices=TargetKind.choices, default=TargetKind.SERVER
@@ -184,7 +204,11 @@ class Profile(models.Model):
 
 
 class Image(models.Model):
+    storage_key = models.ForeignKey(StorageKey, null=True, on_delete=models.PROTECT)
+    domain_ref = models.UUIDField(null=True, db_index=True)
+    protection = models.JSONField(default=dict, db_default={})
     native = models.JSONField(null=True)
+    capture_manifest = models.JSONField(null=True)
     operator = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL
     )
@@ -296,6 +320,8 @@ class NativeInventory(models.Model):
 
 
 class BackupPolicy(models.Model):
+    protection = models.JSONField(default=dict, db_default={})
+    storage_key = models.ForeignKey(StorageKey, null=True, on_delete=models.PROTECT)
     name = models.CharField(max_length=100)
     owner = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL
@@ -439,6 +465,8 @@ class PolicyChangeHold(models.Model):
 
 
 class BackupRun(models.Model):
+    paused_by_user = models.BooleanField(default=False, db_default=False)
+    limits = models.JSONField(default=dict, db_default={})
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     image = models.ForeignKey(Image, related_name="runs", on_delete=models.CASCADE)
     trigger = models.CharField(max_length=8, choices=Trigger.choices)
@@ -541,3 +569,118 @@ class ImagingEventPending(models.Model):
     actor = models.CharField(max_length=255)
     kind = models.CharField(max_length=32)
     data = models.TextField()
+
+
+class RecoveryDriver(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=80)
+    version = models.CharField(max_length=64)
+    tags = models.JSONField(default=list)
+    digest = models.CharField(max_length=64, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["name", "version"], name="recovery_driver_version"
+            )
+        ]
+
+
+class RecoveryProfile(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    image = models.ForeignKey(Image, on_delete=models.CASCADE)
+    digest = models.CharField(max_length=64, unique=True)
+    options = models.JSONField(default=dict)
+    expires_at = models.DateTimeField(db_index=True)
+    max_uses = models.PositiveIntegerField(default=1)
+    uses = models.PositiveIntegerField(default=0)
+    revoked = models.BooleanField(default=False)
+
+
+class RecoveryJob(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    image = models.ForeignKey(Image, on_delete=models.CASCADE)
+    profile = models.ForeignKey(RecoveryProfile, on_delete=models.CASCADE, null=True)
+    target = models.ForeignKey("agents.Agent", on_delete=models.CASCADE, null=True)
+    operation = models.CharField(max_length=16)
+    actor = models.CharField(max_length=200)
+    status = models.CharField(max_length=40, default="queued", db_index=True)
+    options = models.JSONField(default=dict)
+    result = models.JSONField(default=dict)
+    ticket = models.CharField(max_length=64, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(db_index=True)
+
+
+class SigningProvider(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    kind = models.CharField(max_length=32)
+    name = models.CharField(max_length=96)
+    options = models.JSONField(default=dict)
+    encrypted = models.TextField()
+    chain = models.TextField(blank=True)
+    expires_at = models.DateTimeField(null=True)
+    revoked = models.BooleanField(default=False)
+    warning = models.IntegerField(default=-1)
+    last_test = models.CharField(max_length=128, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class SigningArtifact(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    provider = models.ForeignKey(SigningProvider, on_delete=models.PROTECT)
+    authority = models.ForeignKey(
+        SigningProvider, on_delete=models.PROTECT, related_name="manifests"
+    )
+    name = models.CharField(max_length=128)
+    actor = models.CharField(max_length=256)
+    status = models.CharField(max_length=32, default="queued")
+    detail = models.CharField(max_length=160, blank=True)
+    test = models.BooleanField(default=False)
+    source_digest = models.CharField(max_length=64)
+    manifest = models.TextField(blank=True)
+    signature = models.TextField(blank=True)
+    submission = models.CharField(max_length=128, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    started_at = models.DateTimeField(null=True)
+
+
+class DriverHost(models.Model):
+    agent = models.OneToOneField("agents.Agent", on_delete=models.CASCADE)
+    authority = models.ForeignKey(SigningProvider, on_delete=models.PROTECT, null=True)
+    telemetry = models.JSONField(default=dict)
+    seen = models.DateTimeField(null=True)
+
+
+class DriverRollout(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    artifact = models.ForeignKey(SigningArtifact, on_delete=models.PROTECT)
+    wave = models.CharField(max_length=16, default="canary")
+    paused = models.BooleanField(default=False)
+    reason = models.CharField(max_length=160, blank=True)
+    soak_seconds = models.PositiveIntegerField()
+    error_percent = models.PositiveSmallIntegerField()
+    watchdog_seconds = models.PositiveIntegerField()
+    allow_unsigned_or_test_signed_kernel_driver = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class DriverAssignment(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    rollout = models.ForeignKey(DriverRollout, on_delete=models.CASCADE)
+    host = models.ForeignKey(DriverHost, on_delete=models.CASCADE)
+    wave = models.CharField(max_length=16)
+    status = models.CharField(max_length=24, default="waiting")
+    detail = models.CharField(max_length=256, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["rollout", "host"], name="driver_once"),
+            models.UniqueConstraint(
+                fields=["host"],
+                condition=Q(status="activating"),
+                name="driver_one_activation",
+            ),
+        ]
