@@ -132,7 +132,7 @@ jobs:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
           if [ -z "$GITEA_TOKEN" ]; then
-            echo "GITEA_TOKEN is not set, no Gitea release"
+            echo "::warning title=Gitea mirror skipped::GITEA_TOKEN is missing. This job publishes no Gitea release or assets. Use the signed GitHub release."
             exit 0
           fi
           api=https://git.riddix.de/api/v1/repos/RiDDiX/ulrmm/releases
@@ -140,7 +140,10 @@ jobs:
             '{tag_name: $tag, name: $tag, target_commitish: $sha, body: $notes}')
           id=$(curl -fsS -X POST "$api" -H "Authorization: token $GITEA_TOKEN" -H 'Content-Type: application/json' \
             -d "$body" | jq -r .id)
-          [ -n "$id" ] && [ "$id" != null ] || { echo "Gitea did not create the release"; exit 1; }
+          if [ -z "$id" ] || [ "$id" = null ]; then
+            echo "Gitea did not create the release"
+            exit 1
+          fi
           for f in dist/ulrmm-*; do
             curl -fsS -X POST "${api}/${id}/assets?name=$(basename "$f")" \
               -H "Authorization: token $GITEA_TOKEN" -F "attachment=@${f}" >/dev/null

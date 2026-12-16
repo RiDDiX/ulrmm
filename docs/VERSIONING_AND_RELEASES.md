@@ -113,6 +113,18 @@ build and sign them. Deploying the server from git remains possible. Every repos
 a `CHANGELOG.md` (`## <version> (<date>)` headings, `- ` items; the script
 library uses `## <date>`). The dashboard's About panel shows all four.
 
+GitHub is the primary release source. Gitea is an optional fallback. On
+`v2.14.12.2026` the mirror had the Git tag but no release or assets because
+`GITEA_TOKEN` was absent from the job. The mirror step now emits a workflow
+warning when the token is missing. A green build alone cannot certify the mirror.
+
+For each release, verify the GitHub tag, signed manifest, checksums and assets.
+Check the Gitea release for the same tag and compare the file names and hashes
+with GitHub before advertising fallback availability. On a skip, record the
+gap in the release log and use GitHub. An authorized release administrator can
+restore the Actions secret through secret management and mirror the original
+signed assets, then repeat the comparison. Never put tokens into source or logs.
+
 1. Set `VERSION` in the server repository to what
    `python3 riddix/scripts/check_versions.py --next` prints. That is the whole
    version bump.

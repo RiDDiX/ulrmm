@@ -43,9 +43,9 @@ class Command(BaseCommand):
                 )
             else:
                 already = list(
-                    Agent.objects.filter(maintenance_mode=True).values_list(
-                        "pk", flat=True
-                    )
+                    Agent.objects.filter(maintenance_mode=True)
+                    .order_by("pk")
+                    .values_list("pk", flat=True)
                 )
                 self._write_state(already)
             Agent.objects.update(maintenance_mode=True)
