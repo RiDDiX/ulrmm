@@ -1,5 +1,29 @@
 # Server changelog
 
+## 1.16.12.2026 (2026-12-16)
+
+- agents update to 1.16.12.2026
+- backups: encrypted storage. A policy can store new points with AES-256-GCM per block. The server keeps the key (escrow), or only a passphrase opens it and an administrator unlocks it for at most 15 minutes. Deduplication can be limited to a device, site, client or the whole installation. It needs an agent from this release; existing points stay readable and unencrypted
+- backups: retention locks in two modes. Governance can be lifted with a reason, compliance cannot be shortened in the application. They do not protect against direct access to the database or the disk
+- backups: policies can back up a whole disk, a partition or selected files, with exclusions and a limited local buffer
+- recovery: administrators browse and search a verified point, download files or folders, push them to a device of the same client, export a disk as RAW, QCOW2, VHDX or VMDK, test-boot an image without network and create recovery media. Every action needs HTTPS and the two-factor code
+- recovery: downloads, exports and push archives are built by a worker, one at a time, and sent by nginx. They are plain text on the server and are removed after 24 hours (`RECOVERY_EXPORT_TTL_SECONDS`) or with **Delete export**. A download that is already running does not stop when the key is locked or the file expires
+- recovery: file points get an encrypted index of up to 5 million entries. Names that are not UTF-8 can only be downloaded through their folder
+- signing: code and driver signing with an internal PKI, own certificates or an external provider, and a staged driver rollout that pauses on errors
+- backups: the block cleanup no longer stops for a whole domain while one device waits for its next backup
+- release: the workflow warns when the Gitea mirror is skipped because its token is missing
+
+### Changes in behaviour
+
+- migrations imaging 0013 to 0016. An older server version cannot read the new encrypted points
+- `update.sh` writes the API site again, with the internal nginx location `/private/recovery/`
+- Docker: the API image must be updated; its user is now in the group `www-data`, so nginx can read finished recovery files
+- test boot and some disk formats need qemu and libguestfs on the server; without them the job says what is missing
+
+### Known limits
+
+- not tested on real systems yet: disk capture and restore on Windows and macOS hardware, ZFS, the Windows kernel driver (source only, not signed), Secure Boot enrolment and the external signing providers
+
 ## 2.14.12.2026 (2026-12-14)
 
 - update: updating an installation older than 1.14.12.2026 stopped with "building nats-api ... failed. Nothing was changed.": the installed `update.sh` leaves out the new package of the block upload. The package now lives in `natsapi/ingest/`, which every `update.sh` already takes, and `update.sh` replaces itself before the build
