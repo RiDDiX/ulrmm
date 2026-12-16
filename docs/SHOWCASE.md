@@ -1,6 +1,6 @@
 # UniversalLocal RMM: feature showcase
 
-The screenshots are from version 3.09.10.2026, agent 2.09.10.2026. Self-hosted remote monitoring and management with agents for Windows, Linux, macOS and FreeBSD/TrueNAS.
+The screenshots are from version 2.16.12.2026, agent 1.16.12.2026. Self-hosted remote monitoring and management with agents for Windows, Linux, macOS and FreeBSD/TrueNAS.
 
 UniversalLocal RMM is a self-hosted remote monitoring and management system. The server is a Django API with a Vue 3 dashboard, the endpoints run a Go agent, and remote access goes through MeshCentral, which the installer sets up, and, optionally, a self-hosted RustDesk server.
 
@@ -8,14 +8,14 @@ Device data, scripts, credentials and recovery keys are stored on your own serve
 
 | | |
 |---:|:---|
-| **3** | platforms: Windows, Linux, macOS |
+| **4** | agent platforms: Windows, Linux, macOS, FreeBSD/TrueNAS |
 | **216** | scripts in the script library |
-| **9** | check types |
+| **12** | check types |
 | **7** | notification channel types |
-| **11** | Linux/macOS package managers |
-| **88** | permission flags per role |
+| **12** | package managers on Linux, macOS and FreeBSD |
+| **92** | permission flags per role |
 
-> All screenshots come from a demo installation of version 3.09.10.2026 with fictional companies and sample data. Supported agent platforms are Windows, Linux, macOS and FreeBSD/TrueNAS. The device nw-app01 is a real Linux agent (Debian 12) connected to that installation: its terminal, process list, services, logs, script output, live CPU/memory and patch list are real agent output. The other devices are sample data written through the server's own models and parsers.
+> All screenshots come from a demo installation of version 2.16.12.2026 with fictional companies and sample data. Supported agent platforms are Windows, Linux, macOS and FreeBSD/TrueNAS. The device nw-app01 is a real Linux agent (Debian 12) connected to that installation: its terminal, process list, services, logs, script output, live CPU/memory and patch list are real agent output. The other devices, and all backups, are sample data written through the server's own models and parsers.
 
 PDF versions: [English](UniversalLocal-RMM-Showcase-EN.pdf), [Deutsch](UniversalLocal-RMM-Showcase-DE.pdf).
 
@@ -30,15 +30,16 @@ PDF versions: [English](UniversalLocal-RMM-Showcase-EN.pdf), [Deutsch](Universal
 7. [Checks, tasks and policies](#checks)
 8. [Alerts and notifications](#alerts)
 9. [Patch management and app updates](#patches)
-10. [Software inventory and packages](#software)
-11. [Vulnerabilities, encryption and credentials](#security)
-12. [Assets and licenses](#assets)
-13. [Network monitoring, discovery and integrations](#network)
-14. [Performance, history and timeline](#history)
-15. [Groups, tags and roles](#access)
-16. [Agents](#agents)
-17. [Reporting](#reporting)
-18. [Branding, RustDesk and dark mode](#branding)
+10. [Backup and recovery](#backup)
+11. [Software inventory and packages](#software)
+12. [Vulnerabilities, encryption and credentials](#security)
+13. [Assets and licenses](#assets)
+14. [Network monitoring, discovery and integrations](#network)
+15. [Performance, history and timeline](#history)
+16. [Groups, tags and roles](#access)
+17. [Agents](#agents)
+18. [Reporting](#reporting)
+19. [Branding, RustDesk and dark mode](#branding)
 
 <a id="signin"></a>
 
@@ -61,9 +62,9 @@ Local accounts always sign in with a password and a TOTP code. Single sign-on th
 
 ## 2. Overview board
 
-Each user builds a personal board from 14 widget types. Changes are saved per user; one click restores the default board.
+Each user builds a personal board from 15 widget types. Changes are saved per user; one click restores the default board.
 
-- Widgets: fleet, alerts, offline devices, patches, checks, activity, vulnerabilities, network devices, top CPU, top memory, discovery, groups, encryption and notes.
+- Widgets: fleet, alerts, offline devices, patches, checks, activity, vulnerabilities, network devices, top CPU, top memory, discovery, groups, encryption, pending actions and notes.
 - Each widget only shows data the user's role is allowed to see.
 
 ![Overview board](showcase/overview.png)
@@ -98,13 +99,13 @@ One table for every client and site, with status, checks, patch state, backup st
 
 ## 4. Device page
 
-Double-clicking a device opens its own page with everything about it on 16 tabs.
+Double-clicking a device opens its own page with everything about it on 18 tabs.
 
 - Overview: live CPU and memory, disks, hardware, network with Wake-on-LAN readiness, asset and warranty, security, hardware health and system.
 - Security: antivirus and Defender state, signature age and firewall; on macOS also Gatekeeper, SIP and FileVault.
 - Hardware health: SMART/NVMe wear and temperatures, battery wear and cycle count.
 - Switch, port and VLAN appear when a UniFi or OPNsense integration knows the device.
-- Tabs: Overview, Performance, Checks, Tasks, Patches, Software, History, Notes, and under More: Apps (macOS), Vulnerabilities, Timeline, Vault, Assets (Windows), Encryption, Debug and Audit.
+- Tabs: Overview, Performance, Checks, Tasks, Patches, Software, History, Notes, and under More: Apps (macOS), Drivers (Windows), Vulnerabilities, Timeline, Vault, Assets (Windows), Encryption, Backups, Debug and Audit.
 
 ![Windows laptop](showcase/device-overview-windows.png)
 *Windows laptop*
@@ -163,7 +164,7 @@ A library of 216 ready-made scripts (109 for Windows, 74 for Linux, 33 for macOS
 
 Checks watch the device, tasks act on schedules or failures, and policies roll both out to whole clients or sites.
 
-- Nine check types: disk space, ping, CPU load, memory, Windows service, script, event log, security and hardware health, each with a history graph.
+- Twelve check types: disk space, ping, CPU load, memory, Windows service, script, event log, security, hardware health, systemd unit, container and metric threshold, each with a history.
 - Alerts per check by email, SMS and on the dashboard.
 - Tasks (Windows Task Scheduler): daily, weekly, monthly, monthly by weekday, on check failure, manual, run once and onboarding.
 - Policies bundle checks, tasks and a patch policy, apply to clients, sites or as server/workstation default, and inherit downwards.
@@ -183,7 +184,7 @@ Checks watch the device, tasks act on schedules or failures, and policies roll b
 
 Alerts collect everything that needs attention; notification routes deliver it to the right channel.
 
-- Alert types: availability, check, task, custom, network and agent, in three severities; snooze, resolve and bulk actions.
+- Alert types: availability, check, task, custom, network, agent, backup and VLAN, in three severities; snooze, resolve and bulk actions.
 - Alert templates run a script, a server action or a REST call on failure and on resolve.
 - Notification channels: Matrix, Telegram, ntfy, Slack, Microsoft Teams, webhook and email.
 - Routes filter by severity and source, with escalation, quiet hours, muting during maintenance and a delivery history.
@@ -201,10 +202,10 @@ Alerts collect everything that needs attention; notification routes deliver it t
 
 ## 9. Patch management and app updates
 
-Operating system patches on all three platforms, third-party app updates, and schedules that wake devices to install them.
+Operating system patches on every agent platform, third-party app updates, and schedules that wake devices to install them.
 
 - Windows Update: scan, approve by severity through policies, install on a schedule or right away, reboot rules.
-- Linux and macOS: apt, dnf, yum, zypper, pacman, apk, flatpak, snap, Homebrew, Homebrew casks and softwareupdate.
+- Linux, macOS and FreeBSD: apt, dnf, yum, zypper, pacman, apk, flatpak, snap, pkg, Homebrew, Homebrew casks and softwareupdate.
 - Third-party apps through winget (Windows), Homebrew and the Mac App Store (macOS), with an update hour, a limit per run, exclusions and per-site overrides.
 - Maintenance & power: maintenance windows, sleep and wake schedules that wake devices, scan, install approved updates and put them back to sleep.
 
@@ -226,14 +227,38 @@ Operating system patches on all three platforms, third-party app updates, and sc
 ![Maintenance and power schedules](showcase/maintenance-power.png)
 *Maintenance and power schedules*
 
+<a id="backup"></a>
+
+## 10. Backup and recovery
+
+System images of Windows, Linux and macOS devices on your own storage, managed through policies and checked again after they were stored.
+
+- Live backup of Windows 11 and Windows Server 2025 (build 26100 or later, BitLocker off) and of Linux with ext4; on a Mac through Time Machine on a dedicated disk. Each device shows whether it is ready and why not.
+- Policies for all devices, a client, site, group, tag or single devices: schedules, windows, retention, bandwidth limits and hooks.
+- Optional AES-256-GCM encryption on the device, with the key on the server or only with you, and deduplicated storage.
+- Restore single files, boot recovery media for a whole disk, test-boot an image or export it as raw, qcow2, vhdx or vmdk.
+- Not tested on real systems yet: disk capture and restore on Windows and macOS hardware, and ZFS. Run a test restore on spare hardware first.
+
+![Backup state of the fleet](showcase/backups.png)
+*Backup state of the fleet*
+
+![Backups of one device](showcase/device-backups.png)
+*Backups of one device*
+
+![Backup policies](showcase/backup-policies.png)
+*Backup policies*
+
+![Integrity of the stored blocks](showcase/backup-integrity.png)
+*Integrity of the stored blocks*
+
 <a id="software"></a>
 
-## 10. Software inventory and packages
+## 11. Software inventory and packages
 
 See what is installed, remove it, and roll out your own installers.
 
 - Installed software per device with uninstall; Chocolatey installs on Windows.
-- Software packages: upload .exe, .msi, .msix/.appx, .pkg, .deb or .rpm and install them on one device or in bulk.
+- Software catalog: upload .exe, .msi, .msix/.appx, .pkg, .deb, .rpm, Windows driver packages or archives with a setup command and install them on one device or in bulk.
 - On Windows a package runs as SYSTEM or as the logged-in user.
 - The device checks each file against its SHA-256 and signature before it runs it; uploading needs the 60-minute two-factor unlock.
 
@@ -245,7 +270,7 @@ See what is installed, remove it, and roll out your own installers.
 
 <a id="security"></a>
 
-## 11. Vulnerabilities, encryption and credentials
+## 12. Vulnerabilities, encryption and credentials
 
 Find known vulnerabilities, store recovery keys and local admin passwords encrypted, and notice when an agent goes missing.
 
@@ -275,7 +300,7 @@ Find known vulnerabilities, store recovery keys and local admin passwords encryp
 
 <a id="assets"></a>
 
-## 12. Assets and licenses
+## 13. Assets and licenses
 
 Track what you own and what you have paid for.
 
@@ -288,11 +313,12 @@ Track what you own and what you have paid for.
 
 <a id="network"></a>
 
-## 13. Network monitoring, discovery and integrations
+## 14. Network monitoring, discovery and integrations
 
 Watch devices that cannot run an agent, find what is on the network, and pull VLANs and switch ports from UniFi and OPNsense.
 
 - Agentless monitoring from the server: ping, TCP ports, SNMP v2c/v3 (interface state, printer toner), HTTP(S) with expected status and certificate expiry, DNS with expected addresses; up to 256 devices.
+- Device types for switches, printers, access points, NAS and more, and VLANs per site with a check that flags devices in the wrong VLAN.
 - Network discovery sweeps subnets for open ports and SNMP and matches each address to an agent or a monitored device; from the result you install an agent or start monitoring.
 - UniFi and OPNsense sync clients, VLANs, ARP tables, switch ports, access points and SSIDs.
 
@@ -307,7 +333,7 @@ Watch devices that cannot run an agent, find what is on the network, and pull VL
 
 <a id="history"></a>
 
-## 14. Performance, history and timeline
+## 15. Performance, history and timeline
 
 Stored samples and a complete record of what happened on each device.
 
@@ -326,13 +352,13 @@ Stored samples and a complete record of what happened on each device.
 
 <a id="access"></a>
 
-## 15. Groups, tags and roles
+## 16. Groups, tags and roles
 
 Organise devices and decide who may do what.
 
 - Coloured tags and device groups, static or dynamic; dynamic groups use all/any rules on status, software, version and custom fields.
 - Groups and tags filter the device list and target bulk actions.
-- Roles with 88 permission flags and limits to chosen clients and sites; API keys and user sessions.
+- Roles with 92 permission flags and limits to chosen clients and sites; API keys and user sessions.
 
 ![Device groups](showcase/device-groups.png)
 *Device groups*
@@ -342,11 +368,11 @@ Organise devices and decide who may do what.
 
 <a id="agents"></a>
 
-## 16. Agents
+## 17. Agents
 
 Installers for every platform, built and optionally signed on your own server.
 
-- Windows, Linux and macOS; 64-bit, 32-bit and ARM; standard EXE or PowerShell on Windows; installer tokens with an expiry.
+- Windows, Linux, macOS and FreeBSD/TrueNAS; 64-bit, 32-bit and ARM, depending on the platform; standard EXE or PowerShell on Windows; installer tokens with an expiry.
 - Deployment links per client and site, automatic agent updates and recovery.
 - Self-heal: a watchdog restarts the agent and restores its binary when it was changed or removed.
 - Branding (product name, publisher, service names) is built into the agents.
@@ -356,7 +382,7 @@ Installers for every platform, built and optionally signed on your own server.
 
 <a id="reporting"></a>
 
-## 17. Reporting
+## 18. Reporting
 
 Report templates in Markdown or HTML with data queries, run on demand or on a schedule.
 
@@ -368,7 +394,7 @@ Report templates in Markdown or HTML with data queries, run on demand or on a sc
 
 <a id="branding"></a>
 
-## 18. Branding, RustDesk and dark mode
+## 19. Branding, RustDesk and dark mode
 
 Put your own name and logo on the dashboard and the agents. Branding does not change the license: a commercial offering to others that competes with the software is a Competing Use under LICENSE.md, which alone is binding.
 
