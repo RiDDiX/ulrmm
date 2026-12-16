@@ -45,7 +45,7 @@ The restore grant chooses what is restored: the system disk, or one volume of an
 
 1. Prepare a blank target disk with the source's logical sector size. For the system disk it must hold at least the size shown in the restore dialog; for a volume at least the volume plus 2 MiB. Keep the original disk detached while the restored disk is in use: the restored disk carries the same identifiers.
 2. Boot the target machine into the ULRMM recovery media in UEFI mode with `ulrmm.recovery=1`. Run `--identify restore --disk-id "$target_disk_id"` and note the size and sector size.
-3. Open **Restore** on the point. Under **Restore** keep **System disk** or choose **Volume D:**. Enter the target device, its DMI UUID, the disk ID, the size and the sector size, and complete the two-factor prompt.
+3. Choose **Restore → Authorize offline restore…** (**Restore…** for users who are not superusers) on the point. Under **Restore** keep **System disk** or choose **Volume D:**. Enter the target device, its DMI UUID, the disk ID, the size and the sector size, and complete the two-factor prompt.
 4. Run the recovery command from [Linux whole-disk restore](CLIENT_IMAGING.md#linux-whole-disk-restore) without `--staging-dir`. The helper checks the part list of the point and that the target is blank, then asks for the phrase `RESTORE <transfer> <disk>`. For the system disk it writes the recorded partition table, adjusted to the size of the target, and every partition; for a volume it writes a new partition table with the volume as its only partition. Zero areas are cleared on the target. It reads the written blocks back and compares them with the point before it reports completion.
 5. Boot the restored system disk, or attach the restored volume to the machine that needs it.
 

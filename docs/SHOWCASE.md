@@ -73,13 +73,14 @@ Each user builds a personal board from 14 widget types. Changes are saved per us
 
 ## 3. Devices workspace
 
-One table for every client and site, with status, checks, patch state and tags at a glance.
+One table for every client and site, with status, checks, patch state, backup state and tags at a glance.
 
 - Filter by client and site, switch between all devices, devices that need attention, servers and workstations.
 - Quick filters for failing checks, pending or failed patches, pending actions, reboot needed, online, offline and overdue.
 - Choose columns and export the table as CSV.
 - Fleet health summarises failing checks, overdue agents, pending patches, active alerts, last check-in and agent versions.
-- A click opens a side panel with Remote control, Terminal and Run script; a right-click opens the full action menu.
+- Remote Control and Remote Tools start directly from a row.
+- A click opens a side panel with Remote Control, Remote Tools and Run script; a right-click opens the full action menu.
 
 ![Devices](showcase/devices.png)
 *Devices*
@@ -118,9 +119,9 @@ Double-clicking a device opens its own page with everything about it on 16 tabs.
 
 ## 5. Remote access
 
-Take control of the desktop through MeshCentral, VNC or RustDesk, or work in the background without disturbing the user.
+Remote Control opens the desktop through MeshCentral, RustDesk or VNC. Remote Tools work in the background without disturbing the user.
 
-- Remote background: terminal, file browser, services, processes, event log (Windows), logs from journalctl or log show (Linux/macOS) and registry (Windows).
+- Remote Tools: terminal, file browser, services, processes, event log (Windows), logs from journalctl or log show (Linux/macOS) and registry (Windows).
 - The terminal runs through the agent itself or through MeshCentral.
 - RustDesk: deploy or reconfigure the client from the action menu and connect to it; the server can also run its own RustDesk server.
 

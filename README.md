@@ -241,7 +241,7 @@ also as PDF in [English](docs/UniversalLocal-RMM-Showcase-EN.pdf) and
 | Overview board | Each user builds a personal board from 14 widget types, saved per user, with one-click restore of the default board. ([screenshot](docs/showcase/overview.png)) |
 | Devices workspace | One table for every client and site with status, checks, patch state and tags, plus fleet health, a quick panel and a right-click action menu. ([table](docs/showcase/devices.png), [fleet health](docs/showcase/devices-fleet-health.png), [quick panel](docs/showcase/devices-quick-panel.png), [action menu](docs/showcase/devices-action-menu.png)) |
 | Device page | Double-click opens a page with 16 tabs: summary, checks, tasks, patches, software, apps, drivers, encryption, vault, vulnerabilities, assets, history, timeline, performance, audit, notes, debug. ([Windows](docs/showcase/device-overview-windows.png), [macOS](docs/showcase/device-overview-macos.png), [Linux](docs/showcase/device-overview-linux.png)) |
-| Remote access | Take control through MeshCentral, VNC or RustDesk, or work in the background with a web terminal, process manager, services, event/system logs and registry editor. ([terminal](docs/showcase/remote-terminal.png), [processes](docs/showcase/remote-processes.png), [services](docs/showcase/remote-services.png), [logs](docs/showcase/remote-logs.png)) |
+| Remote access | **Remote Control** opens the desktop through MeshCentral, RustDesk or VNC. **Remote Tools** work in the background: web terminal, file browser, process manager, services, event/system logs and registry editor (Windows). ([terminal](docs/showcase/remote-terminal.png), [processes](docs/showcase/remote-processes.png), [services](docs/showcase/remote-services.png), [logs](docs/showcase/remote-logs.png)) |
 | Scripts and script library | 216 ready-made scripts (109 Windows, 74 Linux, 33 macOS) plus own scripts with a Monaco editor, typed variables, snippets and test runs, on one device or in bulk. ([manager](docs/showcase/script-manager.png), [run](docs/showcase/run-script.png), [bulk](docs/showcase/bulk-script.png)) |
 | Checks, tasks and policies | Checks watch CPU, memory, disk, ping, script, service, event log, systemd, container and metric; tasks act on schedules or failures; automation policies roll both out to clients or sites. ([checks](docs/showcase/device-checks.png), [tasks](docs/showcase/device-tasks.png), [automation](docs/showcase/automation-manager.png)) |
 | Client imaging | Review native device capabilities, assign a backup policy, request or schedule backups and authorize recovery of a selected point. [Setup](docs/CLIENT_IMAGING.md), [encrypted backups and recovery](docs/BACKUP_RECOVERY.md), [code and driver signing](docs/CODE_SIGNING.md) |
@@ -283,12 +283,12 @@ Security-sensitive actions need a TOTP code even inside a logged-in session:
   service users) cannot delete.
 - **Terminal and Files** (MeshCentral and the agent's own terminal) ask for a
   TOTP code once; it unlocks both for 60 minutes from that moment, not extended
-  by use. Take Control (desktop) needs no code, except on a Linux device without
+  by use. Remote Control (desktop) needs no code, except on a Linux device without
   a graphical session, where it opens the terminal and asks for the code.
   MeshCentral enforces this only while "Sync Mesh Perms with UniversalLocal RMM"
   in Global Settings -> MeshCentral is on (the default). With it off, the
   dashboard refuses the terminal and file grant, but every MeshCentral session,
-  Take Control included, runs as the shared superuser with full terminal and
+  Remote Control included, runs as the shared superuser with full terminal and
   file rights and no code. Keep the setting on.
 - **Uploading or editing a software package** needs the same 60-minute unlock
   as Terminal and Files, because a package runs as SYSTEM or root.

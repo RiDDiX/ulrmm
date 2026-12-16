@@ -112,7 +112,7 @@ Assign **View System Images**, **Manage System Images** and **Restore System Ima
 | Action | Needs |
 | --- | --- |
 | Devices tab of the Backups page, a device's Backups tab, its runs and logs | View, Manage or Restore System Images; the Devices tab lists only devices the role may see |
-| Save device settings, **Request backup**, **Check now**, **Cancel run**, protect a point, **Cancel deletion**, **Preview retention**, confirm or reject a held change | Manage System Images on the device |
+| Save device settings, **Backup now**, **Check now**, **Cancel run**, protect a point, **Cancel deletion**, **Preview retention**, confirm or reject a held change | Manage System Images on the device |
 | Remove the protection of a point, delete a point, acknowledge an abnormal change, save device settings or confirm a held change that lets retention keep less (lower keep last, tiers, hold lock or quota) | Manage System Images and a current two-factor unlock |
 | Policies tab, save or delete a policy | Manage System Images; deleting a policy, or a save that lets retention keep less on any device it reaches, also needs a current two-factor unlock. Global, device group and tag policies also need a role without client or site restriction; a client policy needs manage rights on that client, a site policy rights on that site; an assigned policy needs Manage System Images on every device it adds or removes |
 | Add, change or remove hooks; create or delete a policy that holds hooks (an empty hooks list counts, it switches inherited hooks off); change the scope, scope object, priority or devices of such a policy or whether its hooks are enforced; confirm a changed hook script; confirm a held change that changes hooks | **Run Script** on every device the setting reaches (for global, client, site, group and tag policies a role with Run Script and without client or site restriction) and a current two-factor unlock |
@@ -128,7 +128,11 @@ For a replacement device's signed site enrollment, the deployment must be valid 
 
 The **Backups** page has two tabs. **Devices** lists each device with its policies, settings state, readiness, last verified point, next backup, stored size, open alerts, current run and held change. The chips filter for stale devices, devices that are not ready, refused settings, pending settings, older agents and held changes; the list refreshes every 30 seconds. **Policies** lists the backup policies by level and opens the policy dialog with **New policy**. Backup targets are kept in Global Settings → **System Images** → **Backup targets**.
 
-A device's **Backups** tab shows each setting with its origin, the settings state, a held change, the readiness checks, the current run, the last 10 runs, the storage used per target and the points. **Assign a backup policy…** opens the dialog for assigned policies, and **Backup policies** opens the Backups page. Saving the device settings keeps the device in its assigned policy.
+A device's **Backups** tab starts with the protection state, the next run, **Backup now** and **Restore**, and cards for the last backup, the points, the storage used and the verification. A running backup is shown below them. The rest is on three tabs:
+
+- **Recovery points** lists the points. **Details** on a point holds its data and the less common actions: **Protected**, **Capture access…**, **Discard…**, **Acknowledge…**, **Cancel deletion** and **Delete…**.
+- **Performance & Diagnostics** shows the current run in detail, the last 10 runs, the readiness checks and the storage used per target.
+- **Policy & schedule** shows each setting with its origin, the settings state and a held change. **Assign a backup policy…** opens the dialog for assigned policies, and **Backup policies** opens the Backups page. Saving the device settings keeps the device in its assigned policy.
 
 ### Policy levels
 
@@ -146,7 +150,7 @@ The agent receives the settings it applies as a versioned document and acknowled
 
 | Schedule | Runs |
 | --- | --- |
-| Manual only | Only on **Request backup** or an event |
+| Manual only | Only on **Backup now** or an event |
 | Daily | At the time in the time zone |
 | Every N hours | N hours (1-720) after the last verified point; at once when there is none |
 | Calendar | On dates, daily, weekly on weekdays, or monthly on a day of the month or a weekday of a week, with skipped dates and an optional start and end date |
@@ -154,7 +158,7 @@ The agent receives the settings it applies as a versioned document and acknowled
 
 **Event triggers** add a backup when the agent starts or when AC power is connected, if no point is open and the minimum spacing has passed (agent `1.24.11.2026` or later). The time zone is an IANA name; empty uses the device's time zone. A time in the spring daylight-saving gap moves forward, an ambiguous autumn time runs at its first occurrence. **Minimum spacing** (default 60 minutes) is the least time between two points of the device. A skipped occurrence moves the next due time at least the spacing, the interval or 15 minutes ahead, whichever is longest.
 
-A device has at most one open point. A scheduled or event point that no agent has claimed yet is replaced by the next occurrence; while any other point is open the occurrence waits and is tried again after the minimum spacing, at least 15 minutes later. **Missed backups** decides what happens while a device is off: **Run once when the device is back** (default) keeps one waiting point, audits how many missed runs were coalesced into it, and starts it **Catch-up delay** minutes (default 10) after the device is back. **Skip missed runs** queues nothing while the device is offline and audits the skip. **Request backup** returns the open point when there is one ("A backup point is already open."); otherwise its point can be claimed at once, without the catch-up delay. Windows, battery, quota and the run limit apply to every point.
+A device has at most one open point. A scheduled or event point that no agent has claimed yet is replaced by the next occurrence; while any other point is open the occurrence waits and is tried again after the minimum spacing, at least 15 minutes later. **Missed backups** decides what happens while a device is off: **Run once when the device is back** (default) keeps one waiting point, audits how many missed runs were coalesced into it, and starts it **Catch-up delay** minutes (default 10) after the device is back. **Skip missed runs** queues nothing while the device is offline and audits the skip. **Backup now** returns the open point when there is one ("A backup point is already open."); otherwise its point can be claimed at once, without the catch-up delay. Windows, battery, quota and the run limit apply to every point.
 
 **Backup windows** and **Blackout windows** are weekly ranges in the policy time zone; a range whose end is before its start runs past midnight. Outside an allowed window or inside a blackout a point waits with "Waiting for the backup window.". With **Stop at window end**, an agent warns 10 minutes before the end and ends a run that has not finished uploading as interrupted with "The backup window ended.".
 
@@ -225,7 +229,7 @@ After a rollback of the server to a version before `1.24.11.2026`, updated agent
 python3 ulrmm_image_recovery.py --identify capture --disk-id "$source_disk_id"
 ```
 
-3. In the device's **Backups** tab, choose the backup target, transfer network and compression and save. For a manual backup, select **Request backup**, then **Capture access** for the waiting image and enter the preflight identifiers.
+3. In the device's **Backups** tab, open **Policy & schedule**, choose the backup target, transfer network and compression and save. For a manual backup, select **Backup now**, then **Details → Capture access…** on the waiting point and enter the preflight identifiers.
 4. Run the following command in recovery and enter the displayed token at the prompt. For an internet-enabled profile, use `--network-mode internet` and omit the interface. For a private CA, add `--ca-file /path/to/ca.pem`.
 
 ```sh
@@ -253,7 +257,7 @@ This section covers the offline disk image. A live Linux backup is restored with
 A Windows volume point is restored with the same command as well; the restore grant chooses the system disk or one other volume, and the [Windows guide](CLIENT_IMAGING_WINDOWS.md#restore-with-the-recovery-helper) lists the steps. Points of Windows Server Backup restore through WinRE.
 
 1. Select the verified image on its source device. Boot the intended target into a trusted Linux recovery environment, preserving the firmware mode. Use `--identify restore --disk-id "$target_disk_id"` to inspect the target. Compare the exact size and sector size with the source. Provision a private staging filesystem on separate recovery storage. Gzip restore needs room for the stored file plus the full raw disk. An uncompressed image needs room for the full raw disk.
-2. In **Restore**, select the target device, enter its DMI UUID and stable disk ID, confirm image and target, and complete the two-factor prompt. Use the resulting transfer URL and token on the target.
+2. Choose **Restore → Authorize offline restore…** on the point (**Restore…** for users who are not superusers). Select the target device, enter its DMI UUID and stable disk ID, confirm image and target, and complete the two-factor prompt. Use the resulting transfer URL and token on the target.
 3. Run the command below as root. The tool downloads and verifies the entire image before requesting the final local confirmation. Check the displayed device, disk and image, then type the displayed phrase. It obtains a fresh authorization and exclusive device handle, writes the disk, flushes it, checks the readback hash and reports completion.
 
 ```sh

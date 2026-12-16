@@ -77,7 +77,7 @@ python3 /usr/lib/ulrmm/ulrmm_image_recovery.py --identify capture --disk-id "$di
 ## Restore a live backup
 
 1. Prepare a blank target disk. It must be at least the size shown in the restore dialog and use the source's logical sector size. The original disk carries the same file system IDs, so keep it detached while the restored disk boots.
-2. Open **Restore** on the image row and use **Check all blocks** first. A live restore starts writing before the whole point has been read, and this check finds damage before anything is written.
+2. Choose **Restore → Authorize offline restore…** (**Restore…** for users who are not superusers) on the point and use **Check all blocks** first. A live restore starts writing before the whole point has been read, and this check finds damage before anything is written.
 3. Boot the target into the recovery media with `ulrmm.recovery=1`. The media needs Python 3.11 or later, util-linux (`sfdisk`, `lsblk`, `wipefs`, `blkid`, `blockdev`, `mount`), e2fsprogs, dosfstools, udev, the kernel driver of the target disk (for example NVMe) and, for the boot entry, `efibootmgr`. Run `--identify restore --disk-id "$target_disk_id"` and enter the reported size and sector size in **Restore**, together with the target device, its DMI UUID and disk ID. Complete the two-factor prompt.
 4. Run the recovery command from [Linux whole-disk restore](CLIENT_IMAGING.md#linux-whole-disk-restore) without `--staging-dir`. It checks that the target is blank and that the recovery media can create the recorded file systems, then asks for the phrase `RESTORE <transfer> <disk>`. It recreates the partitions and file systems with their original IDs, writes the files, checks the block digest, runs read-only `e2fsck` and `fsck.vfat`, creates the EFI boot entry and, when the source had none, copies the boot loader to the fallback path `EFI/BOOT`. fstab entries of volumes that were not restored, such as extra disks and network shares, get `nofail`, so the system boots without them.
 5. Boot the restored disk. Extra volumes are kept in the backup but are not written by a disk restore; restoring files and folders from a point follows in a later release.
@@ -96,7 +96,7 @@ A board restore runs on an x86-64 machine with the board's disk attached; no arm
 
 1. Power off the board and take out its disk. Restore onto a blank disk of at least the size shown in the restore dialog with the same logical sector size, for example the board's own disk once it is cleared with `wipefs -a`.
 2. Attach the disk to an x86-64 machine, in an M.2 slot or a USB adapter, and boot that machine from the recovery media with `ulrmm.recovery=1`. Attach only this one disk with the board's IDs. A USB adapter that reports 4096-byte sectors for a 512-byte source is refused.
-3. In **Restore**, choose the board's point and the x86-64 machine as the target device, with that machine's DMI UUID and the disk ID. Complete the two-factor prompt.
+3. Choose **Restore → Authorize offline restore…** (**Restore…** for users who are not superusers) on the board's point. Select the x86-64 machine as the target device, with that machine's DMI UUID and the disk ID. Complete the two-factor prompt.
 4. Run the recovery command as above. The helper writes the recorded disk head, including the boot loader copy some boards keep there, and restores the files.
 5. Put the disk back into the same board and power it on.
 
@@ -107,7 +107,7 @@ Recovery media older than this release stops before it writes anything, with "Bo
 ## Capture and restore with the offline method
 
 1. Open the device's **Backups** tab. Review the capability report, choose compression and the transfer network, and request a backup or give the device a schedule. A scheduled point waits for the recovery boot.
-2. After a clean shutdown, boot the recovery media and verify the disk identity displayed by preflight. Request **Capture access** for the waiting image. Use the direction-specific URL and token displayed there.
+2. After a clean shutdown, boot the recovery media and verify the disk identity displayed by preflight. Choose **Details → Capture access…** on the waiting point. Use the direction-specific URL and token displayed there.
 3. Run the following on the recovery system. Provide the token on standard input through a file owned and readable only by root. For internal-only transfers change to `--network-mode internal --interface wg0`. For a private CA add `--ca /path/to/ca.pem`.
 
 ```sh

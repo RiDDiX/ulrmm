@@ -15,7 +15,7 @@ Open a saved backup policy, or a target in the targets table, and choose **Stora
 | **Central escrow** | The server keeps the key and opens points by itself | Scheduled checks and restores must work without a person |
 | **Zero knowledge** | Only someone with the passphrase or key file | The server must not be able to read the backups on its own |
 
-With **Zero knowledge**, the passphrase has at least 16 characters, or you choose a key file. **A lost passphrase or key file cannot be recovered, and neither can the backups made with it.** Keep a copy away from the server. Choose **Unlock** under **Storage protection** of the policy or target, or under **Backup key** on a point. The server can use the key for up to 900 seconds; **Lock now** ends that earlier. **A backup waits until the key is unlocked**, also one from a schedule, so use central escrow for backups that must run unattended.
+With **Zero knowledge**, the passphrase has at least 16 characters, or you choose a key file. **A lost passphrase or key file cannot be recovered, and neither can the backups made with it.** Keep a copy away from the server. Choose **Unlock** under **Storage protection** of the policy or target, or under **Details → Backup key** on a point. The server can use the key for up to 900 seconds; **Lock now** ends that earlier. **A backup waits until the key is unlocked**, also one from a schedule, so use central escrow for backups that must run unattended.
 
 Each 2 MiB block is encrypted on the device with AES-256-GCM. The other settings:
 
@@ -54,7 +54,7 @@ Put commands for databases and other applications into the policy's hooks, see [
 
 ## Restore files
 
-1. Open the device's **Backups** tab and choose **Recovery** on a verified point. Unlock the key first if it is a zero-knowledge point.
+1. Open the device's **Backups** tab and choose **Browse files** on a verified point. For a zero-knowledge point, unlock the key first under **Details → Backup key**.
 2. In **File browser**, choose the partition and open the folder, or search in it.
 3. Select entries. **Download file** or **Download tar.gz** saves them to your computer. **Restore to agent** sends them to a device of the same client.
 
@@ -69,7 +69,7 @@ A worker prepares each download, one at a time. Find it under **Verification & e
 
 ## Check and export a disk
 
-**Verification & export** offers three actions:
+Choose **Restore → Verify / export P2V** on a verified point. **Verification & export** offers three actions:
 
 | Action | Result | Needs on the server |
 | --- | --- | --- |
@@ -112,7 +112,7 @@ The script needs a static `busybox`, ISOLINUX, SYSLINUX, `grub-mkimage` with the
 
 ### Create and use a profile
 
-1. Open **Recovery → Recovery Center**. Enter the target disk as the recovery system sees it, for example `/dev/vda` or `\\.\PhysicalDrive0`.
+1. Choose **Restore → Delta / full restore** on a verified point to open the **Recovery Center**. Enter the target disk as the recovery system sees it, for example `/dev/vda` or `\\.\PhysicalDrive0`.
 2. Keep **Rapid delta restore** to write only blocks that differ. A new or larger disk also needs **Allow full write on a new or larger target**. A smaller disk or one with another sector size is refused.
 3. For different hardware, turn on **Repair the restored OS for different hardware** and enter the partition numbers, or the Windows drive and driver packages.
 4. Enter the SHA-256 fingerprint of the API's TLS certificate, a lifetime and the number of uses. The media accepts only this certificate, so a renewed certificate needs a new profile.
@@ -132,7 +132,7 @@ openssl s_client -connect api.example.com:443 -servername api.example.com </dev/
 
 | Message | What to do |
 | --- | --- |
-| `Unlock this backup key first.` | Open **Backup key** and unlock it |
+| `Unlock this backup key first.` | Open **Details → Backup key** on the point and unlock it |
 | `The API service is not in the nginx group www-data.` | Run `update.sh`, or update the API image in Docker |
 | `This filesystem requires the isolated libguestfs appliance.` | Add the libguestfs Python binding and `qemu-img`, or export the disk |
 | `Install qemu-img.` | Install the QEMU tools, or export as `raw` |
