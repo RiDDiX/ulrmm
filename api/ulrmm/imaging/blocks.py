@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 RiDDiX / Maximilian Hammerschmid
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
+import _hashlib
+import ctypes
 import errno
 import gzip
 import hashlib
@@ -210,25 +212,110 @@ def u64(value):
     return value.to_bytes(8, "big")
 
 
-def seal_hasher(raw_size, count):
-    """The seal digest of a sparse point: fed u64(index) + raw block id per part."""
-    return hashlib.sha256(SEAL_V2 + u64(raw_size) + u64(count))
+def seal_start(raw_size, count):
+    """The first bytes of the seal digest of a sparse point; u64(index) + raw
+    block id per part follow."""
+    return SEAL_V2 + u64(raw_size) + u64(count)
+
+
+class Sha256:
+    """SHA-256 whose state can be kept, which hashlib does not offer. The
+    state is OpenSSL's SHA256_CTX, 112 bytes since the first version."""
+
+    lib = ctypes.CDLL(_hashlib.__file__)
+
+    def __init__(self, state=None):
+        self.ctx = ctypes.create_string_buffer(state or bytes(112), 112)
+        if state is None:
+            self.lib.SHA256_Init(self.ctx)
+
+    def update(self, data):
+        self.lib.SHA256_Update(self.ctx, bytes(data), ctypes.c_size_t(len(data)))
+
+    def hexdigest(self):
+        out = ctypes.create_string_buffer(32)
+        self.lib.SHA256_Final(out, Sha256(self.ctx.raw).ctx)
+        return out.raw.hex()
+
+
+class Check:
+    """How far the full check of a sealed point got. A key session is shorter
+    than the check of a large point, and a worker can stop: the next run goes
+    on after the last kept block."""
+
+    KEEP = 7 * 86400
+    # blocks between two saves, 1 GiB
+    EVERY = 512
+
+    def __init__(self, image, start=b""):
+        self.key = f"imaging:verify:{image.pk}"
+        # another seal is another check
+        self.seal = (image.raw_sha256, image.raw_size, image.size, image.sealed_parts)
+        self.index, self.total, self.stored, self.count = -1, 0, 0, 0
+        self.digest = Sha256()
+        self.digest.update(start)
+        kept = cache.get(self.key)
+        if (
+            kept
+            and kept["seal"] == self.seal
+            # a block found damaged since then fails the point as before
+            and not image.parts.filter(
+                index__lte=kept["at"][0], block__namespace__startswith="corrupt/"
+            ).exists()
+        ):
+            self.index, self.total, self.stored, self.count = kept["at"]
+            self.digest = Sha256(kept["state"])
+
+    def parts(self, image):
+        return (
+            image.parts.select_related("block")
+            .filter(index__gt=self.index)
+            .order_by("index")
+            .iterator(chunk_size=256)
+        )
+
+    def add(self, part, hashed):
+        self.digest.update(hashed)
+        self.index = part.index
+        self.total += part.block.size
+        self.stored += part.block.stored_size
+        self.count += 1
+        if not self.count % self.EVERY:
+            self.save()
+
+    def save(self):
+        at = (self.index, self.total, self.stored, self.count)
+        cache.set(
+            self.key, dict(seal=self.seal, at=at, state=self.digest.ctx.raw), self.KEEP
+        )
 
 
 def verify_point(image, read=None):
     """(ok, reason or None) of the full check of a native point; `read` gets
-    the ids of the blocks read back intact."""
+    the ids of the blocks read back intact. An OSError, so also a locked key,
+    keeps the progress for the next call."""
     read = [] if read is None else read
-    if image.native["method"] in SPARSE_METHODS:
-        return _verify_sparse(image, read)
-    digest = hashlib.sha256()
+    sparse = image.native["method"] in SPARSE_METHODS
+    if sparse:
+        if image.raw_size is None or image.sealed_parts is None:
+            return False, None
+        check = Check(image, seal_start(image.raw_size, image.sealed_parts))
+    else:
+        check = Check(image)
+    try:
+        result = (_verify_sparse if sparse else _verify_stream)(image, check, read)
+    except OSError:
+        check.save()
+        raise
+    cache.delete(check.key)
+    return result
+
+
+def _verify_stream(image, check, read):
     # the files method seals the digest over the block digests in order
     files = image.native["method"] == LINUX_FILES_METHOD
-    total = stored = count = 0
-    for part in (
-        image.parts.select_related("block").order_by("index").iterator(chunk_size=256)
-    ):
-        if part.index != count or total != count * BLOCK:
+    for part in check.parts(image):
+        if part.index != check.count or check.total != check.count * BLOCK:
             return False, None
         try:
             data = checked_block(image, part.block)
@@ -236,32 +323,22 @@ def verify_point(image, read=None):
             report_corrupt_dependency(part.block)
             return False, None
         read.append(part.block.pk)
-        digest.update(hashlib.sha256(data).digest() if files else data)
-        total += len(data)
-        stored += part.block.stored_size
-        count += 1
+        check.add(part, hashlib.sha256(data).digest() if files else data)
     return (
-        count > 0
-        and total == image.raw_size
-        and stored == image.size
-        and digest.hexdigest() == image.raw_sha256
+        check.count > 0
+        and check.total == image.raw_size
+        and check.stored == image.size
+        and check.digest.hexdigest() == image.raw_sha256
     ), None
 
 
-def _verify_sparse(image, read):
+def _verify_sparse(image, check, read):
     raw_size, sealed = image.raw_size, image.sealed_parts
-    if raw_size is None or sealed is None:
-        return False, None
-    digest = seal_hasher(raw_size, sealed)
-    stored = count = 0
-    previous = -1
-    for part in (
-        image.parts.select_related("block").order_by("index").iterator(chunk_size=256)
-    ):
+    for part in check.parts(image):
         start, size = part.index * BLOCK, part.block.size
         # a short block only at the very end; gaps between blocks are zeros
         if (
-            part.index <= previous
+            part.index <= check.index
             or start + size > raw_size
             or (size != BLOCK and start + size != raw_size)
         ):
@@ -272,15 +349,12 @@ def _verify_sparse(image, read):
             report_corrupt_dependency(part.block)
             return False, None
         read.append(part.block.pk)
-        digest.update(u64(part.index) + hashlib.sha256(data).digest())
-        stored += part.block.stored_size
-        count += 1
-        previous = part.index
+        check.add(part, u64(part.index) + hashlib.sha256(data).digest())
     if not (
-        count > 0
-        and count == sealed
-        and stored == image.size
-        and digest.hexdigest() == image.raw_sha256
+        check.count > 0
+        and check.count == sealed
+        and check.stored == image.size
+        and check.digest.hexdigest() == image.raw_sha256
     ):
         return False, None
     if image.native["method"] == WINDOWS_VSS_METHOD:
@@ -502,12 +576,14 @@ def ingest(request, grant, image):
     return response
 
 
-def append_parts(request, image):
-    """POST parts/: attach known blocks in order until the first unknown one
-    (contract 5.6.2)."""
+def admit(request, image):
+    """(entries of a parts/ body, None), or (None, the refusal). A refusal by
+    size or quota is stored on the point."""
     length = str(request.META.get("CONTENT_LENGTH") or "")
     if not re.fullmatch(r"[0-9]{1,9}", length) or int(length) > PARTS_BODY_MAX:
-        return Response({"detail": "A batch body is at most 128 KiB."}, status=413)
+        return None, Response(
+            {"detail": "A batch body is at most 128 KiB."}, status=413
+        )
     entries = request.data.get("parts") if isinstance(request.data, dict) else None
     if (
         not isinstance(entries, list)
@@ -529,20 +605,38 @@ def append_parts(request, image):
         if any(b["i"] <= a["i"] for a, b in zip(entries, entries[1:])):
             raise ValidationError("Batch indices must rise.")
         if image.offset % BLOCK:
-            return Response({"detail": SHORT_END, "offset": image.offset}, status=409)
+            return None, _moved(image, SHORT_END)
         if entries[0]["i"] * BLOCK < image.offset:
-            return Response({"detail": BATCH_GAP, "offset": image.offset}, status=409)
+            return None, _moved(image, BATCH_GAP)
     else:
         if any(b["i"] != a["i"] + 1 for a, b in zip(entries, entries[1:])):
             raise ValidationError(BATCH_GAP)
         if entries[0]["i"] != image.offset // BLOCK:
-            return Response({"detail": BATCH_GAP, "offset": image.offset}, status=409)
+            return None, _moved(image, BATCH_GAP)
     for e in entries:
         refused = _refused(image, e["i"], e["size"])
         if refused:
-            return refused
+            return None, refused
     if _over_quota(image):
-        return _quota_full(image)
+        return None, _quota_full(image)
+    return entries, None
+
+
+def _moved(image, detail):
+    return Response({"detail": detail, "offset": image.offset}, status=409)
+
+
+def append_parts(request, image):
+    """POST parts/: attach known blocks in order until the first unknown one
+    (contract 5.6.2)."""
+    entries, refused = admit(request, image)
+    if refused:
+        return refused
+    return attach(image, entries)
+
+
+def attach(image, entries):
+    sparse = image.native["method"] in SPARSE_METHODS
     namespace = _namespace(image)
     # one query for the whole batch, so a repeated id costs nothing more
     known = {

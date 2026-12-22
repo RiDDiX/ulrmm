@@ -110,6 +110,8 @@ def verify_image(image_id, *, recheck=False, retried=False):
             )
         except OSError as error:
             logger.warning("Imaging verification storage error for image %s", image_id)
+            # the next run goes on behind these (blocks.Check)
+            checked(read)
             if recheck:
                 # The tick retries only verifying points; keep the verified text.
                 transaction.on_commit(
@@ -126,11 +128,12 @@ def verify_image(image_id, *, recheck=False, retried=False):
             )
             if isinstance(error, Locked):
                 reason = "Unlock this backup key to continue verification."
-                audit(
-                    image.agent,
-                    "imaging",
-                    f"Verification waiting for key on {image.pk}.",
-                )
+                if image.reason != reason:
+                    audit(
+                        image.agent,
+                        "imaging",
+                        f"Verification waiting for key on {image.pk}.",
+                    )
             set_status(image, status, reason)
             return
         checked(read)

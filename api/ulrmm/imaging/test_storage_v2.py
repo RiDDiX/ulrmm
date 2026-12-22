@@ -1,14 +1,17 @@
 # SPDX-FileCopyrightText: 2026 RiDDiX / Maximilian Hammerschmid
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
+import errno
 import hmac
 import secrets
 import time
 from datetime import timedelta
+from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from django.conf import settings
 from django.db import DatabaseError, transaction
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -309,7 +312,7 @@ class StorageV2(RunBase):
         with self.assertRaises(ValidationError):
             vault.bind(point, point, {**point.protection, "dedup_scope": "site"})
 
-    def test_locks_and_synthetic(self):
+    def test_compliance_lock(self):
         from .protection import retain
 
         point = self.claim_v2(lock_mode="compliance", lock_days=7)
@@ -329,10 +332,47 @@ class StorageV2(RunBase):
             Image.objects.filter(pk=point.pk).update(locked_until=None)
         with self.assertRaises(DatabaseError), transaction.atomic():
             ImagePart.objects.filter(image=point).delete()
-        r = self.client.post(self.uri + f"images/{point.pk}/synthetic/", secure=True)
-        self.assertEqual(r.status_code, 201)
-        self.assertEqual(ImagePart.objects.count(), 2)
-        self.assertEqual(ImageBlock.objects.count(), 1)
+
+    def test_a_refused_checkpoint_keeps_its_reason(self):
+        from .storage import NO_SPACE, OTHER_STORE, QUOTA_FULL, StoreUnavailable
+
+        point = self.claim_v2()
+        body = self.stage(point)
+
+        def commit(status, reason, state="uploading"):
+            self.assertEqual(self.op("parts/", body, method="post").status_code, status)
+            point.refresh_from_db()
+            self.assertEqual((point.status, point.reason), (state, reason))
+            # nothing of the staged block was published
+            block = ImageBlock.objects.get()
+            self.assertEqual(block.namespace, vault.staging(point))
+
+        with patch("imaging.blocks._over_quota", return_value=True):
+            commit(507, QUOTA_FULL)
+        with patch("imaging.blocks.stored", side_effect=StoreUnavailable("x")):
+            commit(503, OTHER_STORE)
+        full = OSError(errno.ENOSPC, "full")
+        with patch("imaging.checkpoints.barrier", side_effect=full):
+            commit(507, NO_SPACE)
+        Image.objects.filter(pk=point.pk).update(new_bytes=10**15)
+        commit(400, "Upload exceeded the approved source size.", "failed")
+
+    def test_a_full_disk_leaves_no_part_of_a_block(self):
+        from .storage import NO_SPACE
+
+        point = self.claim_v2()
+        with (
+            patch(
+                "imaging.checkpoints.sync_file",
+                side_effect=OSError(errno.ENOSPC, "full"),
+            ),
+            self.assertRaisesRegex(AssertionError, "507 != 201"),
+        ):
+            self.stage(point)
+        point.refresh_from_db()
+        self.assertEqual((point.status, point.reason), ("uploading", NO_SPACE))
+        folder = Path(settings.ULRMM_IMAGING_ROOT) / point.destination
+        self.assertEqual([p for p in folder.rglob("*") if p.is_file()], [])
 
     def test_governance_override_requires_reason(self):
         from .protection import retain

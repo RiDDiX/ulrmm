@@ -19,7 +19,7 @@ from rest_framework.test import APIClient
 
 from ulrmm.test import ULRMMTestCase
 
-from .blocks import BATCH_GAP, BLOCK, LOCATIONS, SHORT_END, seal_hasher
+from .blocks import BATCH_GAP, BLOCK, LOCATIONS, SHORT_END, seal_start
 from .models import (
     ACTIVE_STATUSES,
     LINUX_FILES_METHOD,
@@ -174,7 +174,7 @@ class SparseCase(ULRMMTestCase):
     def reseal(self, image, raw_size):
         """Seal the stored rows as they are, so only the layout rules decide."""
         rows = image.parts.select_related("block").order_by("index")
-        hasher = seal_hasher(raw_size, rows.count())
+        hasher = hashlib.sha256(seal_start(raw_size, rows.count()))
         for p in rows:
             hasher.update(p.index.to_bytes(8, "big") + bytes.fromhex(p.block.digest))
         Image.objects.filter(pk=image.pk).update(
@@ -346,7 +346,7 @@ class TestSparse(SparseCase):
         vectors = json.loads((VECTORS / "seal_vectors.json").read_text())
         shapes = set()
         for v in vectors:
-            hasher = seal_hasher(v["raw_size"], len(v["parts"]))
+            hasher = hashlib.sha256(seal_start(v["raw_size"], len(v["parts"])))
             for index, ident in v["parts"]:
                 hasher.update(index.to_bytes(8, "big") + bytes.fromhex(ident))
             self.assertEqual(hasher.hexdigest(), v["sha256"])

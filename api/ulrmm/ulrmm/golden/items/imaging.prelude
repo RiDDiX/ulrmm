@@ -72,7 +72,7 @@ import hashlib
 import uuid
 import zstandard
 from accounts.models import User
-from imaging.blocks import BLOCK, _namespace, seal_hasher
+from imaging.blocks import BLOCK, _namespace, seal_start
 from imaging.models import ImageBlock, ImagePart, Transfer
 from imaging.views import _token_digest
 from rest_framework.authtoken.models import Token
@@ -149,7 +149,7 @@ point = Image.objects.create(
                  "sector_size": 512, "partitions": [
                      {"number": 1, "role": "msr", "fs": "", "mount": "", "length": 16777216, "imaged": False},
                      {"number": 2, "role": "data", "fs": "NTFS", "mount": "D:", "length": 107374182400, "imaged": True}]}]}})
-seal = seal_hasher(point.raw_size, 3)
+seal = hashlib.sha256(seal_start(point.raw_size, 3))
 stored = 0
 for index, raw in ((0, b"\x01" * BLOCK), (2, b"\x02" * BLOCK), (4, b"\x04" * 4096)):
     frame = zstandard.ZstdCompressor(level=3).compress(raw)

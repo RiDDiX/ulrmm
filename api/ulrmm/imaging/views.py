@@ -1910,9 +1910,17 @@ def transfer(request, transfer_id, operation=""):
     except Locked:
         audit(image.agent, "imaging", f"Locked key access denied for image {image.pk}.")
         return _problem("Unlock this backup key first.", 423)
-    except OSError:
+    except OSError as error:
         if not image.domain_ref:
             raise
+        full = error.errno in (errno.ENOSPC, errno.EDQUOT)
+        if grant.direction == CAPTURE and (full or isinstance(error, StoreUnavailable)):
+            # after the rollback, or it would take the reason along
+            reason = NO_SPACE if full else OTHER_STORE
+            Image.objects.filter(pk=image.pk, status=ImageStatus.UPLOADING).update(
+                reason=reason
+            )
+            return _problem(reason, 507 if full else 503)
         return _problem("Backup storage did not confirm durability.", 503)
     if grant.run_id and operation == "begin" and response.status_code == 204:
         from .runs import begin_counters

@@ -18,9 +18,6 @@ urlpatterns = [
     path("keys/<uuid:key_id>/lock/", protection.session, {"action": "lock"}),
     path("locks/<uuid:image_id>/release/", protection.release),
     path("agents/<str:agent_id>/runs/<uuid:run_id>/control/", protection.control),
-    path(
-        "agents/<str:agent_id>/images/<uuid:image_id>/synthetic/", protection.synthetic
-    ),
     path("storage/", views.storage),
     path("protection/", views.protection),
     path("scrub/", views.scrub_status),

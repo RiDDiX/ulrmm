@@ -3,19 +3,23 @@
 
 """Short-lived Linux key holder, shared by local API and verification workers.
 
-The process receives the secret on an anonymous pipe. Only the service uid in
-the same network namespace can use the abstract Unix socket. No Redis, DB,
-environment, argv, swap or file contains the session key.
+The process receives the secret on an anonymous pipe. Its Unix socket lies in a
+private folder of the service uid, which the API and worker containers share. No
+Redis, DB, environment, argv, swap or file contains the session key.
 """
 
 import ctypes
+import fcntl
+import hmac
 import os
 import resource
 import socket
+import stat
 import struct
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -23,8 +27,29 @@ class Locked(OSError):
     pass
 
 
-def _address(key):
-    return "\0ulrmm-unlock-" + str(os.geteuid()) + "-" + str(key)
+def _folder():
+    from django.conf import settings
+
+    root = Path(settings.ISO_DIR).parent / "unlock"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = root.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o077
+    ):
+        raise Locked("The folder of the key sessions must be private.")
+    return root
+
+
+def _connect(sock, key):
+    # through the folder's descriptor: a socket path holds at most 107 bytes
+    fd = os.open(_folder(), os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        sock.settimeout(2)
+        sock.connect(f"/proc/self/fd/{fd}/{key}.sock")
+    finally:
+        os.close(fd)
 
 
 def _trusted(sock):
@@ -35,8 +60,7 @@ def _trusted(sock):
 def access(key, *, revoke=False, check=False):
     with socket.socket(socket.AF_UNIX) as sock:
         try:
-            sock.settimeout(2)
-            sock.connect(_address(key))
+            _connect(sock, key)
             if not _trusted(sock):
                 raise Locked
             sock.sendall(b"L" if revoke else b"?" if check else b"K")
@@ -52,7 +76,7 @@ def access(key, *, revoke=False, check=False):
             if (check or revoke) and result != b"1":
                 raise Locked
             return result
-        except ConnectionRefusedError as exc:
+        except (ConnectionRefusedError, FileNotFoundError) as exc:
             if revoke:
                 return
             raise Locked("Unlock this backup key first.") from exc
@@ -60,11 +84,60 @@ def access(key, *, revoke=False, check=False):
             raise Locked("Unlock this backup key first.") from exc
 
 
+def _extend(key, secret, seconds):
+    """Moves the end of an open session, so its readers see no gap."""
+    # one send: the holder's receive does not wait for a second one
+    order = bytearray(b"E" + seconds.to_bytes(2, "big") + secret)
+    with socket.socket(socket.AF_UNIX) as sock:
+        try:
+            _connect(sock, key)
+            if not _trusted(sock):
+                return False
+            sock.sendall(order)
+            return sock.recv(1) == b"1"
+        except OSError:
+            return False
+        finally:
+            order[:] = bytes(len(order))
+
+
 def start(key, secret, seconds):
     if not 1 <= seconds <= 900 or len(secret) != 32:
         raise ValueError("Invalid unlock session")
-    # The caller proved the passphrase; a new session replaces an open one.
-    access(key, revoke=True)
+    with _alone(key):
+        # The caller proved the passphrase; a new session replaces an open one.
+        if not _extend(key, secret, seconds):
+            access(key, revoke=True)
+            _spawn(key, secret, seconds)
+
+
+def stop(key):
+    """Ends the session, also one that is opening at this moment."""
+    with _alone(key):
+        access(key, revoke=True)
+
+
+@contextmanager
+def _alone(key):
+    # One change at a time: a second starter would take the address of the first
+    # holder, which could then not be revoked.
+    fd = os.open(
+        _folder() / f"{key}.lock",
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+    )
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _spawn(key, secret, seconds):
+    folder = _folder()
+    name = f"{key}.sock"
+    # what an ended holder left behind
+    (folder / name).unlink(missing_ok=True)
     # Start an isolated interpreter even when the caller runs under uWSGI.
     proc = subprocess.Popen(
         [
@@ -72,9 +145,10 @@ def start(key, secret, seconds):
             "-I",
             "-S",
             __file__,
-            str(key),
+            name,
             str(seconds),
         ],
+        cwd=folder,
         bufsize=0,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -91,7 +165,7 @@ def start(key, secret, seconds):
         proc.stdout.close()
 
 
-def _serve(key, seconds):
+def _serve(name, seconds):
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     lib = ctypes.CDLL(None, use_errno=True)
     buf = (ctypes.c_ubyte * 32)()
@@ -99,8 +173,9 @@ def _serve(key, seconds):
         return
     try:
         with socket.socket(socket.AF_UNIX) as server:
-            server.bind(_address(key))
-            server.listen(8)
+            server.bind(name)
+            # a full queue refuses readers at once, which looks like a locked key
+            server.listen(128)
             if os.readv(0, [buf]) != 32:
                 return
             until = time.monotonic() + seconds
@@ -117,6 +192,21 @@ def _serve(key, seconds):
                     peer.settimeout(max(0.001, min(1, until - time.monotonic())))
                     try:
                         op = peer.recv(1)
+                        if op == b"E":
+                            new = bytearray(34)
+                            try:
+                                if peer.recv_into(
+                                    new, 34, socket.MSG_WAITALL
+                                ) == 34 and hmac.compare_digest(
+                                    memoryview(new)[2:], buf
+                                ):
+                                    until = time.monotonic() + min(
+                                        900, int.from_bytes(new[:2], "big")
+                                    )
+                                    peer.sendall(b"1")
+                            finally:
+                                new[:] = bytes(34)
+                            continue
                         if op == b"L":
                             ctypes.memset(buf, 0, 32)
                             server.close()

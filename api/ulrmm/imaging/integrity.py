@@ -23,10 +23,11 @@ from .blocks import (
     _referenced,
     checked_block,
     report_corrupt_dependency,
+    stored,
 )
-from .models import Image, ImageBlock
-from .unlock import Locked
-from .vault import forget
+from .models import Image, ImageBlock, StorageKey
+from .unlock import Locked, access
+from .vault import forget, namespace
 from .storage import DESTINATION, UnconfirmedStorage, _private, directory
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,8 @@ SCRUB_LOCK = "imaging:scrub:lock"
 SCRUB_STATE = "imaging:scrub:state"
 SWEEP_STATE = "imaging:filesweep:state"
 BATCH = 200
+# files of locked keys looked at in one run
+LOCKED_FILES = 5000
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 HEX2 = re.compile(r"[0-9a-f]{2}\Z")
 # the largest encoded block an upload accepts
@@ -45,12 +48,13 @@ BLOCK_FILE_MAX = BLOCK + 65536
 FILE_AGE = timedelta(days=2)
 
 
-def _due(now, skipped):
+def _due(now, skipped, locked, unconfirmed):
     reader = Image.objects.filter(parts__block_id=OuterRef("pk"))
-    return (
+    due = (
         _referenced()
         .filter(Q(checked_at__isnull=True) | Q(checked_at__lt=now - DUE))
         .exclude(pk__in=skipped)
+        .exclude(namespace__in=locked)
         # the read follows the store rules of a point that uses the block
         .annotate(
             mode=Subquery(reader.values("network_mode")[:1]),
@@ -58,6 +62,9 @@ def _due(now, skipped):
         )
         .order_by(F("checked_at").asc(nulls_first=True), "pk")
     )
+    for destination, mode in unconfirmed:
+        due = due.exclude(destination=destination, mode=mode)
+    return due
 
 
 def _damaged(block):
@@ -96,6 +103,55 @@ def _read(point, block):
         return error
 
 
+def _locked():
+    """The block namespaces of the zero-knowledge keys nobody has unlocked."""
+    found = set()
+    for key in StorageKey.objects.filter(mode="zk"):
+        try:
+            access(key.pk, check=True)
+        except Locked:
+            found.update(
+                namespace(ref)
+                for ref in Image.objects.filter(storage_key=key)
+                .values_list("domain_ref", flat=True)
+                .distinct()
+            )
+    return found
+
+
+def _locked_files(locked, after, limit):
+    """Without the key only a missing or cut file shows, so this looks at the
+    files and reads none. Returns (files, damaged, where the next run goes on)."""
+    found = list(
+        _referenced()
+        .filter(namespace__in=locked, **({"pk__gt": after} if after else {}))
+        .annotate(
+            mode=Subquery(
+                Image.objects.filter(parts__block_id=OuterRef("pk")).values(
+                    "network_mode"
+                )[:1]
+            )
+        )
+        .order_by("pk")[:LOCKED_FILES]
+    )
+    corrupt = 0
+    away = set()
+    for number, block in enumerate(found, 1):
+        after = str(block.pk)
+        if (block.destination, block.mode) in away:
+            continue
+        try:
+            if not stored(SimpleNamespace(network_mode=block.mode), block):
+                corrupt += _damaged(block)
+        except OSError:
+            # the blocks of another store still get their turn
+            logger.warning("Locked backup blocks not checked: storage unavailable")
+            away.add((block.destination, block.mode))
+        if corrupt >= limit:
+            return number, corrupt, after
+    return len(found), corrupt, after if len(found) == LOCKED_FILES else None
+
+
 def scrub(now=None):
     """Reads due blocks back, oldest check first, until the time or byte budget
     of one run is used (contract 4.2). No image row is locked; a later run goes
@@ -111,9 +167,9 @@ def scrub(now=None):
         start = time.monotonic()
         done = {"blocks": 0, "bytes": 0, "corrupt": 0}
         skipped, exhausted, stopped = [], False, False
-        structural = 0
+        locked, unconfirmed = _locked(), set()
         while not (exhausted or stopped):
-            batch = list(_due(now, skipped)[:BATCH])
+            batch = list(_due(now, skipped, locked, unconfirmed)[:BATCH])
             if not batch:
                 break
             good = []
@@ -121,6 +177,8 @@ def scrub(now=None):
                 if time.monotonic() - start >= seconds or done["bytes"] >= budget:
                     exhausted = True
                     break
+                if block.namespace in locked:
+                    continue
                 point = SimpleNamespace(
                     network_mode=block.mode, compression=block.compression
                 )
@@ -133,23 +191,22 @@ def scrub(now=None):
                     if point is None:
                         skipped.append(block.pk)
                         continue
-                done["bytes"] += block.stored_size
                 try:
                     failure = _read(point, block)
                 except Locked:
-                    # checked_block validates the entire envelope and stored
-                    # length before asking for the key. Don't advance checked_at.
-                    structural += 1
-                    skipped.append(block.pk)
+                    # the session ended during the run
+                    locked.add(block.namespace)
                     continue
                 except UnconfirmedStorage:
-                    skipped.append(block.pk)
-                    continue
+                    unconfirmed.add((block.destination, block.mode))
+                    # its batch may hold more of them
+                    break
                 except OSError:
                     # a lost store, disk or sub-mount is not damage of the blocks
                     logger.warning("Backup block scrub stopped: storage unavailable")
                     stopped = True
                     break
+                done["bytes"] += block.stored_size
                 if failure is None:
                     good.append(block.pk)
                     continue
@@ -160,14 +217,22 @@ def scrub(now=None):
                     break
             ImageBlock.objects.filter(pk__in=good).update(checked_at=timezone.now())
             done["blocks"] += len(good)
-            stopped = stopped or len(skipped) > 10000
         state = cache.get(SCRUB_STATE) or {}
+        files = 0
+        if locked and not stopped:
+            files, corrupt, state["locked_after"] = _locked_files(
+                locked, state.get("locked_after"), limit - done["corrupt"]
+            )
+            done["corrupt"] += corrupt
+            if done["corrupt"] >= limit:
+                _too_many(done["corrupt"])
+                stopped = True
         state.update(
             last_run_at=now.isoformat(),
             last_run_blocks=done["blocks"],
             last_run_bytes=done["bytes"],
         )
-        if not (exhausted or stopped or skipped):
+        if not (exhausted or stopped or skipped or locked or unconfirmed):
             state["cycle_completed_at"] = timezone.now().isoformat()
         state["behind"] = exhausted and _behind(done["bytes"])
         cache.set(SCRUB_STATE, state, None)
@@ -187,7 +252,7 @@ def scrub(now=None):
         audit(
             None,
             "imaging",
-            f"Scrub checked {done['blocks']} blocks, corrupt {done['corrupt']}, stopped {stopped}. Locked envelopes only: {structural}.",
+            f"Scrub checked {done['blocks']} blocks, corrupt {done['corrupt']}, stopped {stopped}. Locked keys, only the files looked at: {files}.",
         )
         return {**done, "exhausted": exhausted, "stopped": stopped}
     finally:

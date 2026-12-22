@@ -11,6 +11,8 @@ import struct
 import uuid
 from datetime import timedelta
 
+from django.core.cache import cache
+from django.db import transaction
 from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
 
@@ -30,6 +32,25 @@ HEADER = struct.Struct(">4sBBBB16s16sI12s")
 CODECS = ("none", "gzip", "zstd")
 PURPOSE = b"ulrmm.imaging.v2/"
 KDF = dict(memory_cost=65536, iterations=3, lanes=4)
+
+
+READING = "block verification or restore"
+
+
+def _record(image, purpose):
+    """A restore reads each block in a request of its own: reads of one point
+    are recorded once an hour, every other access each time."""
+    seen = f"imaging:key-read:{image.storage_key_id}:{image.pk}"
+    if purpose == READING:
+        if cache.get(seen):
+            return
+        # after the commit: a rollback takes the record along
+        transaction.on_commit(lambda: cache.set(seen, 1, 3600), robust=True)
+    audit(
+        image.agent,
+        "imaging",
+        f"Backup key {image.storage_key_id} accessed for {purpose}, image {image.pk}.",
+    )
 
 
 def wipe(buf):
@@ -144,11 +165,7 @@ def keys(image, purpose):
         ):
             raise unlock.Locked("Incorrect backup key.")
         if purpose:
-            audit(
-                image.agent,
-                "imaging",
-                f"Backup key {row.id} accessed for {purpose}, image {image.pk}.",
-            )
+            _record(image, purpose)
         domain = image.domain_ref.bytes
         return tuple(
             bytearray(hmac.digest(secret, label + domain, "sha256"))
@@ -213,11 +230,7 @@ def open_chunk(image, block, data):
     # Record one access per request-local image, as with escrow.
     ephemeral = image.storage_key.mode == "zk"
     if not hasattr(image, "_chunk_keys"):
-        purpose = (
-            None
-            if getattr(image, "_zk_audited", False)
-            else "block verification or restore"
-        )
+        purpose = None if getattr(image, "_zk_audited", False) else READING
         image._chunk_keys = keys(image, purpose)
         image._zk_audited = ephemeral
     dedup, dek = image._chunk_keys

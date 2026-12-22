@@ -30,6 +30,7 @@ from .models import (
 )
 from .serializers import ThrottleSerializer
 from .service import audit
+from .tasks import verify_image
 
 SCOPES = ("device", "site", "tenant", "global")
 
@@ -197,8 +198,8 @@ def session(request, key_id, action):
     actor = request.user.username
     if action == "lock":
         try:
-            unlock.access(key.pk, revoke=True)
-        except unlock.Locked:
+            unlock.stop(key.pk)
+        except (OSError, unlock.Locked):
             audit(None, actor, f"Could not confirm revocation of backup key {key.pk}.")
             return Response(
                 {"detail": "Key revocation could not be confirmed."}, status=503
@@ -216,6 +217,11 @@ def session(request, key_id, action):
             {"detail": "Unable to unlock this key."},
             status=400,
         )
+    # A check that waits for this key goes on now, not at the next retry.
+    for pk in Image.objects.filter(
+        storage_key=key, status=ImageStatus.VERIFYING
+    ).values_list("pk", flat=True):
+        verify_image.delay(str(pk))
     return Response({"expires_at": expires})
 
 
@@ -328,44 +334,3 @@ def control(request, agent_id, run_id):
         f"Run {run.id} paused={run.paused_by_user}, limits={run.limits}.",
     )
     return Response({"paused": run.paused_by_user, "limits": run.limits})
-
-
-@api_view(["POST"])
-@transaction.atomic
-def synthetic(request, agent_id, image_id):
-    from .views import _agent, MANAGE
-
-    agent = _agent(request.user, agent_id, MANAGE)
-    point = get_object_or_404(
-        Image.objects.select_for_update(),
-        pk=image_id,
-        agent=agent,
-        status=ImageStatus.VERIFIED,
-        native__isnull=False,
-    )
-    if denied := stepup_denied(
-        request, "Create a synthetic full from this verified point."
-    ):
-        return denied
-    # Native maps are already complete. Clone their immutable references in
-    # one SQL statement, preserving snapshot identity, seal and retention.
-    import uuid
-    from django.db import connection
-
-    old = point.pk
-    point.pk = uuid.uuid4()
-    point.new_bytes = 0
-    point.delete_after = None
-    point.delete_requested_by = point.delete_reason = ""
-    point.operator = request.user
-    point.save(force_insert=True)
-    with connection.cursor() as cur:
-        cur.execute(
-            "INSERT INTO imaging_imagepart (image_id, index, block_id) SELECT %s, index, block_id FROM imaging_imagepart WHERE image_id=%s",
-            [point.pk, old],
-        )
-    retain(point)
-    audit(
-        agent, request.user.username, f"Synthetic full {point.pk} created from {old}."
-    )
-    return Response({"image_id": str(point.pk)}, status=201)

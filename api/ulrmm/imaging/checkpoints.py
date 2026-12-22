@@ -6,6 +6,7 @@
 import hashlib
 import os
 import time
+from contextlib import suppress
 
 from django.db import connection, transaction
 from django.utils import timezone
@@ -14,7 +15,14 @@ from rest_framework.response import Response
 
 from . import blocks, runs, vault
 from .models import ImageBlock, ImageStatus
-from .storage import directory, image_file, sync_file
+from .storage import (
+    OTHER_STORE,
+    StoreUnavailable,
+    directory,
+    image_file,
+    remove_image_file,
+    sync_file,
+)
 from .service import audit
 
 
@@ -90,12 +98,17 @@ def stage(request, image, grant):
         codec="v2",
     )
     timings = {"sync_ns": 0}
-    with image_file(block, write=True, incoming=len(body), timings=timings) as file:
-        start = time.monotonic_ns()
-        file.write(body)
-        file.flush()
-        timings["write_ns"] = time.monotonic_ns() - start
-        sync_file(file.fileno(), timings)
+    try:
+        with image_file(block, write=True, incoming=len(body), timings=timings) as file:
+            start = time.monotonic_ns()
+            file.write(body)
+            file.flush()
+            timings["write_ns"] = time.monotonic_ns() - start
+            sync_file(file.fileno(), timings)
+    except OSError:
+        with suppress(OSError):
+            remove_image_file(block)
+        raise
     block.save(force_insert=True)
     image.new_bytes += len(body)
     image.save(update_fields=["new_bytes"])
@@ -125,6 +138,10 @@ def commit(request, image, grant):
             {"detail": "Checkpoint already advanced.", "offset": image.offset},
             status=409,
         )
+    # Before anything is promoted, so the reason of a refusal stays stored.
+    entries, refused = blocks.admit(request, image)
+    if refused:
+        return refused
     # Serialize promotions within this domain, never across domains. A CAS
     # loser uses the winner and leaves its own staged file to orphan GC.
     with connection.cursor() as cur:
@@ -167,14 +184,13 @@ def commit(request, image, grant):
         ImageBlock.objects.filter(pk__in=[b.pk for b in pending]).update(
             namespace=ns, created_at=timezone.now()
         )
-    result = blocks.append_parts(request, image)
-    if result.status_code != 200 or result.data["missing"]:
+    result = blocks.attach(image, entries)
+    if result.status_code == 503:
+        # The caller rolls the promotion back and then stores the reason.
+        raise StoreUnavailable(OTHER_STORE)
+    if result.data["missing"]:
         transaction.set_rollback(True)
-        return (
-            result
-            if result.status_code != 200
-            else Response({"detail": "Checkpoint incomplete."}, status=409)
-        )
+        return Response({"detail": "Checkpoint incomplete."}, status=409)
     return result
 
 
