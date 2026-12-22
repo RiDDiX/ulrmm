@@ -1,5 +1,25 @@
 # Server changelog
 
+## 1.22.12.2026 (2026-12-22)
+
+- backups, zero knowledge: a point that needs more than 15 minutes to read was never verified, because each unlock started the check again. The check now goes on where it stopped, and unlocking again extends the open session without a gap
+- backups, Docker: the worker could not use a key that was unlocked in the dashboard, so points with a zero-knowledge key stayed unchecked
+- backups: many readers at the same time could get the answer that an unlocked key is locked, and **Lock now** did not end a session that was still opening
+- backups: blocks of locked keys used up the hourly integrity check, so other blocks were not read. For locked keys it now checks that the files are there and complete
+- backups: a refused upload keeps its reason, such as a quota, the size limit or a full disk. A full disk no longer leaves parts of blocks behind
+- recovery: file points of Linux devices with a file that changed while it was saved can be browsed again. The later copy is offered
+- recovery: files above 48 KB on ext2 and ext3 can be restored from disk images
+- recovery: test boots and storage checks whose worker stopped are marked as failed, waiting ones that got lost are started again, and a push is offered again when its answer did not reach the device
+- recovery: reading a point with a key writes one audit entry per hour instead of one per block
+- update.sh: an update from git deleted the signed files and the uploaded recovery drivers. They now stay; files already lost have to be signed or uploaded again
+- backup.sh and restore.sh: signed files and the uploaded recovery drivers are saved and restored
+- docs: the settings `ULRMM_IMAGING_WORM_BACKEND` and `ULRMM_IMAGING_AUDIT_ANCHOR`
+
+### Changes in behaviour
+
+- backups: **Synthetic full** is removed. It made a second entry with the same data, which took the place of a real point in the retention. Existing entries stay
+- running key sessions end with the update; unlock the key again
+
 ## 3.16.12.2026 (2026-12-16)
 
 - agents update to 2.16.12.2026
