@@ -19,6 +19,7 @@ from pathlib import Path
 
 from celery import shared_task
 from django.conf import settings
+from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -33,10 +34,12 @@ WEB_GROUP = "www-data"
 UUID = re.compile("[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 # Jobs that write a plaintext file; one runs at a time across all workers.
 BUILDS = ("export", "files", "push")
+# Jobs that only read; several may run at once.
+CHECKS = ("boot", "scrub")
 BUILDING = {"stage": "building"}
 KEEP = {"export": ("ready",), "files": ("ready",), "push": ("queued", "running")}
 NO_SPACE = "The recovery folder reached the imaging free-space reserve. Select fewer files or free space."
-DEAD = "The recovery worker stopped before the file was complete. Start a new job."
+DEAD = "The recovery worker stopped before the job was complete. Start a new job."
 
 
 def web_gid():
@@ -130,17 +133,18 @@ def remove_export(job, actor):
 
 
 @contextlib.contextmanager
-def exclusive():
-    """True while this process holds the build lock. The kernel releases it
-    when the worker dies."""
+def exclusive(name="builds", shared=False):
+    """True while this process holds the lock of a kind of job: builds run one
+    at a time, checks share theirs. The kernel releases it when the worker dies."""
     fd = os.open(
-        directory() / "builds.lock",
+        directory() / f"{name}.lock",
         os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
         0o600,
     )
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            kind = fcntl.LOCK_SH if shared else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fcntl.flock(fd, kind)
             held = True
         except BlockingIOError:
             held = False
@@ -161,15 +165,55 @@ def waiting():
     )
 
 
-def dispatch():
-    pk = (
-        RecoveryJob.objects.filter(waiting(), expires_at__gt=timezone.now())
+def oldest(jobs):
+    return (
+        RecoveryJob.objects.filter(jobs, expires_at__gt=timezone.now())
         .order_by("created_at")
         .values_list("pk", flat=True)
         .first()
     )
-    if pk:
+
+
+def dispatch():
+    if pk := oldest(waiting()):
         run_recovery.delay(str(pk))
+
+
+def recover_checks(now):
+    """No worker runs a check: a running one lost its worker, and one queued
+    for a while lost its place when the queue was cleared."""
+    with exclusive("checks") as idle:
+        if not idle:
+            return
+        reap(Q(operation__in=CHECKS, status="running"), now)
+    pk = oldest(
+        Q(
+            operation__in=CHECKS,
+            status="queued",
+            created_at__lt=now - timedelta(minutes=5),
+        )
+    )
+    # a busy worker may take it much later: do not send it every minute
+    if pk and cache.add(f"imaging:recheck:{pk}", 1, 3600):
+        run_recovery.delay(str(pk))
+
+
+def requeue_pushes(now):
+    """A push the agent took but never fetched: the answer to it got lost."""
+    jobs = RecoveryJob.objects.filter(
+        operation="push",
+        status="running",
+        expires_at__gt=now,
+        result__claimed__lt=(now - timedelta(minutes=10)).timestamp(),
+    )
+    for job in jobs.select_related("image__agent"):
+        size = {k: v for k, v in job.result.items() if k != "claimed"}
+        if jobs.filter(pk=job.pk).update(status="queued", result=size):
+            audit(
+                job.image.agent,
+                "imaging",
+                f"Recovery push {job.pk} for {job.image_id} offered again.",
+            )
 
 
 def scrub(point):
@@ -236,7 +280,7 @@ def run_recovery(job_id):
     jobs = RecoveryJob.objects.filter(
         pk=job_id,
         expires_at__gt=timezone.now(),
-        operation__in=["boot", "scrub", *BUILDS],
+        operation__in=[*CHECKS, *BUILDS],
     )
     operation = jobs.values_list("operation", flat=True).first()
     if operation in BUILDS:
@@ -248,7 +292,8 @@ def run_recovery(job_id):
         if held:
             dispatch()
     elif operation:
-        run(jobs)
+        with exclusive("checks", shared=True):
+            run(jobs)
 
 
 def run(jobs):
@@ -335,12 +380,12 @@ def run(jobs):
         )
 
 
-def reap(now):
-    """Under the build lock: a build still marked as working lost its worker."""
-    for job in RecoveryJob.objects.filter(working(), expires_at__gt=now).select_related(
+def reap(jobs, now):
+    """Under the lock of these jobs: one still marked as working lost its worker."""
+    for job in RecoveryJob.objects.filter(jobs, expires_at__gt=now).select_related(
         "image__agent"
     ):
-        if RecoveryJob.objects.filter(working(), pk=job.pk).update(
+        if RecoveryJob.objects.filter(jobs, pk=job.pk).update(
             status="failed", result=dict(status="failed", detail=DEAD)
         ):
             for path in (artifact(job), artifact(job).with_suffix(".partial")):
@@ -392,7 +437,7 @@ def purge_recovery():
         indexes = {}
         with exclusive() as idle:
             if idle:
-                reap(now)
+                reap(working(), now)
             for path in directory().iterdir():
                 if not UUID.fullmatch(path.stem):
                     continue
@@ -421,6 +466,8 @@ def purge_recovery():
             if stem not in existing:
                 for path in paths:
                     path.unlink(missing_ok=True)
+    recover_checks(now)
+    requeue_pushes(now)
     RecoveryJob.objects.filter(expires_at__lte=now).exclude(status="expired").update(
         status="expired", ticket="", result={}
     )

@@ -42,7 +42,7 @@ REFUSED = "imaging:file-index-refused:"
 CHUNK_RECORDS = 8192
 CHUNK_BYTES = 1 << 20
 FRAME_MAX = 32 << 20
-IMPLICIT, DIRECTORY, FILE, LINK = range(4)
+IMPLICIT, DIRECTORY, FILE, LINK, HARD = range(5)
 EXCESSIVE = "Unsupported or excessive archive metadata."
 ATTRS = ("ULRMM.security", "ULRMM.attributes", "ULRMM.creation", "atime")
 
@@ -163,8 +163,10 @@ def build(src, folder, path):
                 (h, kind, ref, size),
             )
 
-        # Pass 1: kinds by keyed digest. Duplicates, a file as parent and
-        # hardlinks to anything but an earlier regular file are refused.
+        # Pass 1: kinds by keyed digest. A file as parent and hardlinks to
+        # anything but an earlier regular file are refused. Of two files with
+        # one name the later counts, as in tar: the Linux agent appends a file
+        # again that changed while it was read. Other duplicates are refused.
         count = 0
         folders = set()
         for name, info in members(src):
@@ -181,25 +183,32 @@ def build(src, folder, path):
                     above = get(key(parent))
                     if above is None:
                         insert(key(parent), IMPLICIT)
-                    require(above is None or above[0] != FILE)
+                    require(above is None or above[0] not in (FILE, HARD))
                     if len(folders) > 4096:
                         folders.clear()
                     folders.add(parent)
             if info.isdir():
-                require(row is None or row[0] != FILE)
+                require(row is None or row[0] not in (FILE, HARD))
                 if row is None:
                     insert(h, DIRECTORY)
                 elif row[0] == IMPLICIT:
                     db.execute("UPDATE n SET kind = ? WHERE h = ?", (DIRECTORY, h))
                 continue
-            ref, size = info.offset_data, info.size
+            kind, ref, size = FILE, info.offset_data, info.size
             if info.islnk():
-                original = get(key(safe(info.linkname)))
-                require(original and original[0] == FILE)
-                ref, size = original[1], original[2]
-            require(row is None or row[0] == LINK)
+                # a link keeps the key of its file, which may come again later
+                ref = key(safe(info.linkname))
+                original = get(ref)
+                require(original and original[0] in (FILE, HARD))
+                if original[0] == HARD:
+                    ref = original[1]
+                kind, size = HARD, None
             if row is None:
-                insert(h, FILE, ref, size)
+                insert(h, kind, ref, size)
+            elif row[0] == kind == FILE:
+                db.execute("UPDATE n SET ref = ?, size = ? WHERE h = ?", (ref, size, h))
+            else:
+                require(row[0] == LINK)
 
         # Pass 2: records in archive order without links and what lies below
         # them; an implicit directory comes once, before its first entry.
@@ -215,6 +224,10 @@ def build(src, folder, path):
                     folder_open(parent, key, get, db, writer, open_dirs)
                     for parent in parents(name)
                 ):
+                    continue
+                if info.islnk():
+                    row = get(row[1])
+                elif row[0] == FILE and row[1] != info.offset_data:
                     continue
                 attrs = {
                     k: v

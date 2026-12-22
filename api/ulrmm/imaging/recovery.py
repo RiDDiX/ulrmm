@@ -413,6 +413,11 @@ class AgentRestore(_ImagingView):
                 and agent.site.client_id == job.image.agent.site.client_id
             )
             browse.unlocked(job.image)
+            # fetched, so it is not offered again
+            if job.result.pop("claimed", None):
+                require(
+                    jobs.filter(pk=job.pk, status="running").update(result=job.result)
+                )
             record(job.image, job.actor, f"stream to {agent.pk} job {job.pk}")
             return deliver(job, "recovery.tar.gz")
         with transaction.atomic():
@@ -452,7 +457,8 @@ class AgentRestore(_ImagingView):
                     "Recovery requires a registered agent and sealed command."
                 )
             job.status = "running"
-            job.save(update_fields=["status"])
+            job.result = {**job.result, "claimed": timezone.now().timestamp()}
+            job.save(update_fields=["status", "result"])
             record(job.image, job.actor, f"claimed by {agent.pk} job {job.pk}")
             return response
 

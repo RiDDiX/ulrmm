@@ -793,7 +793,11 @@ def test_file_index_rules(admin):
         assert job.result["detail"] == "Missing file or blocked link."
     assert fetched(admin, blocked, paths=["g"])[1] == b"abc"
     for members in (
-        [("x", tarfile.REGTYPE, b"1"), ("x", tarfile.REGTYPE, b"2")],
+        [
+            ("f", tarfile.REGTYPE, b"1"),
+            ("x", tarfile.LNKTYPE, "f"),
+            ("x", tarfile.REGTYPE, b"2"),
+        ],
         [("p", tarfile.REGTYPE, b"1"), ("p/q", tarfile.REGTYPE, b"2")],
         [("h", tarfile.LNKTYPE, "later"), ("later", tarfile.REGTYPE, b"1")],
         [("d", tarfile.DIRTYPE, b""), ("h", tarfile.LNKTYPE, "d")],
@@ -801,6 +805,35 @@ def test_file_index_rules(admin):
     ):
         response = post(admin, archive_of(*members), "list")
         assert response.status_code == 400, members
+
+
+def test_file_that_came_again_replaces_its_first_copy(admin):
+    """The Linux agent appends a large file again that changed while it was read."""
+    point = archive_of(
+        ("v/", tarfile.DIRTYPE, b""),
+        ("v/a", tarfile.REGTYPE, b"fine"),
+        ("v/log", tarfile.REGTYPE, b"torn"),
+        ("v/same", tarfile.LNKTYPE, "v/log"),
+        ("v/too", tarfile.LNKTYPE, "v/same"),
+        ("v/log", tarfile.REGTYPE, b"whole copy"),
+    )
+    entries = post(admin, point, "list", path="v").data["entries"]
+    assert [(e["path"], e["size"]) for e in entries] == [
+        ("v/a", 4),
+        ("v/same", 10),
+        ("v/too", 10),
+        ("v/log", 10),
+    ]
+    for path, data in (
+        ("v/a", b"fine"),
+        ("v/log", b"whole copy"),
+        ("v/same", b"whole copy"),
+        ("v/too", b"whole copy"),
+    ):
+        assert fetched(admin, point, paths=[path])[1] == data
+    archive = fetched(admin, point, paths=["v"])[1]
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tf:
+        assert sorted(tf.getnames()) == ["v", "v/a", "v/log", "v/same", "v/too"]
 
 
 def test_large_file_point_indexes_in_a_worker(admin, monkeypatch):
@@ -821,7 +854,7 @@ def test_large_file_point_indexes_in_a_worker(admin, monkeypatch):
     file_index.build_index.run(str(point.pk))
     assert post(admin, point, "list").status_code == 200
     # a refused archive reports its reason instead of queueing again
-    bad = archive_of(("x", tarfile.REGTYPE, b"1"), ("x", tarfile.REGTYPE, b"2"))
+    bad = archive_of(("x", tarfile.REGTYPE, b"1"), ("x/y", tarfile.REGTYPE, b"2"))
     file_index.build_index.run(str(bad.pk))
     assert post(admin, bad, "list").data["detail"] == (
         "Invalid or unsupported backup layout."

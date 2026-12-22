@@ -302,7 +302,7 @@ class Archive:
 
 
 class Ext:
-    """Read ext4 extents directly. No execution of filesystem code in the host kernel."""
+    """Read ext2, ext3 and ext4 directly. No execution of filesystem code in the host kernel."""
 
     def __init__(self, src, part):
         self.src, self.part = src, part
@@ -356,8 +356,7 @@ class Ext:
     def extent(self, node, logical):
         _, data, flags = node.ref
         if not flags & 0x80000:
-            require(logical < 12, "Legacy indirect blocks require libguestfs.")
-            return struct.unpack_from("<I", data, 4 * logical)[0], 1
+            return self.mapped(data, logical)
         for depth in range(6):
             magic, count, _, level = struct.unpack_from("<HHHH", data)
             require(
@@ -382,6 +381,36 @@ class Ext:
                 int.from_bytes(best[4:10], "little") * self.block, self.block
             )
         raise Invalid("Invalid extent depth.")
+
+    def mapped(self, data, logical):
+        """The block map of ext2 and ext3: 12 direct blocks, then one, two and
+        three levels of blocks that hold 32-bit block numbers."""
+        if logical < 12:
+            data, spot = data[:48], logical
+        else:
+            logical -= 12
+            per = self.block // 4
+            level = 1
+            while logical >= per**level:
+                logical -= per**level
+                level += 1
+                require(level <= 3)
+            pointer = struct.unpack_from("<I", data, 44 + 4 * level)[0]
+            for step in range(level - 1, -1, -1):
+                if not pointer:
+                    # a missing map block is a hole of all it would cover
+                    return 0, per ** (step + 1) - logical
+                spot, logical = divmod(logical, per**step)
+                data = self.at(pointer * self.block, self.block)
+                pointer = struct.unpack_from("<I", data, 4 * spot)[0]
+        found = struct.unpack_from(f"<{len(data) // 4}I", data)
+        first = found[spot]
+        count = 1
+        while spot + count < len(found) and found[spot + count] == (
+            first and first + count
+        ):
+            count += 1
+        return first, count
 
     def read(self, node, offset, n):
         out = bytearray()
@@ -514,9 +543,7 @@ def volume(src, index=0, wait=False):
             g.launch()
             dev = g.list_devices()[0]
             fs = g.vfs_type(dev)
-            require(
-                fs in ("xfs", "btrfs", "ntfs", "vfat", "exfat", "ext2", "ext3", "ext4")
-            )
+            require(fs in ("xfs", "btrfs", "ntfs", "vfat", "exfat"))
             g.mount_options("ro,norecovery" if fs == "xfs" else "ro", dev, "/")
             yield Appliance(g)
         except (RuntimeError, subprocess.SubprocessError) as exc:
