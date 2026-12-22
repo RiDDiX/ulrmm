@@ -208,7 +208,7 @@ Every hour the server reads stored blocks back and checks them, the blocks check
 
 Blocks no point uses are removed hourly, at the earliest one day after their last use. A daily file sweep removes block files that have no database row and are older than two days, in both folder layouts. It never touches image files, the store marker or files it does not recognise; the Integrity tab shows how many it found.
 
-Every imaging audit event is also written to a hash chain. To check it, run as the install user `cd /rmm/api/ulrmm && source ../env/bin/activate && python manage.py imaging_events_verify` (Docker: `docker compose exec api python manage.py imaging_events_verify`). It prints the head of the chain (sequence number and SHA-256) and exits with 1 when a row was changed, removed or reordered, when an audit row has no event or an event lost its audit row. Keep the printed head somewhere else: a chain rebuilt from scratch does not end in the same head.
+Every imaging audit event is also written to a hash chain. To check it, run as the install user `cd /rmm/api/ulrmm && source ../env/bin/activate && python manage.py imaging_events_verify` (Docker: `docker compose exec api python manage.py imaging_events_verify`). It prints the head of the chain (sequence number and SHA-256) and exits with 1 when a row was changed, removed or reordered, when an audit row has no event or an event lost its audit row. Keep the printed head somewhere else: a chain rebuilt from scratch does not end in the same head. To send each new head away by itself, name your own Python function in `local_settings.py`: `ULRMM_IMAGING_AUDIT_ANCHOR = "package.module.function"`. It is called with `seq` and `digest`.
 
 ### Upgrading from earlier versions
 

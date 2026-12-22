@@ -62,7 +62,7 @@ SIGNING_PKCS11_DEVICES = {
 SIGNING_OCI_REGISTRIES = ["registry.example.com"]
 ```
 
-A file can have up to 512 MiB, a driver package up to 128 MiB. Files and keys are kept in `code-signing` next to the server's ISO folder, which must stay at mode `0700`. Stored credentials are encrypted and never shown again.
+A file can have up to 512 MiB, a driver package up to 128 MiB. Files and keys are kept in `code-signing` next to the server's ISO folder, which must stay at mode `0700`. `backup.sh` takes them along. Stored credentials are encrypted and never shown again.
 
 Without a timestamp, a Windows signature stops being valid when the certificate expires.
 

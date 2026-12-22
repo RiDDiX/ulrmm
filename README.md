@@ -1310,11 +1310,13 @@ recipients the backup is written unencrypted, with a warning and a security even
 (`backup_unencrypted`) in the dashboard.
 
 It also holds the RustDesk key pair from `/opt/rustdesk`, the agent certificate
-CA from `/etc/ulrmm/agent-ca`, the hosted software packages, `backup.conf`, a
+CA from `/etc/ulrmm/agent-ca`, the hosted software packages, the signed files,
+the uploaded recovery drivers, `backup.conf`, a
 `MANIFEST` (version, commit) and `SHA256SUMS` over all members, which
 `restore.sh` checks. Not included: the agents and the community scripts, which
-the restore builds and clones again, unfinished uploads, and package files above
-1 GiB and ISO images unless `--with-large-packages` is given. The `MANIFEST`
+the restore builds and clones again, the backups of the devices in the image
+store, the recovery media files in `recovery-media`, finished downloads and
+exports, unfinished uploads, and package files above 1 GiB and ISO images unless `--with-large-packages` is given. The `MANIFEST`
 lists those with sha256, size and file name.
 
 Backups need passwordless sudo when they run from cron, `update.sh` or the

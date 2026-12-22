@@ -15,7 +15,9 @@ Open a saved backup policy, or a target in the targets table, and choose **Stora
 | **Central escrow** | The server keeps the key and opens points by itself | Scheduled checks and restores must work without a person |
 | **Zero knowledge** | Only someone with the passphrase or key file | The server must not be able to read the backups on its own |
 
-With **Zero knowledge**, the passphrase has at least 16 characters, or you choose a key file. **A lost passphrase or key file cannot be recovered, and neither can the backups made with it.** Keep a copy away from the server. Choose **Unlock** under **Storage protection** of the policy or target, or under **Details → Backup key** on a point. The server can use the key for up to 900 seconds; **Lock now** ends that earlier. **A backup waits until the key is unlocked**, also one from a schedule, so use central escrow for backups that must run unattended.
+With **Zero knowledge**, the passphrase has at least 16 characters, or you choose a key file. **A lost passphrase or key file cannot be recovered, and neither can the backups made with it.** Keep a copy away from the server. Choose **Unlock** under **Storage protection** of the policy or target, or under **Details → Backup key** on a point. The server can use the key for up to 900 seconds; **Extend unlock** starts that time again without a gap, **Lock now** ends it earlier. **A backup waits until the key is unlocked**, also one from a schedule, so use central escrow for backups that must run unattended.
+
+The server also needs the key to check a new point, which reads all of it. A check that is not done when the key locks waits and goes on at the same place after the next unlock. A large point can need several unlocks before it is verified. The hourly integrity check reads the blocks of a locked key only while it is unlocked; until then it checks that the files are there and complete.
 
 Each 2 MiB block is encrypted on the device with AES-256-GCM. The other settings:
 
@@ -33,6 +35,8 @@ An older server version cannot read encrypted points. Before an update, back up 
 | `compliance` | Nobody can shorten the period in the dashboard or the API |
 
 Neither lock protects against someone with direct access to the database or the disk. Keep a separate copy of important backups.
+
+To lock the files on storage that supports it as well, name your own Python function in `local_settings.py`: `ULRMM_IMAGING_WORM_BACKEND = "package.module.function"`. It is called with `image`, `until` and `mode` when a point is locked. If it raises an error, the point is not accepted.
 
 ## Capture modes
 
@@ -63,6 +67,7 @@ For a restore to a device, choose what happens with existing files: `skip`, `ren
 A worker prepares each download, one at a time. Find it under **Verification & export**.
 
 - Links, device files and similar special entries are not offered.
+- A large file that changed while a running Linux system was saved is stored twice. The later copy is offered.
 - Names that are not UTF-8 are shown with a replacement character. Download the folder that holds them. Such a folder cannot be sent to a device.
 - File points list up to 5 million entries. In a disk image, one folder selection or search covers up to 250,000 entries.
 - ext2, ext3 and ext4 are read directly. XFS, Btrfs, NTFS and FAT need `qemu-img` and the libguestfs Python binding in the server's Python environment. The standard installation and the Docker images do not include them.
