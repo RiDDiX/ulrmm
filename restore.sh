@@ -7,7 +7,7 @@
 #
 #   bash ulrmm/restore.sh [options] rmm-backup-xxxx.tar[.age]     (--help lists the options)
 
-SCRIPT_VERSION="79"
+SCRIPT_VERSION="80"
 
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 GREEN='\033[0;32m'
@@ -295,6 +295,7 @@ check_tarball "${B}/meshcentral/mesh.tar.gz" /meshcentral meshcentral
 [ ! -f "${B}/certs/etc-letsencrypt.tar.gz" ] || check_tarball "${B}/certs/etc-letsencrypt.tar.gz" /etc/letsencrypt '' live
 [ ! -f "${B}/opt/opt-ulrmm-reporting.tar.gz" ] || check_tarball "${B}/opt/opt-ulrmm-reporting.tar.gz" /opt/ulrmm-reporting ''
 [ ! -f "${B}/rmm/packages.tar" ] || check_tarball "${B}/rmm/packages.tar" /rmm/api/ulrmm/ulrmm/private/packages ''
+[ ! -f "${B}/rmm/signed.tar" ] || check_tarball "${B}/rmm/signed.tar" /rmm/api/ulrmm/ulrmm/private ''
 [ ! -f "${B}/rmm/iso.tar" ] || check_tarball "${B}/rmm/iso.tar" /rmm/api/ulrmm/ulrmm/private/iso ''
 
 # the MeshCentral database login goes into SQL run as postgres
@@ -582,6 +583,15 @@ if [ -f "${B}/rmm/iso.tar" ]; then
   chmod 755 /rmm/api/ulrmm/ulrmm/private/iso
   tar -xpf "${B}/rmm/iso.tar" -C /rmm/api/ulrmm/ulrmm/private/iso --no-same-owner ||
     lib_die "could not restore the ISO images."
+fi
+# $1 tarball, $2 private dir. The server refuses folders others can open.
+restore_signed() {
+  mkdir -p "$2" && install -d -m 700 "$2/code-signing" "$2/recovery" &&
+    tar -xpf "$1" -C "$2" --no-same-owner
+}
+if [ -f "${B}/rmm/signed.tar" ]; then
+  restore_signed "${B}/rmm/signed.tar" /rmm/api/ulrmm/ulrmm/private ||
+    lib_die "could not restore the signed files and driver packages."
 fi
 # backup.sh leaves package files above 1 GiB out unless --with-large-packages.
 # $1 MANIFEST, $2 packages dir: its LARGE_PACKAGE=<sha256> <size> <name> lines

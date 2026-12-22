@@ -17,7 +17,7 @@
 #
 # Run as the install user. restore.sh reads the archive layout written here.
 
-SCRIPT_VERSION="40"
+SCRIPT_VERSION="41"
 
 # cron and some sudo setups leave USER unset
 USER=${USER:-$(id -un)}
@@ -33,6 +33,7 @@ LOCAL_SETTINGS=/rmm/api/ulrmm/ulrmm/local_settings.py
 PACKAGES_DIR=/rmm/api/ulrmm/ulrmm/private/packages
 LARGE_PACKAGE=$((1024 * 1024 * 1024))
 ISO_DIR=/rmm/api/ulrmm/ulrmm/private/iso
+PRIVATE_DIR=/rmm/api/ulrmm/ulrmm/private
 # AGENT_CA_DIR of install_lib.sh
 AGENT_CA_DIR=/etc/ulrmm/agent-ca
 PY=/rmm/api/env/bin/python
@@ -376,6 +377,18 @@ if [ -d "$ISO_DIR" ]; then
   pack_isos "${STAGING}/rmm/iso.tar" || fail "could not archive ${ISO_DIR}."
   [ "$with_large" = true ] || [ ${#isos[@]} -eq 0 ] ||
     say "$YELLOW" "${#isos[@]} ISO image(s) left out, see MANIFEST (--with-large-packages takes them along)."
+fi
+# signed files and the recovery driver packages: the database only names them.
+# Inputs of running signatures and the exports of points stay out.
+# $1 tarball
+pack_signed() {
+  (cd "$PRIVATE_DIR" &&
+    find . -mindepth 2 -maxdepth 2 -type f \( -path './code-signing/*' ! -name '*.input' -o -path './recovery/*.zip' \) -print0 |
+    tar --null --no-recursion -T - -cf "$1")
+}
+if [ -d "${PRIVATE_DIR}/code-signing" ] || [ -d "${PRIVATE_DIR}/recovery" ]; then
+  pack_signed "${STAGING}/rmm/signed.tar"
+  tar_ok $? "the signed files"
 fi
 
 sudo chown -R "${USER}:$(id -gn)" "$STAGING" || fail "could not take ownership of ${STAGING}."

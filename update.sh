@@ -13,7 +13,7 @@
 # All code sits in functions and main runs from the last line: the checkout
 # replaces this file while it runs.
 
-SCRIPT_VERSION="192"
+SCRIPT_VERSION="193"
 
 # cron and some sudo setups leave USER unset
 USER=${USER:-$(id -un)}
@@ -950,7 +950,8 @@ EOF
     git -C /rmm checkout --quiet -f -B "$GIT_BRANCH" "$TARGET_COMMIT" || die "git checkout of ${TARGET_COMMIT:0:8} failed."
     TREE_REPLACED=true
     git -C /rmm reset --quiet --hard "$TARGET_COMMIT"
-    git -C /rmm clean -df
+    # signed files, drivers and other data the server keeps there stay
+    git -C /rmm clean -df -e /api/ulrmm/ulrmm/private
     if [ -d /rmm/api/ulrmm/ee ] && [ -z "$(git -C /rmm ls-files -- api/ulrmm/ee)" ]; then
       rm -rf /rmm/api/ulrmm/ee
     fi

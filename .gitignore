@@ -63,6 +63,10 @@ api/ulrmm/ulrmm/private/exe/mesh*
 api/ulrmm/ulrmm/private/exe/*
 !api/ulrmm/ulrmm/private/exe/.gitkeep
 api/ulrmm/ulrmm/private/iso/
+api/ulrmm/ulrmm/private/code-signing/
 api/ulrmm/ulrmm/private/deploy/
 api/ulrmm/ulrmm/private/packages/
+api/ulrmm/ulrmm/private/recovery/
+api/ulrmm/ulrmm/private/recovery-media/
 api/ulrmm/ulrmm/private/sdio/
+api/ulrmm/ulrmm/private/unlock/

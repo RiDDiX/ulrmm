@@ -280,6 +280,68 @@ def test_backup_with_no_package_files(tmp_path):
     assert _members(out) == []
 
 
+def test_signed_files_survive_backup_and_restore(tmp_path):
+    private = tmp_path / "private"
+    kept = {
+        "code-signing/a.signed": b"signed",
+        "code-signing/a.bundle": b"bundle",
+        "recovery/b.zip": b"driver",
+    }
+    left_out = ("code-signing/c.input", "recovery/d.export", "iso/e.zip", "f.zip")
+    for name, data in {**kept, **dict.fromkeys(left_out, b"no")}.items():
+        path = private / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    out, new = tmp_path / "signed.tar", tmp_path / "new"
+    _bash(
+        _function(REPO / "backup.sh", "pack_signed") + 'pack_signed "$1"',
+        str(out),
+        env={"PRIVATE_DIR": str(private)},
+    )
+    assert _members(out) == sorted(f"./{name}" for name in kept)
+    _bash(
+        "umask 022\n"
+        + _function(REPO / "restore.sh", "restore_signed")
+        + 'restore_signed "$1" "$2"',
+        str(out),
+        str(new),
+    )
+    for name, data in kept.items():
+        assert (new / name).read_bytes() == data
+    for folder in ("code-signing", "recovery"):
+        assert (new / folder).stat().st_mode & 0o777 == 0o700
+    # a server without either folder
+    text = (REPO / "backup.sh").read_text()
+    assert 'if [ -d "${PRIVATE_DIR}/code-signing" ] || ' in text
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="needs git")
+@pytest.mark.parametrize("ignored", [True, False])
+def test_update_keeps_private_files(tmp_path, ignored):
+    """An older update.sh cleans without the exception: .gitignore has to do."""
+    text = (REPO / "update.sh").read_text()
+    clean = set(
+        re.findall(r"^ *(git -C /rmm clean [^|\n]*?) *(?:\|\|.*)?$", text, re.M)
+    )
+    assert len(clean) == 1
+    private = tmp_path / "api/ulrmm/ulrmm/private"
+    folders = ("code-signing", "recovery", "recovery-media", "unlock")
+    for folder in folders:
+        (private / folder).mkdir(parents=True)
+        (private / folder / "a").write_bytes(b"1")
+    (tmp_path / "stale").write_bytes(b"1")
+    if ignored:
+        shutil.copy(REPO / ".gitignore", tmp_path)
+        clean = {"git -C /rmm clean -df -e /.gitignore"}
+    _bash(
+        f'git init -q "$1"\n{clean.pop().replace("/rmm", str(tmp_path), 1)}',
+        str(tmp_path),
+    )
+    assert not (tmp_path / "stale").exists()
+    for folder in folders:
+        assert (private / folder / "a").exists(), folder
+
+
 def test_backup_takes_the_agent_ca():
     text = (REPO / "backup.sh").read_text()
     assert "AGENT_CA_DIR=/etc/ulrmm/agent-ca\n" in text
