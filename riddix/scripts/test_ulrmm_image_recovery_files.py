@@ -370,10 +370,12 @@ class Commands:
         name, output, code = command[0], "", 0
         if name == "lsblk":
             target = {"name": self.device}
-            if "NAME,PARTN,PARTUUID" in command:
+            if "NAME,PARTUUID" in command:
                 target["children"] = [
-                    {"name": f"{self.device}p{p['number']}", "partn": p["number"]}
-                    | {"partuuid": p["uuid"].upper()}
+                    {
+                        "name": f"{self.device}p{p['number']}",
+                        "partuuid": p["uuid"].upper(),
+                    }
                     for p in self.partitions
                 ]
             elif self.children:
@@ -527,8 +529,8 @@ class FilesRestoreTest(unittest.TestCase):
                 {
                     "name": "/dev/nvme0n1",
                     "children": [
-                        {"name": "/dev/nvme0n1p1", "partn": 1, "partuuid": uuids[0]},
-                        {"name": "/dev/nvme0n1p3", "partn": 3, "partuuid": uuids[1]},
+                        {"name": "/dev/nvme0n1p1", "partuuid": uuids[0]},
+                        {"name": "/dev/nvme0n1p3", "partuuid": uuids[1]},
                     ],
                 }
             ]
@@ -563,7 +565,10 @@ class FilesRestoreTest(unittest.TestCase):
             with self.assertRaisesRegex(recovery.RecoveryError, "did not appear"):
                 recovery.partition("/dev/nvme0n1", layout)
         with mock.patch.object(recovery.subprocess, "run", side_effect=tools):
-            listing["blockdevices"][0]["children"][1]["partuuid"] = uuids[1]
+            listing["blockdevices"][0]["children"] = [
+                {"name": f"/dev/sda{n}", "partuuid": uuid}
+                for n, uuid in zip((1, 3), uuids)
+            ]
             recovery.partition("/dev/sda", layout)
         self.assertTrue(commands.script.splitlines()[3].startswith("/dev/sda1 : "))
 
@@ -595,6 +600,11 @@ class FilesRestoreTest(unittest.TestCase):
             recovery.open_below(folder / "root", "etc/fstab", os.O_RDWR)
         with self.assertRaisesRegex(recovery.RecoveryError, "Unsafe path"):
             recovery.open_below(folder / "root", "../real/fstab", os.O_RDONLY)
+        # an open must not wait for the other end of a pipe
+        os.mkfifo(folder / "real/pipe")
+        for flags in (os.O_RDONLY, os.O_WRONLY | os.O_CREAT, os.O_RDWR):
+            with self.assertRaisesRegex(recovery.RecoveryError, "not a regular file"):
+                recovery.open_below(folder / "real", "pipe", flags)
 
     @contextlib.contextmanager
     def restore(
@@ -655,7 +665,7 @@ class FilesRestoreTest(unittest.TestCase):
         ):
             yield run
 
-    def frigate_point(self, layout=LAYOUT):
+    def frigate_point(self, layout=LAYOUT, vendor=b"debian"):
         extra = EXTRA.encode()
         return point(
             directory(b"v/root"),
@@ -663,9 +673,9 @@ class FilesRestoreTest(unittest.TestCase):
             member(b"v/root/etc/fstab", data=FSTAB.encode()),
             directory(b"v/esp"),
             directory(b"v/esp/EFI"),
-            directory(b"v/esp/EFI/debian"),
-            member(b"v/esp/EFI/debian/shimx64.efi", data=b"shim"),
-            member(b"v/esp/EFI/debian/grubx64.efi", data=b"grub"),
+            directory(b"v/esp/EFI/" + vendor),
+            member(b"v/esp/EFI/" + vendor + b"/shimx64.efi", data=b"shim"),
+            member(b"v/esp/EFI/" + vendor + b"/grubx64.efi", data=b"grub"),
             directory(b"v/" + extra),
             member(b"v/" + extra + b"/clip.mp4", data=b"clip" * 3000),
             layout=layout,
@@ -731,6 +741,14 @@ class FilesRestoreTest(unittest.TestCase):
             run.transfer.completed, {"raw_sha256": run.transfer.manifest["raw_sha256"]}
         )
         self.assertFalse(run.transfer.reported)
+
+    def test_missing_boot_loader_is_reported(self):
+        output = io.StringIO()
+        with self.restore(self.frigate_point(vendor=b"other")) as run:
+            with contextlib.redirect_stdout(output):
+                run.call()
+        self.assertIn("the disk has no boot loader", output.getvalue())
+        self.assertNotIn("the disk boots through", output.getvalue())
 
     def test_unusable_partition_names_are_dropped(self):
         layout = copy.deepcopy(LAYOUT)

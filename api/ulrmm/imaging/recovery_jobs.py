@@ -3,6 +3,7 @@
 
 """Asynchronous recovery artifacts, isolated from the immutable CAS."""
 
+import base64
 import contextlib
 import fcntl
 import grp
@@ -13,6 +14,7 @@ import stat
 import re
 import subprocess
 import tarfile
+import tempfile
 import uuid
 from datetime import timedelta
 from pathlib import Path
@@ -24,10 +26,10 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from . import blocks, browse, recovery_vm, unlock, vault
+from . import blocks, browse, integrity, recovery_vm, unlock, vault
 from .models import Image, ImageStatus, RecoveryJob
-from .service import audit
-from .storage import free_bytes, verify
+from .service import audit, set_status
+from .storage import DamagedFile, free_bytes, image_file, verify
 
 # nginx_conf_text in riddix/scripts/install_lib.sh runs the nginx workers as www-data
 WEB_GROUP = "www-data"
@@ -35,10 +37,15 @@ UUID = re.compile("[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 # Jobs that write a plaintext file; one runs at a time across all workers.
 BUILDS = ("export", "files", "push")
 # Jobs that only read; several may run at once.
-CHECKS = ("boot", "scrub")
+CHECKS = ("scrub",)
+# Jobs that start a point in a virtual machine; one runs at a time.
+BOOTS = ("boot",)
 BUILDING = {"stage": "building"}
+# The end of a job that waits or works; its result then lives lifetime().
+WORKING = timedelta(days=7)
 KEEP = {"export": ("ready",), "files": ("ready",), "push": ("queued", "running")}
 NO_SPACE = "The recovery folder reached the imaging free-space reserve. Select fewer files or free space."
+WAITS = "Waits for a running restore test."
 DEAD = "The recovery worker stopped before the job was complete. Start a new job."
 
 
@@ -134,8 +141,9 @@ def remove_export(job, actor):
 
 @contextlib.contextmanager
 def exclusive(name="builds", shared=False):
-    """True while this process holds the lock of a kind of job: builds run one
-    at a time, checks share theirs. The kernel releases it when the worker dies."""
+    """True while this process holds the lock of a kind of job: builds and starts
+    run one at a time, checks share theirs. The kernel releases it when the
+    worker dies."""
     fd = os.open(
         directory() / f"{name}.lock",
         os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -177,6 +185,66 @@ def oldest(jobs):
 def dispatch():
     if pk := oldest(waiting()):
         run_recovery.delay(str(pk))
+
+
+def next_boot():
+    """A person waits for a manual start; a scheduled test can wait."""
+    queued = Q(operation__in=BOOTS, status="queued")
+    scheduled = Q(options__has_key="scheduled")
+    return oldest(queued & ~scheduled) or oldest(queued & scheduled)
+
+
+def dispatch_boot():
+    if pk := next_boot():
+        run_recovery.delay(str(pk))
+
+
+def remove_tree(path):
+    # shutil.rmtree holds one open file per level and stops at the limit
+    subprocess.run(["rm", "-rf", "--one-file-system", "--", str(path)])
+    if path.exists():
+        logging.getLogger(__name__).error("Could not delete %s", path)
+
+
+@contextlib.contextmanager
+def scratch(job):
+    """A private folder for the disk and the files of one test start."""
+    if not os.geteuid():
+        # only tests run as root; the virtual machine then has another user
+        with tempfile.TemporaryDirectory(prefix="boot-", dir="/tmp") as name:
+            yield Path(name)
+        return
+    path = directory() / f"{job.pk}.boot"
+    path.mkdir(mode=0o700)
+    try:
+        yield path
+    finally:
+        remove_tree(path)
+
+
+def boot_ended(job, result, shot=None):
+    """Hands the end of a start, whatever it was, to the restore tests."""
+    from . import restore_tests
+
+    try:
+        if job.options.get("scheduled"):
+            image = base64.b64decode(shot) if shot else None
+            restore_tests.finished(job, result, image)
+        else:
+            restore_tests.manual(job, result)
+    except Exception:
+        logging.getLogger(__name__).exception("Result of start %s is lost", job.pk)
+
+
+def recover_boots(now):
+    """No worker runs a start: a running one lost its worker and its folder."""
+    with exclusive("boot") as idle:
+        if not idle:
+            return
+        reap(Q(operation__in=BOOTS, status="running"), now)
+        for path in directory().glob("*.boot"):
+            remove_tree(path)
+    dispatch_boot()
 
 
 def recover_checks(now):
@@ -223,9 +291,30 @@ def scrub(point):
         vault.forget(point)
 
 
+def refuse(point, reason):
+    """A point that failed its check is not offered as verified any longer."""
+    from .runs import verify_failed
+
+    with transaction.atomic():
+        row = (
+            Image.objects.select_for_update()
+            .filter(pk=point.pk, status=ImageStatus.VERIFIED)
+            .first()
+        )
+        if row:
+            set_status(row, ImageStatus.FAILED, reason)
+            if row.agent_id:
+                transaction.on_commit(lambda: verify_failed(row.agent_id), robust=True)
+    raise browse.Invalid(f"{reason} The point is marked failed.")
+
+
 def check_parts(point):
     if not point.native:
-        browse.require(verify(point), "Legacy image checksum failed.")
+        if not verify(point):
+            # a missing file can be a missing mount: that ends only the job
+            with contextlib.suppress(DamagedFile), image_file(point):
+                pass
+            refuse(point, "Legacy image checksum failed.")
         return dict(status="verified", blocks=1)
     complete = True
     count = 0
@@ -238,12 +327,19 @@ def check_parts(point):
             # Envelope fields, block length and key/domain references have
             # been validated. Claim no authenticity without verifying the tag.
             complete = False
+        except (blocks.CorruptBlock, FileNotFoundError):
+            # also fails the other points that use the block, and sends the notice
+            integrity._damaged(part.block)
+            raise browse.Invalid(
+                "A block of this point is damaged or missing. The point is marked failed."
+            ) from None
         count += 1
-    browse.require(
-        count and (point.sealed_parts is None or point.sealed_parts == count)
-    )
+    if not count or point.sealed_parts not in (None, count):
+        refuse(point, "Blocks of this point are missing.")
     if complete:
-        browse.require(blocks.verify_point(point)[0], "Point seal did not match.")
+        verified, reason = blocks.verify_point(point)
+        if not verified:
+            refuse(point, reason or "Point seal did not match.")
     return dict(status="verified" if complete else "structure_only", blocks=count)
 
 
@@ -275,13 +371,17 @@ def files(src, options, dest):
         return dict(status="ready", name=name, size=write(chunks, dest))
 
 
+def unfinished(pk):
+    return RecoveryJob.objects.filter(
+        pk=pk,
+        expires_at__gt=timezone.now(),
+        operation__in=[*CHECKS, *BOOTS, *BUILDS],
+    )
+
+
 @shared_task(soft_time_limit=86400, time_limit=86500)
 def run_recovery(job_id):
-    jobs = RecoveryJob.objects.filter(
-        pk=job_id,
-        expires_at__gt=timezone.now(),
-        operation__in=[*CHECKS, *BUILDS],
-    )
+    jobs = unfinished(job_id)
     operation = jobs.values_list("operation", flat=True).first()
     if operation in BUILDS:
         with exclusive() as held:
@@ -291,6 +391,18 @@ def run_recovery(job_id):
         # of a build dispatches it.
         if held:
             dispatch()
+    elif operation in BOOTS:
+        with exclusive("boot") as held:
+            if held:
+                run(unfinished(next_boot()))
+            elif RecoveryJob.objects.filter(
+                operation__in=BOOTS, status="running", options__has_key="scheduled"
+            ).exists():
+                jobs.filter(status="queued").exclude(
+                    options__has_key="scheduled"
+                ).update(result={"detail": WAITS})
+        if held:
+            dispatch_boot()
     elif operation:
         with exclusive("checks", shared=True):
             run(jobs)
@@ -301,10 +413,11 @@ def run(jobs):
     if job is None:
         return
     push = job.operation == "push"
+    boot = job.operation in BOOTS
     if push:
         claimed = jobs.filter(status="preparing", result={}).update(result=BUILDING)
     else:
-        claimed = jobs.filter(status="queued").update(status="running")
+        claimed = jobs.filter(status="queued").update(status="running", result={})
     if not claimed:
         return
     job = RecoveryJob.objects.select_related("image__agent", "image__storage_key").get(
@@ -313,29 +426,34 @@ def run(jobs):
     point = job.image
     result = dict(status="failed")
     pending = None
+    keep = timedelta(days=1)
     try:
-        browse.require(point.status == ImageStatus.VERIFIED)
+        keep = lifetime(job.operation)
+        browse.require(
+            point.status == ImageStatus.VERIFIED, "The point is no longer verified."
+        )
         if job.operation == "scrub":
             result = scrub(point)
+        elif boot:
+            with scratch(job) as folder:
+                timeout = job.options.get("timeout")
+                result = recovery_vm.verify_boot(point, folder, timeout)
         else:
             with browse.Source(point) as src:
-                if job.operation == "boot":
-                    result = recovery_vm.verify_boot(src, job.options["timeout"])
+                pending = artifact(job).with_suffix(".partial")
+                if job.operation == "export":
+                    result = recovery_vm.export(src, job.options["format"], pending)
                 else:
-                    pending = artifact(job).with_suffix(".partial")
-                    if job.operation == "export":
-                        result = recovery_vm.export(src, job.options["format"], pending)
-                    else:
-                        result = files(src, job.options, pending)
-                    if result["status"] == "ready":
-                        browse.unlocked(point)
-                        info = pending.lstat()
-                        browse.require(
-                            stat.S_ISREG(info.st_mode)
-                            and info.st_nlink == 1
-                            and stat.S_IMODE(info.st_mode) == 0o600
-                        )
-                        pending.replace(artifact(job))
+                    result = files(src, job.options, pending)
+                if result["status"] == "ready":
+                    browse.unlocked(point)
+                    info = pending.lstat()
+                    browse.require(
+                        stat.S_ISREG(info.st_mode)
+                        and info.st_nlink == 1
+                        and stat.S_IMODE(info.st_mode) == 0o600
+                    )
+                    pending.replace(artifact(job))
     except unlock.Locked:
         result = dict(status="locked", detail="Unlock the key and start a new job.")
     except FileNotFoundError:
@@ -357,6 +475,14 @@ def run(jobs):
     finally:
         if pending:
             pending.unlink(missing_ok=True)
+        shot = None
+        if boot:
+            if "result" not in result:
+                detail = result.get("detail") or recovery_vm.SERVER_ERROR
+                result = recovery_vm.outcome("inconclusive", "server_error", detail)
+            if job.options.get("scheduled"):
+                # jobs expire; the restore test keeps the picture
+                shot = result.pop("screenshot", None)
         status = result["status"]
         if push:
             # the agent takes a finished archive as before
@@ -367,8 +493,10 @@ def run(jobs):
             Q(status="preparing", result=BUILDING) if push else Q(status="running")
         )
         changed = jobs.filter(current, expires_at__gt=timezone.now()).update(
-            status=status, result=result
+            status=status, result=result, expires_at=timezone.now() + keep
         )
+        if boot:
+            boot_ended(job, result, shot)
         if not changed:
             result = dict(status="expired")
             if pending:
@@ -385,9 +513,17 @@ def reap(jobs, now):
     for job in RecoveryJob.objects.filter(jobs, expires_at__gt=now).select_related(
         "image__agent"
     ):
+        boot = job.operation in BOOTS
+        result = (
+            recovery_vm.outcome("inconclusive", "interrupted", DEAD)
+            if boot
+            else dict(status="failed", detail=DEAD)
+        )
         if RecoveryJob.objects.filter(jobs, pk=job.pk).update(
-            status="failed", result=dict(status="failed", detail=DEAD)
+            status="failed", result=result
         ):
+            if boot:
+                boot_ended(job, result)
             for path in (artifact(job), artifact(job).with_suffix(".partial")):
                 path.unlink(missing_ok=True)
             audit(
@@ -466,8 +602,17 @@ def purge_recovery():
             if stem not in existing:
                 for path in paths:
                     path.unlink(missing_ok=True)
+    recover_boots(now)
     recover_checks(now)
     requeue_pushes(now)
+    for job in RecoveryJob.objects.filter(
+        operation__in=BOOTS,
+        options__has_key="scheduled",
+        status="queued",
+        expires_at__lte=now,
+    ):
+        detail = "No recovery worker was free for this test."
+        boot_ended(job, recovery_vm.outcome("inconclusive", "interrupted", detail))
     RecoveryJob.objects.filter(expires_at__lte=now).exclude(status="expired").update(
         status="expired", ticket="", result={}
     )

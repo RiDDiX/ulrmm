@@ -34,7 +34,7 @@ from .recovery_vm import create_private
 logger = logging.getLogger(__name__)
 CAP = 5_000_000
 # smaller sources build in the request, larger ones in a worker
-INLINE = 2 << 30
+INLINE = 256 << 20
 SUFFIXES = (".index", ".ipart", ".idb", ".ilock")
 LABEL = b"ulrmm.imaging.file-index/"
 QUEUED = "imaging:file-index:"
@@ -42,6 +42,7 @@ REFUSED = "imaging:file-index-refused:"
 CHUNK_RECORDS = 8192
 CHUNK_BYTES = 1 << 20
 FRAME_MAX = 32 << 20
+HEADER_MAX = 8 << 20
 IMPLICIT, DIRECTORY, FILE, LINK, HARD = range(5)
 EXCESSIVE = "Unsupported or excessive archive metadata."
 ATTRS = ("ULRMM.security", "ULRMM.attributes", "ULRMM.creation", "atime")
@@ -91,9 +92,25 @@ class Writer:
         self.number += 1
 
 
+class Member(tarfile.TarInfo):
+    """tarfile reads the header of a long name or of attributes whole, whatever
+    size it claims."""
+
+    def _proc_member(self, tar):
+        long = (
+            tarfile.GNUTYPE_LONGNAME,
+            tarfile.GNUTYPE_LONGLINK,
+            tarfile.XHDTYPE,
+            tarfile.XGLTYPE,
+            tarfile.SOLARIS_XHDTYPE,
+        )
+        require(self.type not in long or self.size <= HEADER_MAX, EXCESSIVE)
+        return super()._proc_member(tar)
+
+
 def members(src):
     src.seek(0)
-    with tarfile.open(fileobj=src, mode="r:") as tf:
+    with tarfile.open(fileobj=src, mode="r:", tarinfo=Member) as tf:
         for info in tf:
             tf.members.clear()
             name = info.name.rstrip("/")

@@ -1088,7 +1088,8 @@ def gpt_attrs(value):
     )
 
 
-def partition(device, layout):
+def partition_script(device, layout):
+    """The input for sfdisk that writes the recorded partition table."""
     disk = layout["disk"]
     separator = "p" if device[-1].isdigit() else ""
     dos = disk["pttype"] == "dos"
@@ -1111,6 +1112,10 @@ def partition(device, layout):
         line += f'type={part["type"]}, uuid={part["uuid"]}, name="{part["name"]}"'
         attrs = gpt_attrs(part["attrs"])
         script.append(line + (f', attrs="{attrs}"' if attrs else ""))
+    return "\n".join(script) + "\n"
+
+
+def partition(device, layout):
     run(
         "sfdisk",
         "--lock",
@@ -1118,20 +1123,22 @@ def partition(device, layout):
         "--wipe",
         "never",
         device,
-        stdin="\n".join(script) + "\n",
+        stdin=partition_script(device, layout),
     )
     run("blockdev", "--rereadpt", device)
     run("udevadm", "settle")
-    # by-partuuid may name the original disk, which carries the same ids
+    # by-partuuid may name the original disk, which carries the same ids; the
+    # PARTN column is missing before util-linux 2.39
     (target,) = json.loads(
-        run("lsblk", "--json", "--paths", "--output", "NAME,PARTN,PARTUUID", device)
+        run("lsblk", "--json", "--paths", "--output", "NAME,PARTUUID", device)
     )["blockdevices"]
+    separator = "p" if device[-1].isdigit() else ""
     nodes = {}
-    for part in disk["partitions"]:
+    for part in layout["disk"]["partitions"]:
         found = [
             child["name"]
             for child in target.get("children", [])
-            if str(child.get("partn")) == str(part["number"])
+            if child["name"] == f"{device}{separator}{part['number']}"
             and (child.get("partuuid") or "").lower() == part["uuid"]
         ]
         if len(found) != 1:
@@ -1140,17 +1147,22 @@ def partition(device, layout):
     return nodes
 
 
-def write_boot(device, layout, boot, nodes):
-    """Write the recorded boot area around the new partition table and read it back."""
+def boot_pieces(layout, head):
+    """The parts of the recorded disk head that belong around the new table."""
     sector = layout["disk"]["sector_size"]
-    head = boot["head"]
     # the new table stays: MBR entries from byte 440, and for GPT header and entries
     keep = 2 * sector + 16384 if layout["disk"]["pttype"] == "gpt" else 512
+    pieces = [(0, head[:440]), (keep, head[keep:])]
+    if layout["boot"]["pmbr_active"]:
+        pieces.append((446, b"\x80"))
+    return pieces
+
+
+def write_boot(device, layout, boot, nodes):
+    """Write the recorded boot area around the new partition table and read it back."""
     writes = {nodes[number]: [(0, data)] for number, data in boot["raw"].items()}
     # the whole disk last: closing it makes udev re-read the table and drop the nodes
-    writes[device] = [(0, head[:440]), (keep, head[keep:])]
-    if layout["boot"]["pmbr_active"]:
-        writes[device].append((446, b"\x80"))
+    writes[device] = boot_pieces(layout, boot["head"])
     for path, pieces in writes.items():
         fd = os.open(path, os.O_RDWR | os.O_EXCL | os.O_CLOEXEC)
         try:
@@ -1299,7 +1311,9 @@ def open_below(root, relative, flags, makedirs=False):
             )
             os.close(fd)
             fd = child
-        opened = os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
+        # a pipe must not wait for its other end; regular files ignore the flag
+        flags |= os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        opened = os.open(name, flags, 0o600, dir_fd=fd)
         if not stat.S_ISREG(os.fstat(opened).st_mode):
             os.close(opened)
             raise RecoveryError(
@@ -1310,6 +1324,10 @@ def open_below(root, relative, flags, makedirs=False):
         if exc.errno in (errno.ELOOP, errno.ENOTDIR):
             raise RecoveryError(
                 f"{relative} on the restored disk passes through a symbolic link"
+            ) from exc
+        if exc.errno == errno.ENXIO:
+            raise RecoveryError(
+                f"{relative} on the restored disk is not a regular file"
             ) from exc
         raise
     finally:
@@ -1362,7 +1380,7 @@ def fallback_loader(esp, layout):
     # shortcut: x64 names only, the helper runs on x86_64; add aa64 with arm64 media
     with contextlib.suppress(FileNotFoundError):
         os.close(open_below(esp, "EFI/BOOT/BOOTX64.EFI", os.O_RDONLY))
-        return
+        return True
     entry = efi_entry(layout)
     if entry:
         loaders = [entry["loader"].replace("\\", "/").strip("/")]
@@ -1377,12 +1395,14 @@ def fallback_loader(esp, layout):
         copy_loader(esp, source, "BOOTX64.EFI")
         folder, _, name = loader.rpartition("/")
         if name.lower().startswith("shim"):
-            for extra in ("grubx64.efi", "mmx64.efi"):
+            # the shim of openSUSE loads grub.efi
+            for extra in ("grubx64.efi", "mmx64.efi", "grub.efi", "MokManager.efi"):
                 with contextlib.suppress(FileNotFoundError):
                     path = posixpath.join(folder, extra)
                     copy_loader(esp, open_below(esp, path, os.O_RDONLY), extra)
-        return
+        return True
     print("No boot loader found to copy to EFI/BOOT/BOOTX64.EFI.")
+    return False
 
 
 def finish_files(layout, restored):
@@ -1425,8 +1445,7 @@ def finish_files(layout, restored):
                 fstab.seek(0)
                 fstab.write(changed)
                 fstab.truncate()
-    if layout["format"] == 1:
-        fallback_loader(roots["esp"], layout)
+    return layout["format"] != 1 or fallback_loader(roots["esp"], layout)
 
 
 def restore_files(transfer, manifest, args, host, verify, confirm):
@@ -1524,7 +1543,7 @@ def restore_files(transfer, manifest, args, host, verify, confirm):
         reader.drain()
         if reader.digest.hexdigest() != manifest["raw_sha256"]:
             raise ImageIntegrityError("Block-list SHA-256 does not match the approval")
-        finish_files(layout, restored)
+        bootable = finish_files(layout, restored)
         os.sync()
         while mounted:
             run("umount", mounted[-1])
@@ -1570,6 +1589,11 @@ def restore_files(transfer, manifest, args, host, verify, confirm):
     if not uefi:
         print(
             "The disk boots through its own boot loader; no firmware entry is needed."
+        )
+    elif not bootable:
+        print(
+            "The files were restored, but the disk has no boot loader. "
+            "Install one from the rescue system before you start it."
         )
     elif not entry:
         print(

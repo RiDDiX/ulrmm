@@ -10,7 +10,7 @@ import secrets
 import tarfile
 import zipfile
 from datetime import timedelta
-from functools import wraps
+from functools import partial, wraps
 
 from django.conf import settings
 from django.core.cache import cache
@@ -49,6 +49,7 @@ SESSION = timedelta(hours=24)
 SESSION_CAP = timedelta(days=7)
 LINK_TTL = 10 * 60
 FILES = ("export", "files")
+MOVED = "The source or target device moved to another client or was removed. Start a new job."
 
 
 def protected(fn):
@@ -155,6 +156,7 @@ def job_info(job):
         action=job.operation,
         status=job.status,
         result=job.result,
+        scheduled=bool(job.options.get("scheduled")),
         created_at=job.created_at,
         expires_at=job.expires_at,
     )
@@ -165,10 +167,14 @@ def job_info(job):
 def point_action(request, image_id, action):
     if denied := authorize(request):
         return denied
+    statuses = [ImageStatus.VERIFIED]
+    if action in ("jobs", "delete_export", "revoke"):
+        # a scrub fails a damaged point; its result and its exports stay in reach
+        statuses.append(ImageStatus.FAILED)
     point = get_object_or_404(
         Image.objects.select_related("agent", "storage_key"),
         pk=image_id,
-        status=ImageStatus.VERIFIED,
+        status__in=statuses,
     )
     actor = request.user.username
     data = request.data
@@ -278,7 +284,14 @@ def point_action(request, image_id, action):
         require(fmt in ("raw", "qcow2", "vhdx", "vmdk"))
         options["format"] = fmt
     elif action == "boot":
-        options["timeout"] = number(data, "timeout", 90, 10, 180)
+        # without one the limits of recovery_vm apply
+        if "timeout" in data:
+            options["timeout"] = number(data, "timeout", 90, 10, 180)
+        elif point.storage_key_id and point.storage_key.mode == "zk":
+            # those limits outlast an unlocked key, which ends the job. Windows
+            # needs the time; the user can extend the unlock
+            if (point.native or {}).get("method") != browse.WINDOWS_VSS_METHOD:
+                options["timeout"] = 180
     elif action == "download":
         # A worker checks the paths and writes the file; artifact/ serves it.
         action = "files"
@@ -304,15 +317,24 @@ def point_action(request, image_id, action):
             partition=index, paths=selection(data), directory=folder, conflict=conflict
         )
         status = "preparing"
-    job = RecoveryJob.objects.create(
-        image=point,
-        operation=action,
-        actor=actor,
-        target=target,
-        options=options,
-        status=status,
-        expires_at=timezone.now() + recovery_jobs.lifetime(action),
-    )
+    # refuses an invalid setting before the work
+    recovery_jobs.lifetime(action)
+    with transaction.atomic():
+        # a delete that holds the row does not see the new job
+        get_object_or_404(
+            Image.objects.select_for_update(),
+            pk=point.pk,
+            status=ImageStatus.VERIFIED,
+        )
+        job = RecoveryJob.objects.create(
+            image=point,
+            operation=action,
+            actor=actor,
+            target=target,
+            options=options,
+            status=status,
+            expires_at=timezone.now() + recovery_jobs.WORKING,
+        )
     record(
         point,
         actor,
@@ -396,6 +418,11 @@ def drivers(request):
     return Response(dict(id=row.pk, sha256=row.digest), status=201)
 
 
+def same_client(job, agent):
+    source = job.image.agent
+    return source is not None and agent.site.client_id == source.site.client_id
+
+
 class AgentRestore(_ImagingView):
     @protected
     def get(self, request, agentid):
@@ -408,10 +435,7 @@ class AgentRestore(_ImagingView):
         )
         if key := request.query_params.get("job"):
             job = get_object_or_404(jobs, pk=ident(key), status="running")
-            require(
-                job.image.agent_id
-                and agent.site.client_id == job.image.agent.site.client_id
-            )
+            require(same_client(job, agent))
             browse.unlocked(job.image)
             # fetched, so it is not offered again
             if job.result.pop("claimed", None):
@@ -425,10 +449,18 @@ class AgentRestore(_ImagingView):
             locked = False
             for job in (
                 jobs.select_for_update(of=("self",), skip_locked=True)
-                .select_related("image__storage_key")
+                .select_related("image__storage_key", "image__agent__site")
                 .filter(status="queued")
                 .order_by("created_at")[:50]
             ):
+                if not same_client(job, agent):
+                    job.status, job.result = "failed", dict(detail=MOVED)
+                    job.save(update_fields=["status", "result"])
+                    transaction.on_commit(
+                        partial(recovery_jobs.artifact(job).unlink, missing_ok=True)
+                    )
+                    record(job.image, job.actor, f"push job {job.pk} failed: {MOVED}")
+                    continue
                 try:
                     browse.unlocked(job.image)
                 except unlock.Locked:
@@ -436,31 +468,30 @@ class AgentRestore(_ImagingView):
                     continue
                 break
             else:
-                if locked:
-                    raise unlock.Locked
-                return Response(status=204)
-            require(
-                job.image.agent_id
-                and agent.site.client_id == job.image.agent.site.client_id
-            )
-            response = sealed_or_none(
-                agent,
-                request,
-                dict(
-                    id=str(job.pk),
-                    directory=job.options["directory"],
-                    conflict=job.options["conflict"],
-                ),
-            )
-            if response is None:
-                raise PermissionDenied(
-                    "Recovery requires a registered agent and sealed command."
+                job = None
+            if job:
+                response = sealed_or_none(
+                    agent,
+                    request,
+                    dict(
+                        id=str(job.pk),
+                        directory=job.options["directory"],
+                        conflict=job.options["conflict"],
+                    ),
                 )
-            job.status = "running"
-            job.result = {**job.result, "claimed": timezone.now().timestamp()}
-            job.save(update_fields=["status", "result"])
-            record(job.image, job.actor, f"claimed by {agent.pk} job {job.pk}")
-            return response
+                if response is None:
+                    raise PermissionDenied(
+                        "Recovery requires a registered agent and sealed command."
+                    )
+                job.status = "running"
+                job.result = {**job.result, "claimed": timezone.now().timestamp()}
+                job.save(update_fields=["status", "result"])
+                record(job.image, job.actor, f"claimed by {agent.pk} job {job.pk}")
+                return response
+        # after the commit, which keeps the jobs failed above
+        if locked:
+            raise unlock.Locked
+        return Response(status=204)
 
     @protected
     def post(self, request, agentid):
@@ -487,6 +518,12 @@ def report(data):
     )
     result = {k: number(data, k, 0, 0, 2**63 - 1) for k in fields}
     require(result["blocks_matched_skipped"] <= result["blocks_compared"])
+    if skipped := number(data, "attributes_skipped", 0, 0, 2**63 - 1):
+        result["attributes_skipped"] = skipped
+    error = data.get("error")
+    if isinstance(error, str) and data.get("ok") is not True:
+        if clean := "".join(c if c.isprintable() else " " for c in error[:500]).strip():
+            result["detail"] = clean
     return ("restored" if data.get("ok") is True else "failed"), result
 
 
@@ -647,6 +684,12 @@ def session(profile, request, finished=False):
 
 @transaction.atomic
 def redeem(profile, request):
+    # the point first, in the order of a delete, which does not see the new job
+    get_object_or_404(
+        Image.objects.select_for_update(),
+        pk=profile.image_id,
+        status=ImageStatus.VERIFIED,
+    )
     locked = RecoveryProfile.objects.select_for_update().get(pk=profile.pk)
     if (
         locked.revoked

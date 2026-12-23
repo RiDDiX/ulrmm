@@ -18,11 +18,13 @@ import tarfile
 import uuid
 import zipfile
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.utils import timezone
 from model_bakery import baker
@@ -33,9 +35,9 @@ from deploy import signing
 from deploy.tests.test_envelope import FakeAgent
 from logs.models import AuditLog
 from . import blocks, browse, file_index, recovery, recovery_jobs, recovery_vm
-from . import unlock, vault
+from . import restore_tests, unlock, vault
 from .models import Image, ImageBlock, ImagePart, RecoveryJob, RecoveryProfile
-from .storage import image_file
+from .storage import StoreUnavailable, image_file
 
 
 @pytest.fixture
@@ -302,25 +304,38 @@ def test_driver_and_winpe(admin, tmp_path):
         assert b"/CheckIntegrity" in z.read("build.cmd")
 
 
-def test_sandbox_contract(admin, monkeypatch):
-    p, _ = stored_point(io.BytesIO(bytes(4096)))
-    monkeypatch.setattr(recovery_vm.shutil, "which", lambda s: None)
-    with browse.Source(p) as src:
-        assert recovery_vm.verify_boot(src)["status"] == "unavailable_host_capability"
-    monkeypatch.setattr(recovery_vm.shutil, "which", lambda s: s)
-    monkeypatch.setattr(recovery_vm, "firmware_path", lambda: "OVMF.fd")
-    args = recovery_vm.boot_args("nbd+unix:///", 4096, "uefi", 60)
-    assert args[args.index("-nic") + 1] == "none"
-    assert "snapshot=on" in " ".join(args) and "readonly=on,file=OVMF.fd" in " ".join(
-        args
+def disk(**kwargs):
+    fields = dict(uri="nbd+unix:///", sector=512, login=False, sure=True)
+    return recovery_vm.Disk(**fields | kwargs)
+
+
+@pytest.mark.parametrize("controller", recovery_vm.CONTROLLERS)
+def test_sandbox_contract(monkeypatch, tmp_path, settings, controller):
+    code, store = tmp_path / "OVMF_CODE.fd", tmp_path / "OVMF_VARS.fd"
+    code.touch()
+    settings.RECOVERY_OVMF = str(code)
+    args = recovery_vm.boot_args(disk(), "uefi", controller, 60)
+    text = " ".join(args)
+    assert args[args.index("-nic") + 1] == "none" and "netdev" not in text
+    assert "snapshot=on" in text and f"readonly=on,file={code}" in text
+    assert "-S" in args and "vars.fd" not in text
+    assert args.index("--no-new-privs") < args.index("prlimit")
+    assert "--cpu=180" in args and "--core=0" in args and "spawn=deny" in text
+    assert f"--as={6 << 30}" in args and f"--fsize={8 << 30}" in args
+    assert {"virtio": "virtio-blk-pci", "ahci": "ide-hd", "nvme": "nvme,"}[
+        controller
+    ] in text
+    store.touch()
+    text = " ".join(recovery_vm.boot_args(disk(sector=4096), "uefi", controller, 60))
+    assert "unit=1,file=vars.fd" in text
+    assert controller == "ahci" or "logical_block_size=4096" in text
+    assert "pflash" not in " ".join(
+        recovery_vm.boot_args(disk(), "bios", controller, 60)
     )
-    assert "-S" in args
-    assert "--cpu=60" in args and "--no-new-privs" in args
 
 
-@pytest.mark.parametrize("compression", ["none", "gzip"])
-def test_original_upload(admin, compression):
-    raw = pax().getvalue()
+def legacy_point(raw, compression="none"):
+    """A point from before block storage: one file in its folder."""
     stored = gzip.compress(raw) if compression == "gzip" else raw
     p = Image.objects.create(
         destination=uuid.uuid4().hex,
@@ -335,12 +350,75 @@ def test_original_upload(admin, compression):
     )
     with image_file(p, write=True, incoming=len(stored)) as f:
         f.write(stored)
+    return p
+
+
+@pytest.mark.parametrize("compression", ["none", "gzip"])
+def test_original_upload(admin, compression):
+    p = legacy_point(pax().getvalue(), compression)
     assert recovery_jobs.scrub(p)["status"] == "verified"
     assert post(admin, p, "list", search="test.bin").data["entries"][0]["size"] == 4
     assert fetched(admin, p, paths=["folder/test.bin"])[1] == b"data"
 
 
-def test_nbd_read_only():
+def test_converted_export_reports_a_locked_key(admin, monkeypatch):
+    point, _ = stored_point(io.BytesIO(bytes(4096)), "zk")
+
+    def convert(command, **kwargs):
+        unlock.access(point.storage_key_id, revoke=True)
+        address = next(a for a in command if "socket=" in a).split("socket=")[1]
+        with socket.socket(socket.AF_UNIX) as sock, sock.makefile("rb") as wire:
+            sock.settimeout(10)
+            sock.connect(address)
+            sock.sendall(struct.pack("!I8sII", 3, b"IHAVEOPT", 1, 0))
+            sock.sendall(struct.pack("!IHHQQI", 0x25609513, 0, 0, 1, 0, 64))
+            assert struct.unpack("!IIQ", wire.read(44)[28:])[1] == 5
+        raise subprocess.CalledProcessError(1, "qemu-img")
+
+    monkeypatch.setattr(recovery_vm.shutil, "which", lambda name: name)
+    monkeypatch.setattr(recovery_vm.subprocess, "run", convert)
+    try:
+        job = export_job(admin, point, "qcow2")
+        assert job.status == "locked" and "Unlock" in job.result["detail"]
+    finally:
+        unlock.access(point.storage_key_id, revoke=True)
+
+
+def test_appliance_lists_only_files_and_folders():
+    modes = {
+        "a": stat.S_IFREG,
+        "dir": stat.S_IFDIR,
+        "fifo": stat.S_IFIFO,
+        "link": stat.S_IFLNK,
+        "null": stat.S_IFCHR,
+        "sock": stat.S_IFSOCK,
+    }
+    keys = ("st_size", "st_mtime_sec", "st_uid", "st_gid")
+    fs = browse.Appliance(
+        SimpleNamespace(
+            ls=lambda path: list(modes),
+            is_symlink=lambda path: path == "/link",
+            lstatns=lambda path: {
+                **dict.fromkeys(keys, 1),
+                "st_mode": modes[path[1:]] | 0o640,
+            },
+        )
+    )
+    found = list(fs.list(browse.Entry("", stat.S_IFDIR)))
+    assert [(e.path, e.directory) for e in found] == [("a", False), ("dir", True)]
+    with pytest.raises(browse.Invalid):
+        fs.lookup("sock")
+
+
+def test_nbd_read_only(monkeypatch):
+    connections = []
+
+    class Kept(recovery_vm.NBD):
+        def setup(self):
+            super().setup()
+            connections.append(self.connection)
+
+    monkeypatch.setattr(recovery_vm, "NBD", Kept)
     data = secrets.token_bytes(4096)
     src = SimpleNamespace(size=len(data), at=lambda off, n: data[off : off + n])
     with recovery_vm.serve(src) as address, socket.socket(socket.AF_UNIX) as sock:
@@ -358,6 +436,8 @@ def test_nbd_read_only():
                     assert errno
                 else:
                     assert not errno and wire.read(64) == data[128:192]
+                    # a guest may read nothing for many minutes
+                    assert connections[0].gettimeout() is None
 
 
 def test_export_job_scrub_and_purge(admin):
@@ -383,8 +463,62 @@ def test_export_job_scrub_and_purge(admin):
         last = f.read(1)
         f.seek(-1, 2)
         f.write(bytes([last[0] ^ 1]))
-    with pytest.raises(blocks.CorruptBlock):
+    with pytest.raises(browse.Invalid):
         recovery_jobs.scrub(point)
+
+
+def scrub_job(admin, point):
+    pk = post(admin, point, "scrub").data["id"]
+    recovery_jobs.run_recovery.run(str(pk))
+    point.refresh_from_db()
+    return RecoveryJob.objects.get(pk=pk)
+
+
+def test_scrub_retires_what_it_finds_damaged(
+    admin, monkeypatch, django_capture_on_commit_callbacks
+):
+    from . import tasks
+
+    sent = []
+    monkeypatch.setattr(tasks, "_notice", lambda key, *a: sent.append(key))
+    point, _ = stored_point(io.BytesIO(secrets.token_bytes(4096)))
+    block = point.parts.get().block
+    with image_file(block, write=True) as f:
+        f.write(b"damaged")
+    with django_capture_on_commit_callbacks(execute=True):
+        job = scrub_job(admin, point)
+    point.refresh_from_db()
+    assert job.status == "failed" and "damaged" in job.result["detail"]
+    assert point.status == "failed"
+    block.refresh_from_db()
+    assert block.namespace == f"corrupt/{block.pk}"
+    assert sent == [f"backup:scrub:{block.pk}"]
+    # every block reads back, the point as a whole does not
+    point, _ = stored_point(io.BytesIO(secrets.token_bytes(4096)))
+    export = export_job(admin, point)
+    Image.objects.filter(pk=point.pk).update(raw_sha256="0" * 64, sha256="0" * 64)
+    job = scrub_job(admin, point)
+    assert (job.status, point.status) == ("failed", "failed")
+    assert job.result["detail"].startswith(point.reason)
+    # the open window still gets the result and can remove an export
+    assert post(admin, point, "jobs").data["jobs"][0]["result"] == job.result
+    assert post(admin, point, "delete_export", job=str(export.pk)).status_code == 204
+    assert not recovery_jobs.artifact(export).exists()
+    assert post(admin, point, "scrub").status_code == 404
+
+
+def test_scrub_keeps_an_image_whose_folder_is_away(admin, tmp_path):
+    point = legacy_point(b"legacy" * 100)
+    folder = Path(settings.ULRMM_IMAGING_ROOT) / point.destination
+    away = folder.with_name("away")
+    folder.rename(away)
+    job = scrub_job(admin, point)
+    away.rename(folder)
+    assert (job.status, point.status) == ("unavailable_host_capability", "verified")
+    with image_file(point, write=True) as f:
+        f.write(b"damaged")
+    job = scrub_job(admin, point)
+    assert (job.status, point.status) == ("failed", "failed")
 
 
 def test_zk_release_on_stream_lock(admin):
@@ -442,7 +576,8 @@ def test_export_lifetime_and_download_revocation(admin, settings, manual):
     settings.RECOVERY_EXPORT_TTL_SECONDS = 180
     point, _ = stored_point(io.BytesIO(bytes(2 << 20)))
     job = export_job(admin, point)
-    assert 179 <= (job.expires_at - job.created_at).total_seconds() <= 180
+    # counts from the end of the build
+    assert 180 <= (job.expires_at - job.created_at).total_seconds() < 240
     path = recovery_jobs.artifact(job)
     assert path.stat().st_mode & 0o777 == 0o600
     response = post(admin, point, "artifact", job=job.pk)
@@ -471,6 +606,29 @@ def test_export_lifetime_and_download_revocation(admin, settings, manual):
         == 1
     )
     assert recovery_jobs.scrub(point)["status"] == "verified"
+
+
+def test_slow_export_keeps_its_whole_lifetime(admin, settings):
+    settings.RECOVERY_EXPORT_TTL_SECONDS = 180
+    point, _ = stored_point(io.BytesIO(bytes(4096)))
+    pk = post(admin, point, "export", format="raw").data["id"]
+    job = RecoveryJob.objects.get(pk=pk)
+    # five hours behind another build
+    job.expires_at -= timedelta(hours=5)
+    job.save()
+    recovery_jobs.run_recovery.run(str(pk))
+    job.refresh_from_db()
+    assert job.status == "ready" and recovery_jobs.artifact(job).exists()
+    assert 170 <= (job.expires_at - timezone.now()).total_seconds() <= 180
+    # a lost job still ends
+    lost = post(admin, point, "export", format="raw").data["id"]
+    lost = RecoveryJob.objects.get(pk=lost)
+    assert lost.expires_at - lost.created_at <= recovery_jobs.WORKING
+    lost.expires_at -= recovery_jobs.WORKING
+    lost.save()
+    recovery_jobs.purge_recovery()
+    lost.refresh_from_db()
+    assert lost.status == "expired"
 
 
 @pytest.mark.parametrize("fmt", ["qcow2", "vmdk", "vhdx"])
@@ -523,16 +681,561 @@ def test_reap_orphans_preserves_live_files(admin):
     assert job.status == "failed" and "worker stopped" in job.result["detail"]
 
 
-def test_last_serial_line_after_exit(tmp_path):
-    proc = SimpleNamespace(poll=lambda: 0)
-    point = SimpleNamespace(storage_key_id=None)
+class Clock:
+    """Stands in for the time module of recovery_vm."""
+
+    def __init__(self):
+        self.now = 0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class Guest:
+    """A process and its QMP. `reads` gives the read operations at a time."""
+
+    def __init__(self, clock, reads=lambda now: 0, resets=lambda now: 0, code=None):
+        self.clock, self.reads, self.reset_count, self.code = clock, reads, resets, code
+        self.resets = 0
+        self.off = self.panic = None
+
+    def poll(self):
+        return self.code
+
+    def wait(self, timeout):
+        if self.code is None:
+            raise subprocess.TimeoutExpired("qemu", timeout)
+
+    def __call__(self, command):
+        assert command == "query-blockstats"
+        self.resets = self.reset_count(self.clock.now)
+        reads = self.reads(self.clock.now)
+        return [
+            {"device": "pflash0", "stats": {"rd_operations": self.clock.now * 100}},
+            {"device": "point", "stats": {"rd_operations": reads}},
+        ]
+
+
+@pytest.fixture
+def waited(monkeypatch, tmp_path, settings):
+    settings.ULRMM_IMAGING_RESERVE_BYTES = 0
+    clock = Clock()
+    monkeypatch.setattr(recovery_vm, "time", clock)
     log = tmp_path / "boot.log"
-    log.write_bytes(b"secret\nULRMM_BOOT_OKAY\r\n")
-    assert recovery_vm.wait_boot(tmp_path, proc, point, 10)["status"] == "boot_failed"
-    log.write_bytes(b"secret\nULRMM_BOOT_OK\r\n")
-    assert recovery_vm.wait_boot(tmp_path, proc, point, 10) == dict(
-        status="boot_verified", log="ULRMM_BOOT_OK"
+
+    def wait(serial=b"", limits=(300, 1200), kind=None, **guest):
+        clock.now = 0
+        log.write_bytes(serial)
+        guest = Guest(clock, **guest)
+        point = SimpleNamespace(storage_key_id=None)
+        reason = recovery_vm.wait_boot(
+            tmp_path, guest, guest, point, kind or disk(), limits
+        )
+        return reason, clock.now
+
+    return wait
+
+
+def test_signs_of_a_start(waited):
+    marker = b"secret\r\r\nULRMM_BOOT_OK\r\r\n"
+    assert waited(marker)[0] == "started"
+    # the guest printed it and switched itself off between two looks
+    assert waited(marker, code=0)[0] == "started"
+    assert waited(b"x\nULRMM_BOOT_OKAY\r\n", code=0)[0] == "stopped"
+    login = b"\r\nDebian 12 host ttyS0\r\n\r\nhost login: "
+    assert waited(login, code=0)[0] == "stopped"
+    assert waited(login, kind=disk(login=True))[0] == "started"
+
+
+def test_ends_of_a_start(waited):
+    # a prompt or a panic reads nothing more
+    assert waited(reads=lambda now: min(now, 100) * 50) == ("no_signal", 400)
+    # a few reads of a watchdog or a log do not count as a start
+    assert waited(reads=lambda now: now // 60) == ("no_signal", 300)
+    assert waited(reads=lambda now: now * 50) == ("too_slow", 1200)
+    assert waited(reads=lambda now: now * 50, limits=(300, 90)) == ("too_slow", 90)
+    assert waited(resets=lambda now: now // 100) == ("restarts", 300)
+    assert waited(resets=lambda now: min(2, now // 10)) == ("no_signal", 300)
+    # QEMU itself failed: that says nothing about the point
+    with pytest.raises(ValueError, match="QEMU ended with -9"):
+        waited(code=-9)
+
+
+def test_wait_ends_on_what_the_server_lost(waited, settings):
+    for error in (unlock.Locked(), blocks.CorruptBlock()):
+        with pytest.raises(type(error)):
+            waited(kind=disk(failures=[error]))
+    settings.ULRMM_IMAGING_RESERVE_BYTES = 1 << 62
+    with pytest.raises(recovery_vm.NotPossible) as refused:
+        waited()
+    assert refused.value.reason == "no_space" and "GiB" in refused.value.detail
+
+
+def test_free_inodes(monkeypatch, tmp_path, settings):
+    settings.ULRMM_IMAGING_RESERVE_BYTES = 0
+    info = SimpleNamespace(f_bavail=1 << 30, f_frsize=4096, f_files=1000, f_favail=50)
+    monkeypatch.setattr(recovery_vm.os, "statvfs", lambda path: info)
+    recovery_vm.check_space(tmp_path)
+    info.f_favail = 49
+    with pytest.raises(recovery_vm.NotPossible) as refused:
+        recovery_vm.check_space(tmp_path)
+    assert refused.value.reason == "no_space" and "inodes" in refused.value.detail
+    # btrfs has no table of inodes
+    info.f_files = info.f_favail = 0
+    recovery_vm.check_space(tmp_path)
+
+
+@pytest.fixture
+def started(monkeypatch, tmp_path):
+    """The outcome of a start whose attempts end with the given reasons."""
+
+    def start(*reasons, **kind):
+        seen, rest = [], list(reasons)
+
+        def attempt(point, folder, kind, timeout, facts):
+            assert not list(folder.iterdir())
+            (folder / "vm").touch()
+            seen.append(facts["controller"])
+            return rest.pop(0), "shot"
+
+        monkeypatch.setattr(recovery_vm, "attempt", attempt)
+        result = recovery_vm._start(None, tmp_path, disk(**kind), None, {})
+        assert not list(tmp_path.iterdir()) and not rest and result[-1] == "shot"
+        return *result[:2], seen
+
+    return start
+
+
+def test_controllers_in_turn(started):
+    every = ["virtio", "ahci", "nvme"]
+    assert started("started") == ("passed", "started", every[:1])
+    assert started("no_signal", "started") == ("passed", "started", every[:2])
+    assert started("no_signal", "restarts", "stopped") == ("failed", "stopped", every)
+    assert started("too_slow") == ("inconclusive", "too_slow", every[:1])
+    assert started("no_signal", "no_signal", sector=4096) == (
+        "failed",
+        "no_signal",
+        ["virtio", "nvme"],
     )
+    ends = ["no_signal"] * 3
+    assert started(*ends, sure=False)[:2] == ("inconclusive", "no_signal")
+
+
+def test_controllers_and_stop_codes_of_windows(started):
+    def windows(*reasons):
+        return started(*reasons, windows=object(), sure=False)
+
+    every = ["virtio", "ahci", "nvme"]
+    lacks = "storage_driver"
+    assert windows(lacks, "started") == ("passed", "started", every[:2])
+    assert windows(lacks, lacks, lacks) == ("inconclusive", lacks, every)
+    # the controller that found the disk has the say
+    assert windows(lacks, "stop_code") == ("failed", "stop_code", every[:2])
+    assert windows(lacks, "no_signal", lacks) == ("inconclusive", "no_signal", every)
+    assert windows("recovery") == ("failed", "recovery", every[:1])
+    assert windows("ram_disk") == ("inconclusive", "ram_disk", every[:1])
+    for reason in ("restarts", "stopped"):
+        assert windows(*[reason] * 3)[:2] == ("inconclusive", reason)
+    assert windows("too_slow")[:2] == ("inconclusive", "too_slow")
+    # the database holds 255 characters
+    texts = [*recovery_vm.WINDOWS_ENDS.values(), recovery_vm.NO_KVM]
+    assert max(map(len, texts)) <= 255
+
+
+def test_stop_code_in_the_detail(monkeypatch, tmp_path):
+    def attempt(point, folder, disk, timeout, facts):
+        disk.stop = 0xC000021A if facts["controller"] == "ahci" else 0x7B
+        return "stop_code" if disk.stop != 0x7B else "storage_driver", None
+
+    monkeypatch.setattr(recovery_vm, "attempt", attempt)
+    facts = {}
+    result = recovery_vm._start(None, tmp_path, disk(windows=object()), None, facts)
+    assert result[2] == "Windows stopped with code 0xC000021A."
+    assert facts["controller"] == "ahci"
+
+
+def raw_disk(first=b"", size=1 << 20):
+    """A disk with an MBR and one partition at 64 KiB."""
+    head = bytearray(1 << 16)
+    head[510:512] = b"\x55\xaa"
+    head[446:462] = struct.pack("<8xII", 128, (size >> 9) - 128)
+    head[450] = 0x83
+    return bytes(head) + first + bytes(size - (1 << 16) - len(first))
+
+
+@pytest.mark.parametrize(
+    "native,agent,expected",
+    [
+        (dict(method="linux-files-v1", boot_mode="uefi"), "amd64", ("rebuild", "uefi")),
+        (dict(method="linux-files-v1", boot_mode="bios"), "386", ("rebuild", "bios")),
+        (dict(method="linux-files-v1", boot_mode="bios"), None, ("rebuild", "bios")),
+        (dict(method="linux-files-v1", boot_mode="uefi"), "386", "architecture"),
+        (dict(method="linux-files-v1", boot_mode="uefi"), "arm64", "architecture"),
+        (dict(method="linux-files-v1", boot_mode="firmware"), "amd64", "architecture"),
+        (dict(method="windows-vss-volumes-v1"), "amd64", "no_kvm"),
+        (dict(method="windows-vss-volumes-v1"), "arm64", "architecture"),
+        (dict(method="windows-wbadmin-tar-v1"), "amd64", "method"),
+        (dict(method="macos-timemachine-disk-v1"), "arm64", "method"),
+    ],
+)
+def test_plan_per_method(native, agent, expected, monkeypatch):
+    monkeypatch.setattr(recovery_vm, "kvm", lambda: False)
+    point = SimpleNamespace(native=native, agent=None)
+    if agent:
+        point.agent = SimpleNamespace(goarch=agent)
+    if isinstance(expected, tuple):
+        assert recovery_vm.plan(point) == expected
+        return
+    with pytest.raises(recovery_vm.NotPossible) as refused:
+        recovery_vm.plan(point)
+    assert refused.value.reason == expected and refused.value.detail
+
+
+def test_plan_of_raw_disks(admin):
+    def plan(raw):
+        point, _ = stored_point(io.BytesIO(raw))
+        try:
+            return recovery_vm.plan(point)
+        except recovery_vm.NotPossible as e:
+            return e.reason
+
+    assert plan(raw_disk()) == ("direct", "bios")
+    assert plan(raw_disk(b"LUKS\xba\xbe\0\1")) == "encrypted"
+    assert plan(raw_disk(b"\xeb\x58\x90-FVE-FS-")) == "encrypted"
+    assert plan(bytes(1 << 20)) == "method"
+    assert plan(pax().getvalue()) == "method"
+
+
+def test_missing_tools_name_the_packages(monkeypatch):
+    monkeypatch.setattr(recovery_vm, "which", lambda name: name != "mkfs.ext4")
+    monkeypatch.setattr(recovery_vm, "firmware_path", lambda: None)
+    monkeypatch.setattr(recovery_vm, "fakeroot_library", lambda: None)
+    assert recovery_vm.missing_tools("direct", "bios") == []
+    assert recovery_vm.missing_tools("rebuild", "uefi") == [
+        "e2fsprogs",
+        "fakeroot",
+        "ovmf",
+    ]
+
+
+@pytest.fixture
+def ready(monkeypatch):
+    """A server with the tools, whose virtual machine starts every system."""
+    monkeypatch.setattr(recovery_vm, "missing_tools", lambda *a: [])
+    monkeypatch.setattr(recovery_vm, "available_memory", lambda: 8 << 30)
+    monkeypatch.setattr(recovery_vm, "check_space", lambda *a: None)
+
+    def attempt(point, folder, kind, timeout, facts):
+        facts["accelerator"] = "tcg"
+        return "started", "c2hvdA=="
+
+    monkeypatch.setattr(recovery_vm, "attempt", attempt)
+    return monkeypatch
+
+
+KEYS = set(recovery_vm.outcome("passed", "started"))
+
+
+def test_results_of_a_start(admin, ready, tmp_path):
+    point, _ = stored_point(io.BytesIO(raw_disk()))
+
+    def verify(**patches):
+        with ready.context() as patch:
+            for name, value in patches.items():
+                patch.setattr(recovery_vm, name, value)
+            result = recovery_vm.verify_boot(point, tmp_path)
+        assert KEYS <= set(result) <= KEYS | {"screenshot"}
+        return result
+
+    def raising(error):
+        def call(*args):
+            raise error
+
+        return call
+
+    passed = verify()
+    assert passed["status"] == "boot_verified" and passed["screenshot"] == "c2hvdA=="
+    assert (passed["controller"], passed["firmware"]) == ("virtio", "bios")
+    for name, value, expected in [
+        (
+            "missing_tools",
+            lambda *a: ["ovmf"],
+            ("unavailable_host_capability", "not_possible", "missing_tools"),
+        ),
+        (
+            "available_memory",
+            lambda: 2 << 30,
+            ("unavailable_host_capability", "not_possible", "no_memory"),
+        ),
+        (
+            "check_space",
+            raising(recovery_vm.NotPossible("no_space", "1")),
+            ("unavailable_host_capability", "not_possible", "no_space"),
+        ),
+        (
+            "attempt",
+            raising(StoreUnavailable("x")),
+            ("unavailable_host_capability", "not_possible", "storage"),
+        ),
+        (
+            "attempt",
+            raising(unlock.Locked("x")),
+            ("locked", "not_possible", "locked"),
+        ),
+        (
+            "attempt",
+            raising(blocks.CorruptBlock("x")),
+            ("boot_failed", "failed", "damaged_block"),
+        ),
+        (
+            "attempt",
+            raising(OSError("x")),
+            ("failed", "inconclusive", "server_error"),
+        ),
+        (
+            "attempt",
+            raising(subprocess.SubprocessError("x")),
+            ("failed", "inconclusive", "server_error"),
+        ),
+        (
+            "attempt",
+            lambda *a: ("too_slow", None),
+            ("boot_timeout", "inconclusive", "too_slow"),
+        ),
+        (
+            "plan",
+            raising(recovery_vm.NotPossible("method", "x")),
+            ("not_supported", "not_possible", "method"),
+        ),
+        (
+            "plan",
+            raising(recovery_vm.NotPossible("no_kvm", "x")),
+            ("unavailable_host_capability", "not_possible", "no_kvm"),
+        ),
+    ]:
+        result = verify(**{name: value})
+        got = result["status"], result["result"], result["reason"]
+        assert got == expected and result["detail"]
+
+
+def test_results_of_a_rebuilt_disk(ready, tmp_path):
+    native = dict(method="linux-files-v1", boot_mode="bios")
+    point = SimpleNamespace(pk=1, native=native, agent=None, storage_key_id=None)
+    source = MagicMock()
+    source.return_value.__enter__.return_value = SimpleNamespace(size=1, sector=512)
+    ready.setattr(browse, "Source", source)
+
+    def verify(ends="no_signal", **built):
+        built = dict(marker=True, enforcing=False, skipped=0) | built
+        ready.setattr(recovery_vm, "rebuild", lambda src, folder: built)
+        seen = []
+
+        def attempt(point, folder, kind, timeout, facts):
+            seen.append(kind.login)
+            return ends, None
+
+        ready.setattr(recovery_vm, "attempt", attempt)
+        result = recovery_vm.verify_boot(point, tmp_path)
+        return result["result"], result["reason"], seen[:1], result["detail"]
+
+    assert verify()[:3] == ("failed", "no_signal", [False])
+    assert verify(enforcing=True)[:3] == ("inconclusive", "no_signal", [False])
+    assert verify(marker=False)[:3] == ("inconclusive", "no_signal", [True])
+    assert "lacks 3 large extended attributes" in verify("started", skipped=3)[3]
+    assert verify(reason="restore_error", detail="x") == (
+        *("failed", "restore_error", []),
+        "x",
+    )
+    for reason in ("missing_tools", "method"):
+        assert verify(reason=reason, detail="x")[:2] == ("not_possible", reason)
+
+
+@pytest.fixture
+def ended(monkeypatch):
+    calls = []
+    for name in ("finished", "manual"):
+        monkeypatch.setattr(
+            restore_tests, name, lambda *a, name=name: calls.append((name, *a))
+        )
+    return calls
+
+
+def boot_job(point, **data):
+    fields = dict(operation="boot", actor="fixture", status="queued")
+    expires = timezone.now() + timedelta(days=1)
+    return RecoveryJob.objects.create(
+        **dict(image=point, expires_at=expires) | fields | data
+    )
+
+
+SCHEDULED = {"scheduled": True}
+
+
+def test_scheduled_start_reports_once_and_keeps_no_picture(admin, ready, ended):
+    point, _ = stored_point(io.BytesIO(raw_disk()))
+    job = boot_job(point, options=SCHEDULED)
+    recovery_jobs.run_recovery.run(str(job.pk))
+    recovery_jobs.run_recovery.run(str(job.pk))
+    ((name, got, result, shot),) = ended
+    assert (name, got.pk, shot) == ("finished", job.pk, b"shot")
+    assert result["result"] == "passed" and "screenshot" not in result
+    job.refresh_from_db()
+    assert job.status == "boot_verified" and "screenshot" not in job.result
+    ended.clear()
+    queued = post(admin, point, "boot").data
+    recovery_jobs.run_recovery.run(str(queued["id"]))
+    assert [call[0] for call in ended] == ["manual"]
+    job = RecoveryJob.objects.get(pk=queued["id"])
+    assert job.result["screenshot"] == "c2hvdA=="
+
+
+def test_time_limit_and_origin_of_a_start(admin):
+    def boot(mode, native=None, **data):
+        point, _ = stored_point(io.BytesIO(bytes(4096)), mode)
+        if native:
+            Image.objects.filter(pk=point.pk).update(native=native)
+            point.refresh_from_db()
+        job = post(admin, point, "boot", **data).data
+        assert job["scheduled"] is False
+        return RecoveryJob.objects.get(pk=job["id"])
+
+    # the key of a zero-knowledge point is unlocked for minutes only
+    assert boot("zk").options == {"timeout": 180}
+    assert boot("zk", timeout=60).options == {"timeout": 60}
+    assert boot("zk", {"method": browse.WINDOWS_VSS_METHOD}).options == {}
+    assert boot(None).options == {}
+    point = boot("escrow").image
+    boot_job(point, options=SCHEDULED)
+    jobs = post(admin, point, "jobs").data["jobs"]
+    assert [job["scheduled"] for job in jobs] == [True, False]
+
+
+def test_every_end_of_a_scheduled_start_is_reported(admin, ready, ended):
+    point, _ = stored_point(io.BytesIO(raw_disk()))
+
+    def end(error=None, **data):
+        def verify(*args):
+            raise error
+
+        if error:
+            ready.setattr(recovery_vm, "verify_boot", verify)
+        job = boot_job(point, options=SCHEDULED, **data)
+        return job
+
+    job = end(KeyError("x"))
+    with pytest.raises(KeyError):
+        recovery_jobs.run_recovery.run(str(job.pk))
+    job = end(OSError("x"))
+    recovery_jobs.run_recovery.run(str(job.pk))
+    # the worker died, and a job that no worker ever took
+    end(status="running")
+    recovery_jobs.purge_recovery()
+    end(expires_at=timezone.now() - timedelta(seconds=1))
+    recovery_jobs.purge_recovery()
+    recovery_jobs.purge_recovery()
+    assert [(name, r["result"], r["reason"]) for name, _, r, _ in ended] == [
+        ("finished", "inconclusive", "server_error"),
+        ("finished", "inconclusive", "server_error"),
+        ("finished", "inconclusive", "interrupted"),
+        ("finished", "inconclusive", "interrupted"),
+    ]
+    assert all(KEYS <= set(call[2]) for call in ended)
+
+
+def test_point_that_failed_while_its_start_waited(admin, ready, ended):
+    point, _ = stored_point(io.BytesIO(raw_disk()))
+    job = boot_job(point, options=SCHEDULED)
+    Image.objects.filter(pk=point.pk).update(status="failed")
+    recovery_jobs.run_recovery.run(str(job.pk))
+    assert ended[0][2]["reason"] == "server_error"
+    assert "no longer verified" in ended[0][2]["detail"]
+
+
+def test_damaged_block_fails_the_test_and_the_point(
+    admin, ready, ended, django_capture_on_commit_callbacks
+):
+    point, _ = stored_point(io.BytesIO(raw_disk(secrets.token_bytes(4096))))
+    with image_file(point.parts.first().block, write=True) as file:
+        file.seek(-1, 2)
+        last = file.read(1)
+        file.seek(-1, 2)
+        file.write(bytes([last[0] ^ 1]))
+    job = boot_job(point, options=SCHEDULED)
+    with django_capture_on_commit_callbacks(execute=True):
+        recovery_jobs.run_recovery.run(str(job.pk))
+    assert ended[0][2]["reason"] == "damaged_block"
+    assert ended[0][2]["result"] == "failed"
+    point.refresh_from_db()
+    assert point.status == "failed"
+
+
+def test_one_start_at_a_time_and_a_person_first(admin, ready, ended, monkeypatch):
+    point, _ = stored_point(io.BytesIO(raw_disk()))
+    sent = []
+    monkeypatch.setattr(recovery_jobs.run_recovery, "delay", sent.append)
+    test, later = (boot_job(point, options=SCHEDULED) for _ in range(2))
+    RecoveryJob.objects.filter(pk=test.pk).update(status="running")
+    manual = boot_job(point, options={"timeout": 90})
+    with recovery_jobs.exclusive("boot") as held:
+        assert held
+        for job in (manual, later):
+            recovery_jobs.run_recovery.run(str(job.pk))
+            job.refresh_from_db()
+            assert job.status == "queued"
+        recovery_jobs.purge_recovery()
+    assert (manual.result, later.result) == ({"detail": recovery_jobs.WAITS}, {})
+    assert not sent and not ended
+    RecoveryJob.objects.filter(pk=test.pk).update(status="boot_verified")
+    # the message of the scheduled one comes first; the person still goes first
+    recovery_jobs.run_recovery.run(str(later.pk))
+    manual.refresh_from_db()
+    assert manual.status == "boot_verified" and "detail" in manual.result
+    assert sent == [str(later.pk)]
+    recovery_jobs.run_recovery.run(sent.pop())
+    later.refresh_from_db()
+    assert later.status == "boot_verified" and not sent
+
+
+def test_folder_of_a_start(admin, ready, monkeypatch, tmp_path, caplog):
+    point, _ = stored_point(io.BytesIO(raw_disk()))
+    root = tmp_path / "recovery"
+    root.mkdir()
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(recovery_jobs, "directory", lambda: root)
+    seen = []
+
+    def verify(point, folder, timeout):
+        assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+        (folder / "disk.raw").write_bytes(b"secret")
+        seen.append(folder)
+        recovery_jobs.recover_boots(timezone.now())
+        assert folder.exists()
+        raise OSError
+
+    monkeypatch.setattr(recovery_vm, "verify_boot", verify)
+    job = boot_job(point)
+    recovery_jobs.run_recovery.run(str(job.pk))
+    assert seen == [root / f"{job.pk}.boot"] and not seen[0].exists()
+    # a killed worker leaves its folder behind
+    left = root / f"{uuid.uuid4()}.boot"
+    left.mkdir()
+    # deeper than the number of files that a worker may open
+    fd = os.open(left, os.O_RDONLY)
+    for _ in range(1100):
+        os.mkdir("d", dir_fd=fd)
+        below = os.open("d", os.O_RDONLY, dir_fd=fd)
+        os.close(fd)
+        fd = below
+    os.close(fd)
+    recovery_jobs.recover_boots(timezone.now())
+    assert not left.exists() and "Could not delete" not in caplog.text
+    left.mkdir()
+    monkeypatch.setattr(recovery_jobs.subprocess, "run", lambda *a, **k: None)
+    recovery_jobs.recover_boots(timezone.now())
+    assert f"Could not delete {left}" in caplog.text
 
 
 @pytest.mark.parametrize("op", [b"L", None])
@@ -777,6 +1480,23 @@ def archive_of(*members):
     return stored_point(out)[0]
 
 
+def test_file_index_refuses_a_huge_header_before_it_is_read():
+    info = tarfile.TarInfo("././@PaxHeader")
+    info.type, info.size = tarfile.XHDTYPE, 4 << 30
+    read = []
+
+    class Stream(io.BytesIO):
+        size = 5 << 30
+
+        def read(self, n=-1):
+            read.append(n)
+            return super().read(n)
+
+    with pytest.raises(browse.Invalid):
+        list(file_index.members(Stream(info.tobuf() + bytes(10240))))
+    assert max(read) <= 10240
+
+
 def test_file_index_rules(admin):
     blocked = archive_of(
         ("a/b", tarfile.REGTYPE, b"below"),
@@ -1011,6 +1731,36 @@ def test_locked_push_does_not_block_others(admin):
         unlock.access(locked.storage_key_id, revoke=True)
 
 
+def test_push_of_a_moved_device_does_not_block_others(
+    admin, django_capture_on_commit_callbacks
+):
+    a = baker.make("agents.Agent", agent_id=uuid.uuid4().hex)
+    moved = baker.make("agents.Agent", agent_id=uuid.uuid4().hex, site=a.site)
+    user = baker.make("accounts.User", username=a.agent_id, agent=a, is_active=True)
+    agent = APIClient()
+    agent.force_authenticate(user, Token.objects.create(user=user))
+    keys = {c["kid"]: base64.b64decode(c["ed"]) for c in signing.command_claim()}
+    FakeAgent(a.agent_id, keys, master=secrets.token_bytes(32)).identity(a)
+    jobs = []
+    for source in (moved, a):
+        point, _ = stored_point(pax(), agent=source)
+        queued = post(admin, point, "push", target=a.agent_id, paths=["folder"])
+        assert queued.status_code == 202, queued.data
+        recovery_jobs.run_recovery.run(str(queued.data["id"]))
+        jobs.append(RecoveryJob.objects.get(pk=queued.data["id"]))
+    other = baker.make("agents.Agent", agent_id=uuid.uuid4().hex).site
+    type(moved).objects.filter(pk=moved.pk).update(site=other)
+    path = f"/api/v3/{a.agent_id}/imaging/recovery/"
+    with django_capture_on_commit_callbacks(execute=True):
+        claimed = agent.get(path, secure=True, HTTP_X_ULRMM_SEAL="1")
+    assert claimed["X-ULRMM-Sealed"] == "1"
+    for job in jobs:
+        job.refresh_from_db()
+    assert [j.status for j in jobs] == ["failed", "running"]
+    assert "another client" in jobs[0].result["detail"]
+    assert [recovery_jobs.artifact(j).exists() for j in jobs] == [False, True]
+
+
 def test_overlapping_selection_of_a_large_folder():
     class Large(browse.Archive):
         def __init__(self):
@@ -1025,7 +1775,7 @@ def test_overlapping_selection_of_a_large_folder():
     first = browse.Entry("big/d000000", stat.S_IFDIR | 0o755)
     src = SimpleNamespace(point=SimpleNamespace(storage_key_id=None))
     names = [
-        chunk[:100].rstrip(b"\0").rstrip(b"/")
+        chunk[:100].rstrip(b"\0")
         for chunk in browse.archive(src, Large(), [first, folder, folder, first])
         if len(chunk) == 512
     ]
