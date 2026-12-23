@@ -4,6 +4,8 @@
 import logging
 
 from django.db import transaction
+from django.db.models import Max, Q
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.response import Response
@@ -48,6 +50,7 @@ MESSAGES = {
     "quota_high": "The backup quota is over 90 % used.",
     "smart_warning": "A disk of the backup source reports a SMART warning.",
     "suspicious": "A backup point holds far more changed data than usual.",
+    "restore_test_failed": "A backup point did not start in the restore test.",
 }
 SEVERITY = {
     "run_failed": AlertSeverity.WARNING,
@@ -59,6 +62,7 @@ SEVERITY = {
     "quota_high": AlertSeverity.WARNING,
     "smart_warning": AlertSeverity.WARNING,
     "suspicious": AlertSeverity.ERROR,
+    "restore_test_failed": AlertSeverity.ERROR,
 }
 CLEARED_BY_SUCCESS = (
     "run_failed",
@@ -254,6 +258,9 @@ def point_changed(image):
             status__in=(RunStatus.DEFERRED, *OPEN_RUNS)
         ):
             finish(run, RunStatus.FAILED, image.reason or "The backup point failed.")
+        if image.verified_at and image.agent_id:
+            agent_pk = image.agent_id
+            transaction.on_commit(lambda: success_lost([agent_pk]), robust=True)
     elif image.status == ImageStatus.VERIFYING:
         runs.exclude(step=RunStep.VERIFY).update(
             step=RunStep.VERIFY, updated_at=timezone.now()
@@ -319,9 +326,66 @@ def verified(agent, profile, state, image):
         ]
     )
     if profile.effective:
-        profile.next_run = next_occurrence(profile.effective, state, now, agent)
+        # an occurrence that this point blocked is still to run; an interval
+        # counts from this success
+        interval = profile.effective["schedule"]["kind"] == "interval"
+        profile.next_run = next_occurrence(
+            profile.effective,
+            state,
+            now,
+            agent,
+            due=None if interval else profile.next_run,
+        )
         profile.save(update_fields=["next_run"])
     update_usage(agent, state)
+
+
+def success_lost(agent_pks):
+    """Verified points failed: the last success is that of the newest point left,
+    and an interval schedule counts from there."""
+    from agents.models import Agent
+
+    from .resolver import next_occurrence
+
+    for agent in Agent.objects.filter(pk__in=agent_pks).order_by("pk"):
+        with transaction.atomic():
+            profile, state = backup_rows(agent, lock=True)
+            newest = (
+                Image.objects.filter(agent=agent, verified_at__isnull=False)
+                .order_by("-created_at")
+                .first()
+            )
+            if newest and newest.status == ImageStatus.VERIFIED:
+                # an older point was lost, the last success stands
+                continue
+            # the end of its run, as every later check moves verified_at
+            last = (
+                Image.objects.filter(agent=agent, status=ImageStatus.VERIFIED)
+                .annotate(
+                    at=Coalesce(
+                        Max(
+                            "runs__ended_at",
+                            filter=Q(runs__status=RunStatus.SUCCEEDED),
+                        ),
+                        "created_at",
+                    )
+                )
+                .order_by("-at")
+                .values_list("at", flat=True)
+                .first()
+            )
+            if state.last_success_at is None or (
+                last and last >= state.last_success_at
+            ):
+                continue
+            state.last_success_at = last
+            state.save(update_fields=["last_success_at", "updated_at"])
+            vals = profile.effective
+            if profile.next_run and vals.get("schedule", {}).get("kind") == "interval":
+                due = next_occurrence(vals, state, timezone.now(), agent)
+                if due < profile.next_run:
+                    profile.next_run = due
+                    profile.save(update_fields=["next_run"])
 
 
 def point_verified(image_pk):

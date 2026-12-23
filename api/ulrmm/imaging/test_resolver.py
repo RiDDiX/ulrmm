@@ -244,6 +244,7 @@ class TestResolver(ResolverBase):
             network_mode="internet",
             compression="gzip",
             compression_level=6,
+            status="verified",
         )
         for i, stored in enumerate((100, 250)):
             block = ImageBlock.objects.create(
@@ -488,6 +489,27 @@ class TestHolds(HoldBase):
         )
         self.assertEqual(r.status_code, 200)
         self.assertEqual(self.value("smart"), "off")
+
+    def test_a_change_rejected_before_the_protection_field_stays_rejected(self):
+        guard = "imaging.protection.guard"
+        self.agent.tags.add(self.tag)
+        with patch(guard, return_value=None):
+            self.tag_change(None)
+        hold = PolicyChangeHold.objects.get()
+        url = f"/imaging/holds/{hold.pk}/confirm/"
+        body = {"action": "reject", "proposed_hash": hold.proposed_hash}
+        with patch(guard, return_value=None):
+            self.assertEqual(
+                self.client.post(url, body, format="json").status_code, 200
+            )
+        found = {"mode": "escrow", "lock_days": 0, "lock_mode": "governance"}
+        with patch(guard, return_value=found):
+            self.resolve(cause="beat", author=None)
+        self.assertFalse(PolicyChangeHold.objects.filter(status="pending").exists())
+        # less protection is another change
+        with patch(guard, side_effect=[found, {**found, "mode": "none"}]):
+            self.resolve(cause="beat", author=None)
+        self.assertTrue(PolicyChangeHold.objects.filter(status="pending").exists())
 
     def test_hold_confirm_stale_hash_409(self):
         self.tag_change(None)

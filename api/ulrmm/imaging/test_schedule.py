@@ -434,6 +434,30 @@ class TestOpenPointRetry(TestTick):
         imaging_tick()
         self.assertEqual(Image.objects.filter(status="waiting").count(), 1)
 
+    def test_a_blocked_occurrence_runs_after_the_open_point(self):
+        from .runs import point_verified
+
+        now = timezone.now()
+        later = f"{now - timedelta(hours=1):%H:%M}"
+        profile = self.due(schedule={"kind": "daily", "time": later})
+        point = queue_capture(profile, "imaging scheduler", trigger="schedule")
+        self.assertEqual(self.poll().status_code, 200)
+        Image.objects.filter(pk=point.pk).update(created_at=now - timedelta(hours=30))
+        imaging_tick()
+        due = Profile.objects.get(pk=profile.pk).next_run
+        self.assertLess(due, timezone.now() + timedelta(minutes=61))
+        Image.objects.filter(pk=point.pk).update(
+            status=ImageStatus.VERIFIED, verified_at=timezone.now()
+        )
+        point_verified(point.pk)
+        self.assertEqual(Profile.objects.get(pk=profile.pk).next_run, due)
+        # a point made just before the due time still keeps the minimum spacing
+        Image.objects.filter(pk=point.pk).update(created_at=due - timedelta(minutes=5))
+        point_verified(point.pk)
+        self.assertEqual(
+            Profile.objects.get(pk=profile.pk).next_run, due + timedelta(minutes=55)
+        )
+
 
 class TestQueuedPointFloor(TestTick):
     def test_waiting_point_is_not_replaced_every_tick(self):

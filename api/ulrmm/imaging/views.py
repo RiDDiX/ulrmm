@@ -13,7 +13,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.core.cache import cache
-from django.db import DatabaseError, transaction
+from django.db import DatabaseError, connection, transaction
 from django.db.models import Q, Value
 from django.db.models.functions import Greatest, Least
 from django.http import Http404, HttpResponse
@@ -43,6 +43,7 @@ from ulrmm.permissions import _has_perm, _is_restricted
 
 from . import blocks
 from . import resolver
+from . import restore_tests
 from .models import (
     ACTIVE_STATUSES,
     LINUX_FILES_METHOD,
@@ -68,8 +69,8 @@ from .models import (
     StorageTarget,
     Transfer,
 )
-from .policies import RETENTION_STEPUP, caller, effective_values, may_save
-from .retention import shortens
+from .policies import RETENTION_STEPUP, WEAKER, caller, effective_values, may_save
+from .retention import shortens, weakens
 from .serializers import (
     CaptureGrantSerializer,
     CompleteCaptureSerializer,
@@ -387,6 +388,10 @@ def _device_answer(request, agent, supported, profile, state, storage):
         ),
         "can_run_scripts": show_args,
         "usage": _usage(state, fields, tab),
+        "restore_tests": restore_tests.rows(agent),
+        "restore_test_running": restore_tests.open_jobs()
+        .filter(image__agent=agent)
+        .exists(),
     }
 
 
@@ -484,19 +489,16 @@ def _device_save(request, agent, supported, profile, fields):
         }
         profile.hooks_approved_by = request.user
         profile.hooks_approved_at = timezone.now()
-    if denied := stepup_denied(request, RETENTION_STEPUP):
-        _, state = resolver.rows(agent)
-        members = state.memberships or resolver.memberships(
-            agent, resolver.group_sets()
-        )
-        moved = copy(profile)
-        moved.overrides = overrides
-        tab = resolver.table()
-        if shortens(
-            effective_values(profile, members, tab),
-            effective_values(moved, members, tab),
-        ):
-            return denied
+    _, state = resolver.rows(agent)
+    members = state.memberships or resolver.memberships(agent, resolver.group_sets())
+    moved = copy(profile)
+    moved.overrides = overrides
+    tab = resolver.table()
+    old, new = (effective_values(p, members, tab) for p in (profile, moved))
+    if weakens(old, new) and not request.user.is_superuser:
+        raise PermissionDenied(WEAKER)
+    if (denied := stepup_denied(request, RETENTION_STEPUP)) and shortens(old, new):
+        return denied
     profile.overrides = overrides
     profile.operator = request.user
     profile.save()
@@ -552,6 +554,21 @@ def device_effective(request, agent_id):
 
 
 @api_view(["POST"])
+def restore_test_screenshot(request, agent_id, pk):
+    """The screen of a customer's system: who may restore its data may see it."""
+    agent = _agent(request.user, agent_id, RESTORE)
+    if denied := stepup_denied(request, "The screenshot shows the backed-up system."):
+        return denied
+    shot = (
+        agent.restore_tests.filter(pk=pk).values_list("screenshot", flat=True).first()
+    )
+    if not shot:
+        raise Http404
+    audit(agent, request.user.username, f"Restore test screenshot {pk} viewed.")
+    return _no_cache(Response({"screenshot": base64.b64encode(shot).decode()}))
+
+
+@api_view(["POST"])
 def device_check(request, agent_id):
     import asyncio
 
@@ -590,8 +607,13 @@ def hold_confirm(request, pk):
             raise PermissionDenied()
         if denied := stepup_denied(request, "Backup hooks run scripts on devices."):
             return denied
-    if action == "confirm" and resolver.hold_shortens(agent, hold):
-        if denied := stepup_denied(request, RETENTION_STEPUP):
+    if action == "confirm":
+        held, proposed = resolver.hold_sides(agent, hold)
+        if weakens(held, proposed) and not request.user.is_superuser:
+            raise PermissionDenied(WEAKER)
+        if shortens(held, proposed) and (
+            denied := stepup_denied(request, RETENTION_STEPUP)
+        ):
             return denied
     hold.status = HoldStatus.CONFIRMED if action == "confirm" else HoldStatus.REJECTED
     hold.confirmed_by = request.user
@@ -622,6 +644,7 @@ FLEET_STATES = (
     "pending",
     "legacy",
     "pending_confirmation",
+    "restore_test_failed",
 )
 
 
@@ -635,7 +658,11 @@ def fleet(request):
     agents = (
         Agent.objects.filter_by_role(user)
         .select_related("site__client", "backup_state", "profile")
-        .annotate(last_verified=Max("image__verified_at"))
+        .annotate(
+            last_verified=Max(
+                "image__verified_at", filter=Q(image__status=ImageStatus.VERIFIED)
+            )
+        )
         .order_by("hostname", "pk")
     )
     query = request.query_params.get("q", "").strip()
@@ -677,6 +704,7 @@ def fleet(request):
             "pending": sync == "pending",
             "legacy": sync == "legacy",
             "pending_confirmation": hold is not None,
+            "restore_test_failed": "restore_test_failed" in state.alerts,
         }
         for key, hit in tags.items():
             counts[key] += hit
@@ -684,7 +712,9 @@ def fleet(request):
             continue
         rows.append((agent, state, profile, sync, hold))
     page = []
-    for agent, state, profile, sync, hold in rows[offset : offset + limit]:
+    shown = rows[offset : offset + limit]
+    tests = restore_tests.latest([row[0].pk for row in shown])
+    for agent, state, profile, sync, hold in shown:
         members = state.memberships or {}
         policies = [tab["global"]] + [
             tab[scope].get(members.get(scope)) for scope in ("client", "site")
@@ -721,6 +751,10 @@ def fleet(request):
                     else None
                 ),
                 "run": {"status": run.status, "step": run.step} if run else None,
+                "restore_test": tests.get(agent.pk),
+                "restore_test_days": (
+                    profile.effective.get("restore_test_days", 0) if profile else 0
+                ),
                 "can_manage": agent_allowed(user, agent, MANAGE),
             }
         )
@@ -838,7 +872,14 @@ def targets(request, pk=None):
     ):
         return denied
     if target.is_default and not was_default:
-        StorageTarget.objects.filter(is_default=True).update(is_default=False)
+        old = StorageTarget.objects.select_for_update().filter(is_default=True)
+        # devices on the default would lose its encryption or lock
+        if any(t.storage_key_id for t in old):
+            if not user.is_superuser:
+                raise PermissionDenied(WEAKER)
+            if denied := stepup_denied(request, TARGET_STEPUP):
+                return denied
+        old.update(is_default=False)
     target.save()
     resolver.invalidate()
     reached = (
@@ -952,14 +993,44 @@ def storage(request):
             fields = ["imaging_root"]
             if start_new:
                 now = timezone.now()
+                # nothing is stored any more; device rows before points, the lock
+                # order of the poll
+                Profile.objects.filter(
+                    effective__schedule__kind="interval", next_run__gt=now
+                ).update(next_run=now)
+                # the time without a backup counts from now
+                DeviceBackupState.objects.update(
+                    usage={},
+                    last_success_at=None,
+                    schedule_since=now,
+                    new_bytes_history={},
+                )
+                StorageTarget.objects.update(used_bytes=0)
                 lost = Image.objects.filter(STORED).exclude(status=ImageStatus.FAILED)
                 Transfer.objects.filter(image__in=lost, expires_at__gt=now).update(
                     expires_at=now
                 )
+                ids = list(lost.values_list("pk", flat=True))
                 retired = lost.update(
                     status=ImageStatus.FAILED, reason=REPLACED, updated_at=now
                 )
-                ImagePart.objects.all().delete()
+                # in bulk, so a lost disk raises no failed run alert per device
+                BackupRun.objects.filter(
+                    image__in=ids, status__in=(RunStatus.DEFERRED, *OPEN_RUNS)
+                ).update(
+                    status=RunStatus.FAILED,
+                    reason=REPLACED,
+                    ended_at=now,
+                    updated_at=now,
+                )
+                # the parts of compliance locked points are gone with the disk too
+                with connection.cursor() as cursor:
+                    guard = (
+                        "ALTER TABLE imaging_imagepart {} TRIGGER imaging_guard_part"
+                    )
+                    cursor.execute(guard.format("DISABLE"))
+                    ImagePart.objects.all().delete()
+                    cursor.execute(guard.format("ENABLE"))
                 # the delete collector would load every block row first
                 ImageBlock.objects.all()._raw_delete(ImageBlock.objects.db)
                 core.imaging_store_id = store = secrets.token_hex(16)
@@ -1479,8 +1550,6 @@ def protect(request, agent_id, image_id):
 
 @api_view(["POST"])
 def retention_preview(request):
-    from django.db.models import Exists
-
     from .retention import when
     from .tasks import _restoring, failed_due, retention_plan
 
@@ -1503,7 +1572,7 @@ def retention_preview(request):
     points = list(
         Image.objects.filter(
             agent=agent, status__in=(ImageStatus.VERIFIED, ImageStatus.FAILED)
-        ).annotate(restoring=Exists(_restoring(now)))
+        ).annotate(restoring=_restoring(now))
     )
     kept, newest, zone = retention_plan(profile, vals, points)
     rows = []
@@ -1625,18 +1694,15 @@ def delete_image(request, agent_id, image_id):
     if image.delete_after:
         return _refusal("This point is already waiting for its deletion.", "PENDING")
     reason = _delete_reason(request)
-    # Transfers serve data of verified images only, so a failed one has no reader.
+    from .tasks import _notice, _restoring
+
+    # Restores and jobs read verified images only, so a failed one has no reader.
     if (
         image.status == ImageStatus.VERIFIED
-        and Transfer.objects.filter(
-            image=image,
-            direction=RECOVERY,
-            expires_at__gt=timezone.now(),
-            completed_at__isnull=True,
-        ).exists()
+        and Image.objects.filter(_restoring(timezone.now()), pk=image.pk).exists()
     ):
         return _problem(
-            "A restore of this image is in progress. Delete it after the restore finishes or its access expires.",
+            "A restore or recovery job of this image is in progress. Delete it after it finishes or its access expires.",
             409,
         )
     denied = stepup_denied(request, "This permanently deletes a restore point.")
@@ -1659,8 +1725,6 @@ def delete_image(request, agent_id, image_id):
             + (f" Reason: {reason}" if reason else ""),
             AuditActionType.DELETE,
         )
-        from .tasks import _notice
-
         # one notice per request, sent once the row lock is gone
         key = f"backup:delete:{image.id}:{image.delete_after.isoformat()}"
         title = f"Backup point of {agent.hostname} will be deleted"

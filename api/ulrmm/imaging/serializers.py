@@ -289,6 +289,7 @@ class ConfigSerializer(serializers.Serializer):
     exclude_paging_files = serializers.BooleanField()
     vss_writer_failure = serializers.ChoiceField(choices=("warn", "fail"))
     rpo_hours = serializers.IntegerField(min_value=0, max_value=8760)
+    restore_test_days = serializers.IntegerField(min_value=0, max_value=90)
     alert_failures = serializers.IntegerField(min_value=1, max_value=100)
 
     def __init__(self, *args, **kwargs):
@@ -363,6 +364,8 @@ class TargetSerializer(serializers.ModelSerializer):
             "max_runs",
             "is_default",
         )
+        # the view takes the default from the other target
+        extra_kwargs = {"is_default": {"validators": []}}
 
     def validate(self, data):
         # a PUT is partial: check the values the row will hold

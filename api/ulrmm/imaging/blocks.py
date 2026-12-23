@@ -197,13 +197,18 @@ def report_corrupt_dependency(block):
     # Other restores may hold their own image locks. Update their status after
     # releasing this transaction rather than acquiring those locks in reverse order.
     def invalidate():
-        Image.objects.filter(
+        from .runs import success_lost
+
+        lost = Image.objects.filter(
             parts__block_id=block.pk, status=ImageStatus.VERIFIED
-        ).update(
+        )
+        agents = set(lost.values_list("agent_id", flat=True))
+        lost.update(
             status=ImageStatus.FAILED,
             reason="A required backup block is missing or corrupt.",
             updated_at=timezone.now(),
         )
+        success_lost(agents)
 
     transaction.on_commit(invalidate, robust=True)
 

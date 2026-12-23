@@ -137,6 +137,10 @@ def capability(agent):
 
 
 def storage_encryption(destination):
+    if StorageTarget.objects.filter(
+        name=destination, storage_key__isnull=False
+    ).exists():
+        return "New backups to this target are encrypted before they are stored."
     confirmed = destination in settings.ULRMM_IMAGING_ENCRYPTED_DESTINATIONS
     if confirmed:
         return "Backup volume encryption confirmed by the storage administrator."
@@ -188,32 +192,45 @@ def backup_rows(agent, lock=False):
     return profile, state
 
 
+def _stored(images):
+    # the points' own parts first, so the block table is never scanned
+    parts = ImagePart.objects.filter(image__in=images).values("block_id")
+    return ImageBlock.objects.filter(pk__in=parts).aggregate(
+        total=Sum("stored_size", default=0)
+    )["total"]
+
+
+def update_target(target_id):
+    """The total of a target: its devices, and the points deleted ones left."""
+    used = DeviceBackupState.objects.aggregate(
+        total=Sum(
+            Cast(RawSQL("usage ->> %s", (str(target_id),)), BigIntegerField()),
+            default=0,
+        )
+    )["total"]
+    left = _stored(Image.objects.filter(agent=None, target_id=target_id))
+    StorageTarget.objects.filter(pk=target_id).update(used_bytes=used + left)
+
+
 def update_usage(agent, state):
-    """Stored bytes of a device per target, and the target totals."""
+    """Stored bytes of a device per target, and the target totals. An open point
+    is left out: the quota check of its upload adds its new bytes itself."""
     usage = {}
     for target_id in (
         Image.objects.filter(agent=agent, target__isnull=False)
         .values_list("target_id", flat=True)
         .distinct()
     ):
-        # the device's own parts first, so the block table is never scanned
-        parts = ImagePart.objects.filter(
-            image__agent=agent, image__target_id=target_id
-        ).values("block_id")
-        total = ImageBlock.objects.filter(pk__in=parts).aggregate(
-            total=Sum("stored_size")
-        )["total"]
-        usage[str(target_id)] = total or 0
+        usage[str(target_id)] = _stored(
+            Image.objects.filter(agent=agent, target_id=target_id).exclude(
+                status__in=(ImageStatus.WAITING, ImageStatus.UPLOADING)
+            )
+        )
     touched = set(state.usage) | set(usage)
     state.usage = usage
     state.save(update_fields=["usage", "updated_at"])
     for key in touched:
-        used = DeviceBackupState.objects.aggregate(
-            total=Sum(
-                Cast(RawSQL("usage ->> %s", (key,)), BigIntegerField()), default=0
-            )
-        )["total"]
-        StorageTarget.objects.filter(pk=int(key)).update(used_bytes=used)
+        update_target(int(key))
 
 
 def usage_later(agent_pk):

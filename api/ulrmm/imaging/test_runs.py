@@ -14,6 +14,7 @@ from rest_framework.test import APIClient
 from alerts.models import Alert
 from logs.models import AuditLog
 
+from . import resolver, runs
 from .blocks import BATCH_GAP, BLOCK
 from .models import (
     BackupRun,
@@ -25,7 +26,7 @@ from .models import (
 )
 from .native import REPLACED_RUN
 from .runs import STALE
-from .tasks import imaging_tick, verify_image
+from .tasks import _expire_uploads, imaging_tick, verify_image
 from .test_poll import PollBase
 
 
@@ -372,6 +373,9 @@ class TestRunStates(RunBase):
             status=ImageStatus.UPLOADING,
             updated_at=timezone.now() - timedelta(days=2),
         )
+        BackupRun.objects.filter(pk=self.run.pk).update(
+            updated_at=timezone.now() - timedelta(days=2)
+        )
         with self.captureOnCommitCallbacks(execute=True):
             imaging_tick()
         run = BackupRun.objects.get(pk=self.run.pk)
@@ -379,6 +383,98 @@ class TestRunStates(RunBase):
             (run.status, run.reason), ("failed", "Incomplete upload expired.")
         )
         self.assertEqual(self.state().consecutive_failures, 1)
+
+    def test_a_paused_run_that_reports_keeps_its_point(self):
+        from .models import ImageBlock
+
+        image = self.claim_sealed()
+        BackupRun.objects.filter(pk=self.run.pk).update(paused_by_user=True)
+        old = timezone.now() - timedelta(hours=25)
+        Image.objects.filter(pk=image.pk).update(
+            status=ImageStatus.UPLOADING, updated_at=old
+        )
+        block = baker.make(
+            ImageBlock, destination="images", namespace="n", size=1, created_at=old
+        )
+        ImagePart.objects.create(image=image, index=0, block=block)
+        self.assertTrue(self.progress(state="paused").data["paused"])
+        _expire_uploads(timezone.now())
+        image.refresh_from_db()
+        self.assertEqual(image.status, ImageStatus.UPLOADING)
+        self.assertTrue(image.parts.exists())
+        # a silent one goes; its blocks wait a day for the next run
+        BackupRun.objects.filter(pk=self.run.pk).update(updated_at=old)
+        _expire_uploads(timezone.now())
+        image.refresh_from_db()
+        block.refresh_from_db()
+        self.assertEqual(image.status, ImageStatus.FAILED)
+        self.assertGreater(block.created_at, old + timedelta(hours=24))
+        self.assertEqual(self.progress(state="paused").status_code, 403)
+
+    def test_a_lost_point_is_no_longer_the_last_success(self):
+        from .blocks import report_corrupt_dependency
+        from .models import ImageBlock, Profile
+
+        def shown():
+            return self.client.get("/imaging/fleet/").data["rows"][0][
+                "last_verified_at"
+            ]
+
+        now = timezone.now()
+        older = self.queue()
+        old = now - timedelta(days=3)
+        Image.objects.filter(pk=older.pk).update(
+            status=ImageStatus.VERIFIED, verified_at=now, created_at=old
+        )
+        profile = Profile.objects.get(agent=self.agent)
+        profile.overrides = {"schedule": {"kind": "interval", "hours": 48}}
+        profile.save(update_fields=["overrides"])
+        resolver.resolve_device(self.agent, cause="device")
+        image = self.claim()
+        Image.objects.filter(pk=image.pk).update(status=ImageStatus.VERIFYING)
+        for found, recheck in ((True, False), (False, True)):
+            with (
+                patch("imaging.tasks.verify_point", return_value=(found, None)),
+                self.captureOnCommitCallbacks(execute=True),
+            ):
+                verify_image(str(image.pk), recheck=recheck)
+            profile.refresh_from_db()
+            image.refresh_from_db()
+            if found:
+                self.assertEqual(shown(), image.verified_at)
+                self.assertGreater(profile.next_run, now + timedelta(hours=47))
+        # the older point counts by its age, not by its last check
+        self.assertEqual(self.state().last_success_at, old)
+        self.assertLess(profile.next_run, now + timedelta(hours=2))
+        self.assertEqual(shown(), now)
+        block = baker.make(ImageBlock, destination="images", namespace="n", size=1)
+        ImagePart.objects.create(image=older, index=0, block=block)
+        with self.captureOnCommitCallbacks(execute=True):
+            report_corrupt_dependency(block)
+        self.assertEqual((self.state().last_success_at, shown()), (None, None))
+
+    def test_the_loss_of_an_older_point_keeps_the_last_success(self):
+        now = timezone.now()
+        state = self.state()
+        state.last_success_at = now
+        state.save()
+        kept = self.queue()
+        # an offline capture has no run and waited for its recovery boot
+        Image.objects.filter(pk=kept.pk).update(
+            status=ImageStatus.VERIFIED,
+            verified_at=now,
+            created_at=now - timedelta(days=4),
+        )
+        kept.runs.all().delete()
+        lost = baker.make(
+            Image,
+            agent=self.agent,
+            status=ImageStatus.FAILED,
+            verified_at=now - timedelta(days=9),
+        )
+        Image.objects.filter(pk=lost.pk).update(created_at=now - timedelta(days=9))
+        runs.success_lost([self.agent.pk])
+        self.assertEqual(self.state().last_success_at, now)
 
     def test_seal_and_verification_end_the_run(self):
         image = self.claim()
@@ -393,15 +489,14 @@ class TestRunStates(RunBase):
         state = self.state()
         image.refresh_from_db()
         self.assertEqual(state.last_success_at, image.verified_at)
-        success = state.last_success_at
-        # a recheck that fails changes no run and no success time
+        # a recheck that fails changes no run, but the point is lost
         with (
             patch("imaging.tasks.verify_point", return_value=(False, None)),
             self.captureOnCommitCallbacks(execute=True),
         ):
             verify_image(str(image.pk), recheck=True)
         state = self.state()
-        self.assertEqual(state.last_success_at, success)
+        self.assertIsNone(state.last_success_at)
         self.assertIn("verify_failed", state.alerts)
         self.assertEqual(BackupRun.objects.get(pk=self.run.pk).status, "succeeded")
 

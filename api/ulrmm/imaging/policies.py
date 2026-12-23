@@ -21,7 +21,7 @@ from groups.models import DeviceGroup, Tag
 from scripts.models import Script
 from ulrmm.permissions import _is_restricted, _restrictions, _role, agent_perm_check
 
-from . import resolver
+from . import protection, resolver
 from .models import (
     LINUX_FILES_METHOD,
     SELECTABLE_KINDS,
@@ -31,7 +31,7 @@ from .models import (
     PolicyScope,
     Profile,
 )
-from .retention import shortens
+from .retention import shortens, weakens
 from .serializers import ENFORCEABLE, ConfigSerializer, HookConfirmSerializer
 from .service import (
     audit,
@@ -47,6 +47,7 @@ from .service import (
 SCOPE_KEYS = ("client", "site", "group", "tag")
 WARNINGS_SHOWN = 100
 RETENTION_STEPUP = "Lower retention removes backup points sooner."
+WEAKER = "Only a superuser can lower the encryption or the lock of backup points."
 
 
 class PolicyInput(serializers.Serializer):
@@ -262,13 +263,16 @@ def _key(policy):
     return getattr(policy, f"{policy.scope}_id") if policy.scope in SCOPE_KEYS else None
 
 
-def effective_values(profile, members, tab):
+def effective_values(profile, members, tab, rows=None):
     fields = resolver.compute(profile, members, tab, False)[0]
-    return {k: f["value"] for k, f in fields.items()}
+    vals = {k: f["value"] for k, f in fields.items()}
+    vals["protection"] = protection.guard(profile, members, vals["target"], tab, rows)
+    return vals
 
 
 def _swapped(tab, pk, row):
-    """The policy table with the row of policy `pk` replaced by `row`."""
+    """The policy table with the row of policy `pk` replaced by `row`, or
+    without it."""
     out = {**tab, "policies": {**tab["policies"]}}
     out["global"] = (
         None if tab["global"] and tab["global"]["id"] == pk else tab["global"]
@@ -279,6 +283,9 @@ def _swapped(tab, pk, row):
         out[level] = {
             k: [r for r in rows if r["id"] != pk] for k, rows in tab[level].items()
         }
+    if row is None:
+        out["policies"].pop(pk, None)
+        return out
     out["policies"][pk] = row
     scope = row["scope"]
     if scope == "global":
@@ -290,21 +297,24 @@ def _swapped(tab, pk, row):
     return out
 
 
-def retention_cut(policy, row, agents):
-    """Whether saving `row` in place of `policy` (None: a new one) lets
-    retention keep less on any device it reaches before or after (contract 4.1)."""
-    pk, scope = row["id"], row["scope"]
+def retention_cut(policy, row, agents, test=shortens):
+    """Whether saving `row` in place of `policy` (None: a new one, or no row: a
+    delete) lets retention keep less on any device it reaches before or after
+    (contract 4.1)."""
+    rows = protection.keyed()
+    if test is weakens and not any(rows):
+        return False
+    pk, scope = (row["id"], row["scope"]) if row else (policy.pk, None)
     tab = resolver.table()
     after = _swapped(tab, pk, row)
     assigned = {a.pk for a in agents}
     reached = resolver.reach(policy) if policy else set()
-    reached |= (
-        assigned
-        if scope == "assigned"
-        else resolver.reach(
+    if scope == "assigned":
+        reached |= assigned
+    elif scope:
+        reached |= resolver.reach(
             SimpleNamespace(scope=scope, **{f"{scope}_id": row.get(scope)})
         )
-    )
     snapshots = dict(
         DeviceBackupState.objects.filter(agent_id__in=reached).values_list(
             "agent_id", "memberships"
@@ -326,9 +336,9 @@ def retention_cut(policy, row, agents):
             moved.policy_id = None
         if scope == "assigned" and profile.agent_id in assigned:
             moved.policy_id = pk
-        if shortens(
-            effective_values(profile, members, tab),
-            effective_values(moved, members, after),
+        if test(
+            effective_values(profile, members, tab, rows),
+            effective_values(moved, members, after, rows),
         ):
             return True
     return False
@@ -443,6 +453,8 @@ def policies(request, pk=None):
             denied := hook_rights(request, hook_state(policy), None)
         ):
             return denied
+        if not user.is_superuser and retention_cut(policy, None, (), weakens):
+            raise PermissionDenied(WEAKER)
         if denied := stepup_denied(request, RETENTION_STEPUP):
             return denied
         before = resolver.reach(policy)
@@ -553,6 +565,8 @@ def policies(request, pk=None):
         "enforced": data["enforced"],
         "hooks_pinned": {},
     }
+    if not user.is_superuser and retention_cut(policy, row, agents, weakens):
+        raise PermissionDenied(WEAKER)
     if (denied := stepup_denied(request, RETENTION_STEPUP)) and retention_cut(
         policy, row, agents
     ):

@@ -19,7 +19,7 @@ from core.serializers import CoreSettingsSerializer
 from logs.models import AuditLog
 from ulrmm.test import TEST_MESH_KEY
 
-from . import resolver
+from . import protection, resolver
 from .models import (
     WINDOWS_VSS_METHOD,
     BackupPolicy,
@@ -31,9 +31,11 @@ from .models import (
     ImagingEvent,
     ImagingEventPending,
     Profile,
+    StorageKey,
     StorageTarget,
 )
-from .retention import shortens
+from .policies import WEAKER
+from .retention import shortens, weakens
 from .service import audit, chain_report
 from .storage import directory
 from .tasks import (
@@ -79,6 +81,15 @@ class PointBase(PollBase):
             return self.client.delete(self.point_uri(image), body, format="json")
         with patch(STEPUP, return_value=None):
             return self.client.delete(self.point_uri(image), body, format="json")
+
+    def put_policy(self, pk, config, stepup=False, **extra):
+        body = {"name": extra.pop("name", "P"), "config": config, **extra}
+        uri = f"/imaging/policies/{pk}/" if pk else "/imaging/policies/"
+        call = self.client.put if pk else self.client.post
+        if stepup:
+            with patch(POLICY_STEPUP, return_value=None):
+                return call(uri, body, format="json")
+        return call(uri, body, format="json")
 
     def effective(self, **values):
         profile = Profile.objects.get(agent=self.agent)
@@ -592,15 +603,6 @@ class TestShortens(TestCase):
 
 
 class TestStepUpRules(PointBase):
-    def put_policy(self, pk, config, stepup=False, **extra):
-        body = {"name": extra.pop("name", "P"), "config": config, **extra}
-        uri = f"/imaging/policies/{pk}/" if pk else "/imaging/policies/"
-        call = self.client.put if pk else self.client.post
-        if stepup:
-            with patch(POLICY_STEPUP, return_value=None):
-                return call(uri, body, format="json")
-        return call(uri, body, format="json")
-
     def test_policy_saves(self):
         glob = resolver.global_policy()
         pk = glob.pk
@@ -685,6 +687,167 @@ class TestStepUpRules(PointBase):
         self.assertEqual(self.client.delete(uri).status_code, 403)
         with patch(STEPUP, return_value=None):
             self.assertEqual(self.client.delete(uri).status_code, 204)
+
+
+class TestWeakerProtection(PointBase):
+    """Only a superuser with step-up lowers what protects the next points."""
+
+    LOCK = {
+        "mode": "escrow",
+        "dedup_scope": "site",
+        "lock_days": 30,
+        "lock_mode": "compliance",
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.default = StorageTarget.objects.get(is_default=True)
+        self.plain = StorageTarget.objects.create(name="plain")
+        resolver.invalidate()
+        self.john.is_superuser = True
+        self.manager = self.create_user_with_roles(["can_manage_images"])
+
+    def protect(self, row, **options):
+        row.storage_key = StorageKey.objects.create(
+            mode=options.get("mode", "escrow"), wrapped="", verifier=""
+        )
+        row.protection = {**self.LOCK, **options}
+        row.save()
+
+    def both(self, call, stepup, done):
+        """Refused for a manager, asks a superuser for the code, then `done`."""
+        self.client.force_authenticate(self.manager)
+        with patch(stepup, return_value=None):
+            r = call()
+        self.assertEqual((r.status_code, r.data.get("detail")), (403, WEAKER))
+        self.client.force_authenticate(self.john)
+        r = call()
+        self.assertEqual((r.status_code, r.data.get("stepup")), (403, True))
+        with patch(stepup, return_value=None):
+            r = call()
+        self.assertEqual(r.status_code, done, r.data)
+
+    def guard(self):
+        profile, state = resolver.rows(self.agent)
+        return protection.guard(
+            profile, state.memberships, profile.target_id, resolver.table()
+        )
+
+    def device(self, target):
+        return self.client.put(self.uri, {"set": {"target": target.pk}}, format="json")
+
+    def test_order(self):
+        lock = {k: self.LOCK[k] for k in ("mode", "lock_days", "lock_mode")}
+        for change, weaker in (
+            ({}, False),
+            ({"mode": "zk"}, False),
+            ({"lock_days": 31}, False),
+            ({"lock_days": 29}, True),
+            ({"lock_mode": "governance"}, True),
+        ):
+            new = {"protection": {**lock, **change}}
+            self.assertEqual(weakens({"protection": lock}, new), weaker, change)
+        zk = {"protection": {**lock, "mode": "zk"}}
+        self.assertTrue(weakens(zk, {"protection": lock}))
+        self.assertTrue(weakens({"protection": lock}, {}))
+        self.assertFalse(weakens({}, {"protection": lock}))
+
+    def test_device_target(self):
+        self.protect(self.default)
+        same = StorageTarget(name="same")
+        self.protect(same)
+        resolver.invalidate()
+        self.client.force_authenticate(self.manager)
+        self.assertEqual(self.device(same).status_code, 200)
+        self.both(lambda: self.device(self.plain), STEPUP, 200)
+        self.assertIsNone(self.guard())
+
+    def test_a_refused_key_still_counts_as_zero_knowledge(self):
+        self.protect(self.default, mode="zk")
+        self.protect(resolver.global_policy())
+        self.assertEqual(self.guard()["mode"], "zk")
+        escrow = StorageTarget(name="escrow")
+        self.protect(escrow)
+        resolver.invalidate()
+        self.both(lambda: self.device(escrow), STEPUP, 200)
+
+    def test_policy_save_and_delete(self):
+        self.protect(self.default)
+        glob = resolver.global_policy()
+
+        def save(config):
+            return self.put_policy(glob.pk, config, name=glob.name, scope="global")
+
+        self.client.force_authenticate(self.manager)
+        self.assertEqual(save({"smart": "off"}).status_code, 200)
+        self.both(lambda: save({"target": self.plain.pk}), POLICY_STEPUP, 200)
+        site = BackupPolicy(name="site", scope="site", site=self.agent.site, config={})
+        self.protect(site)
+        resolver.invalidate()
+        self.assertEqual(self.guard()["lock_days"], 30)
+        self.both(
+            lambda: self.client.delete(f"/imaging/policies/{site.pk}/"),
+            POLICY_STEPUP,
+            204,
+        )
+
+    def test_policy_assignment(self):
+        policy = BackupPolicy(name="P", scope="assigned", config={})
+        self.protect(policy)
+        Profile.objects.filter(agent=self.agent).update(policy=policy)
+        resolver.invalidate()
+        # taken by another policy, then dropped from this one
+        self.client.force_authenticate(self.manager)
+        with patch(POLICY_STEPUP, return_value=None):
+            r = self.put_policy(
+                None, {}, name="Q", scope="assigned", agents=[self.agent.agent_id]
+            )
+        self.assertEqual((r.status_code, r.data["detail"]), (403, WEAKER))
+        self.both(
+            lambda: self.put_policy(policy.pk, {}, scope="assigned", agents=[]),
+            POLICY_STEPUP,
+            200,
+        )
+
+    def test_default_target_switch(self):
+        self.protect(self.default)
+        self.manager = self.create_user_with_roles(["can_edit_core_settings"])
+
+        def switch(target):
+            url = f"/imaging/targets/{target.pk}/"
+            return self.client.put(url, {"is_default": True}, format="json")
+
+        self.both(lambda: switch(self.plain), "imaging.views.stepup_denied", 200)
+        now = list(StorageTarget.objects.filter(is_default=True))
+        self.assertEqual(now, [self.plain])
+        # away from a target without a key nothing gets weaker
+        self.client.force_authenticate(self.manager)
+        self.assertEqual(switch(self.default).status_code, 200)
+        self.client.force_authenticate(self.john)
+        rows = {r["id"]: r for r in self.client.get("/imaging/targets/").json()}
+        self.assertIn("are encrypted", rows[self.default.pk]["storage_encryption"])
+        self.assertIn("No appl", rows[self.plain.pk]["storage_encryption"])
+
+    def test_membership_change_is_held(self):
+        tag = baker.make("groups.Tag", name="locked")
+        policy = BackupPolicy(name="T", scope="tag", tag=tag, config={})
+        self.protect(policy)
+        resolver.invalidate()
+        self.agent.tags.add(tag)
+        resolver.resolve_device(self.agent, cause="tag", author=self.john)
+        self.assertEqual(self.guard()["lock_days"], 30)
+        self.agent.tags.clear()
+        resolver.resolve_device(self.agent, cause="tag", author=self.john)
+        self.assertEqual(self.guard()["lock_days"], 30)
+        hold = resolver.effective(self.agent)["hold"]
+        self.assertEqual(
+            [(c["field"], c["proposed"]) for c in hold["changes"]],
+            [("protection", None)],
+        )
+        body = {"action": "confirm", "proposed_hash": hold["proposed_hash"]}
+        uri = f"/imaging/holds/{hold['id']}/confirm/"
+        self.both(lambda: self.client.post(uri, body, format="json"), STEPUP, 200)
+        self.assertIsNone(self.guard())
 
 
 class TestEventChain(TestCase):

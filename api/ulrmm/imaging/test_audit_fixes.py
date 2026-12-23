@@ -328,7 +328,7 @@ def test_lost_checks_end_or_start_again(admin, monkeypatch):  # noqa: F811
             **data,
         )
 
-    dead = job(operation="boot", status="running")
+    dead = job(operation="scrub", status="running")
     lost = job(operation="scrub", status="queued")
     # another worker still checks: nothing is known about the jobs
     with recovery_jobs.exclusive("checks", shared=True):

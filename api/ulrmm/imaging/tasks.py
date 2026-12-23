@@ -19,6 +19,7 @@ from .blocks import verify_point
 from .file_index import build_index
 from .recovery_jobs import purge_recovery
 from .driver_rollout import tick as driver_tick
+from .restore_tests import tick as restore_test_tick
 from .models import (
     LINUX_FILES_METHOD,
     NATIVE_RECEIVING_REASON,
@@ -33,6 +34,7 @@ from .models import (
     ImageStatus,
     ImagingEventPending,
     Profile,
+    RecoveryJob,
     RunStatus,
     StorageTarget,
     Transfer,
@@ -48,10 +50,12 @@ from .service import (
     capability,
     clear_alert,
     internal_available,
+    keep_blocks,
     next_run,
     queue_capture,
     set_status,
     suspended_hooks,
+    update_target,
     update_usage,
     usage_later,
 )
@@ -386,9 +390,16 @@ def _advance(profile_id, now):
 
 
 def _expire_uploads(now):
+    from .runs import expire
+
     stale = now - timedelta(days=1)
+    # a run that a user paused still reports; stale_runs ends a silent one
+    reporting = BackupRun.objects.filter(
+        image=OuterRef("pk"), status__in=OPEN_RUNS, updated_at__gte=stale
+    )
     with transaction.atomic():
         images = Image.objects.select_for_update(skip_locked=True).filter(
+            ~Exists(reporting),
             status=ImageStatus.UPLOADING,
             updated_at__lt=stale,
         )[:100]
@@ -402,7 +413,9 @@ def _expire_uploads(now):
                         "Imaging cleanup storage error for image %s", image.pk
                     )
                     continue
+                keep_blocks(image)
                 image.parts.all().delete()
+            expire(image)
             set_status(image, ImageStatus.FAILED, "Incomplete upload expired.")
             audit(image.agent, "imaging", f"Incomplete image {image.id} expired.")
             if image.agent_id:
@@ -422,12 +435,22 @@ def _remove(image, message):
     if image.locked_until and image.locked_until > timezone.now():
         audit(image.agent, "imaging", f"GC denied by retention lock on {image.pk}.")
         return False
+    # The caller's query may be older than its row lock; a restore or job that
+    # opened in between shows only now. A failed point has no reader.
+    if (
+        image.status == ImageStatus.VERIFIED
+        and Image.objects.filter(_restoring(timezone.now()), pk=image.pk).exists()
+    ):
+        return False
     try:
         remove_image_file(image)
     except OSError:
         logger.warning("Imaging cleanup storage error for image %s", image.pk)
         return False
-    agent = image.agent
+    agent, target_id = image.agent, image.target_id
+    if agent is None and target_id:
+        # no device is left whose usage would refresh the target
+        transaction.on_commit(lambda: update_target(target_id), robust=True)
     # Parts cascade; their blocks become orphans for the block sweep.
     image.delete()
     audit(agent, "imaging", message)
@@ -435,11 +458,21 @@ def _remove(image, message):
 
 
 def _restoring(now):
-    return Transfer.objects.filter(
-        image=OuterRef("pk"),
-        direction=Transfer.Direction.RESTORE,
-        expires_at__gt=now,
-        completed_at__isnull=True,
+    """An open restore or an unfinished recovery job reads the point. The end of
+    the grant or job bounds the hold, so an abandoned one does not keep it."""
+    return Exists(
+        Transfer.objects.filter(
+            image=OuterRef("pk"),
+            direction=Transfer.Direction.RESTORE,
+            expires_at__gt=now,
+            completed_at__isnull=True,
+        )
+    ) | Exists(
+        RecoveryJob.objects.filter(
+            image=OuterRef("pk"),
+            status__in=("queued", "preparing", "running"),
+            expires_at__gt=now,
+        )
     )
 
 
@@ -484,7 +517,7 @@ def prune_device(agent_pk, now, limit=PRUNE_LIMIT, keep=()):
         return 0
     points = list(
         Image.objects.filter(agent_id=agent_pk, status=ImageStatus.VERIFIED).annotate(
-            restoring=Exists(_restoring(now))
+            restoring=_restoring(now)
         )
     )
     rules, newest, _ = retention_plan(profile, profile.effective or {}, points, keep)
@@ -502,7 +535,7 @@ def prune_device(agent_pk, now, limit=PRUNE_LIMIT, keep=()):
                 delete_after__isnull=True,
             )
             .exclude(locked_until__gt=now)
-            .exclude(Exists(_restoring(now)))[:limit]
+            .exclude(_restoring(now))[:limit]
         ):
             # storage that refuses ends the device's turn: one failed try a tick
             if not _remove(image, f"Image {image.id} removed by retention."):
@@ -587,7 +620,8 @@ def _remove_deleted_devices(now):
                 updated_at__lt=now - timedelta(days=30),
                 protected=False,
             )
-            .exclude(locked_until__gt=now)[:20]
+            .exclude(locked_until__gt=now)
+            .exclude(_restoring(now))[:20]
         ):
             _remove(image, f"Image {image.id} of a deleted device removed.")
 
@@ -606,7 +640,7 @@ def _tombstones(now):
                 status__in=(ImageStatus.VERIFIED, ImageStatus.FAILED),
             )
             .exclude(locked_until__gt=now)
-            .exclude(Exists(_restoring(now)))[:20]
+            .exclude(_restoring(now))[:20]
         ):
             by = image.delete_requested_by or "a user"
             if not _remove(image, f"Image {image.id} deleted as requested by {by}."):
@@ -789,6 +823,10 @@ def imaging_tick():
         _reachable(False, now)
         return
     _reachable(True, now)
+    try:
+        restore_test_tick()
+    except Exception:
+        logger.exception("Imaging step restore tests failed")
     from .runs import stale_runs
 
     stale_runs(now)
@@ -880,6 +918,8 @@ def _watch_device(agent_pk, now):
             alert(agent, state, "quota_high", f"{used} of {quota} bytes used.")
         else:
             clear_alert(state, "quota_high")
+        if not vals.get("restore_test_days"):
+            clear_alert(state, "restore_test_failed")
         if "quota_exceeded" in state.alerts:
             # the claim raises it for the target of an open point, which a move keeps
             ids = {vals.get("target")} | set(

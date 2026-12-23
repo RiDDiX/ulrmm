@@ -65,9 +65,27 @@ def plan(points, keep_last, gfs, zone, open_ids):
     return rules
 
 
+def weakens(old, new):
+    """Whether new points lose encryption, zero knowledge or part of their lock."""
+    a, b = old.get("protection"), new.get("protection")
+    if not a:
+        return False
+    return (
+        not b
+        or (a["mode"] == "zk" and b["mode"] != "zk")
+        or b["lock_days"] < a["lock_days"]
+        or (
+            a["lock_days"] > 0
+            and a["lock_mode"] == "compliance"
+            and b["lock_mode"] != "compliance"
+        )
+    )
+
+
 def shortens(old, new):
     """Whether the effective settings `new` let retention keep less than `old`:
-    fewer points per rule, a shorter hold or a lower quota (0: none)."""
+    fewer points per rule, a shorter hold or a lower quota (0: none), or protect
+    new points less."""
 
     def counts(v):
         gfs = v.get("gfs") or {}
@@ -80,7 +98,8 @@ def shortens(old, new):
 
     a, b = counts(old), counts(new)
     return (
-        (b is not None and (a is None or any(y < x for x, y in zip(a, b))))
+        weakens(old, new)
+        or (b is not None and (a is None or any(y < x for x, y in zip(a, b))))
         or new.get("hold_days", 0) < old.get("hold_days", 0)
         or quota(new) < quota(old)
     )

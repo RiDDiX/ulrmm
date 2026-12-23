@@ -71,6 +71,8 @@ DEFAULTS = {
     "vss_writer_failure": "warn",
     "rpo_hours": 0,
     "alert_failures": 3,
+    # days between two restore tests on the server, 0: off
+    "restore_test_days": 0,
 }
 SCHEDULE_KEYS = ("schedule", "timezone", "min_spacing_minutes")
 SNAPSHOT_KEYS = {"client": "client", "site": "site", "group": "groups", "tag": "tags"}
@@ -274,6 +276,15 @@ def values(fields, agent) -> dict:
     return out
 
 
+def proposal(agent, profile, members, tab, files) -> dict:
+    """The values one membership set gives a device, and what protects its points."""
+    from .protection import guard
+
+    vals = values(compute(profile, members, tab, files)[0], agent)
+    found = guard(profile, members, vals["target"], tab)
+    return {**vals, "protection": found} if found else vals
+
+
 def _column_schedule(profile):
     if profile.schedule_time is None:
         return {"kind": "none"}
@@ -353,11 +364,14 @@ def _occurrence(effective, state, after, agent):
     return None
 
 
-def next_occurrence(effective, state, after, agent):
-    """The next due time in UTC, at least min_spacing after the newest point."""
+def next_occurrence(effective, state, after, agent, due=None):
+    """The next due time in UTC, at least min_spacing after the newest point;
+    `due` is an earlier one that has not run yet."""
     occurrence = _occurrence(effective, state, after, agent)
     if occurrence is None:
         return None
+    if due:
+        occurrence = min(occurrence, due)
     newest = (
         Image.objects.filter(agent=agent)
         .order_by("-created_at")
@@ -490,8 +504,8 @@ def _hold(agent, profile, state, current, cause, author, tab, groups, files):
 
     from .service import agent_allowed, audit
 
-    held = values(compute(profile, state.memberships, tab, files)[0], agent)
-    proposed = values(compute(profile, current, tab, files)[0], agent)
+    held = proposal(agent, profile, state.memberships, tab, files)
+    proposed = proposal(agent, profile, current, tab, files)
     held_hash, proposed_hash = digest(held), digest(proposed)
     hold = (
         PolicyChangeHold.objects.select_for_update()
@@ -525,17 +539,22 @@ def _hold(agent, profile, state, current, cause, author, tab, groups, files):
             author = refused[0] if refused else None
     else:
         editors_ok = author is not None and may(author)
-    # less retention never applies by itself, whoever causes it (contract 4.1)
+    # less retention or protection never applies by itself, whoever causes it
+    # (contract 4.1)
     editors_ok = editors_ok and not shortens(held, proposed)
     # while a change is held nothing applies by itself, whoever causes the next event
     if hold is None:
         if held_hash == proposed_hash or editors_ok:
             return current
+        known = {proposed_hash}
+        if held.get("protection") == proposed.get("protection"):
+            # rejected before the protection was part of the hash
+            known.add(digest({k: v for k, v in proposed.items() if k != "protection"}))
         if PolicyChangeHold.objects.filter(
             agent=agent,
             status=HoldStatus.REJECTED,
             confirmed_by__isnull=False,
-            proposed_hash=proposed_hash,
+            proposed_hash__in=known,
         ).exists():
             return state.memberships
     elif held_hash == proposed_hash:
@@ -706,8 +725,8 @@ def _hold_view(agent, profile, state, tab, files):
     ).first()
     if hold is None:
         return None
-    held = values(compute(profile, state.memberships, tab, files)[0], agent)
-    proposed = values(compute(profile, hold.proposed_memberships, tab, files)[0], agent)
+    held = proposal(agent, profile, state.memberships, tab, files)
+    proposed = proposal(agent, profile, hold.proposed_memberships, tab, files)
     return {
         "id": hold.pk,
         "cause": hold.cause,
@@ -716,26 +735,28 @@ def _hold_view(agent, profile, state, tab, files):
         # what the hold applies now, so a confirm binds to the change it shows
         "proposed_hash": digest(proposed),
         "changes": [
-            {"field": k, "held": held[k], "proposed": proposed[k]}
-            for k in held
-            if held[k] != proposed[k]
+            {"field": k, "held": held.get(k), "proposed": proposed.get(k)}
+            for k in {**held, **proposed}
+            if held.get(k) != proposed.get(k)
         ],
     }
 
 
-def hold_shortens(agent, hold):
-    """Whether confirming a held change lets retention keep less."""
+def hold_sides(agent, hold):
+    """(held, proposed) values of a held change."""
     profile, state = rows(agent)
     tab, files = table(), _files(agent)
-    held = values(compute(profile, state.memberships, tab, files)[0], agent)
-    proposed = values(compute(profile, hold.proposed_memberships, tab, files)[0], agent)
-    return shortens(held, proposed)
+    return tuple(
+        proposal(agent, profile, members, tab, files)
+        for members in (state.memberships, hold.proposed_memberships)
+    )
 
 
 def live_hash(agent, profile, hold, tab):
     """The proposed_hash of a hold's view, for answers that show only the hold."""
-    proposed = compute(profile, hold.proposed_memberships, tab, _files(agent))[0]
-    return digest(values(proposed, agent))
+    return digest(
+        proposal(agent, profile, hold.proposed_memberships, tab, _files(agent))
+    )
 
 
 def effective(agent, profile=None, state=None) -> dict:

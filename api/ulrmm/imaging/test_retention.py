@@ -10,13 +10,29 @@ from zoneinfo import ZoneInfo
 from django.conf import settings
 from django.test import SimpleTestCase, override_settings
 from django.utils import timezone
+from model_bakery import baker
 
 from logs.models import AuditLog
 from ulrmm.test import LOCMEM_CACHE
 
-from .models import Image, ImageStatus, Profile, StorageTarget, Transfer
+from .models import (
+    Image,
+    ImageStatus,
+    Profile,
+    RecoveryJob,
+    StorageTarget,
+    Transfer,
+)
 from .retention import plan
-from .tasks import _batch, _tombstones, imaging_tick, prune_device
+from .tasks import (
+    DEVICE_DELETED,
+    _batch,
+    _remove,
+    _remove_deleted_devices,
+    _tombstones,
+    imaging_tick,
+    prune_device,
+)
 from .test_poll import PollBase
 
 BERLIN = ZoneInfo("Europe/Berlin")
@@ -243,6 +259,38 @@ class TestPrune(PollBase):
         update_usage(self.agent, state)
         self.assertEqual(state.usage, {str(a.target_id): 12})
 
+    def test_points_of_a_deleted_device_count_on_the_target(self):
+        from .models import DeviceBackupState, ImageBlock, ImagePart
+        from .service import backup_rows, update_usage
+        from .storage import directory
+        from .tasks import DEVICE_DELETED, _remove_deleted_devices
+
+        # claimed while empty, so the block row needs no file
+        with directory():
+            pass
+        left = self.make(ImageStatus.VERIFIED, 2)
+        block = baker.make(
+            ImageBlock, destination="images", namespace="n", size=1, stored_size=500
+        )
+        ImagePart.objects.create(image=left, index=0, block=block)
+        Image.objects.filter(pk=left.pk).update(
+            agent=None,
+            reason=DEVICE_DELETED,
+            updated_at=timezone.now() - timedelta(days=31),
+        )
+        target = StorageTarget.objects.get(pk=left.target_id)
+        DeviceBackupState.objects.filter(agent=self.agent).update(
+            usage={str(target.pk): 0}
+        )
+        update_usage(self.agent, backup_rows(self.agent)[1])
+        target.refresh_from_db()
+        self.assertEqual(target.used_bytes, 500)
+        with self.captureOnCommitCallbacks(execute=True):
+            _remove_deleted_devices(timezone.now())
+        self.assertFalse(Image.objects.filter(pk=left.pk).exists())
+        target.refresh_from_db()
+        self.assertEqual(target.used_bytes, 0)
+
 
 class TestRetentionReview(TestPrune):
     def test_delete_frees_the_quota(self):
@@ -398,6 +446,50 @@ class TestRetentionReview(TestPrune):
         ):
             prune_device(self.agent.pk, timezone.now())
         self.assertTrue(Image.objects.filter(pk=opened.pk).exists())
+
+    def test_no_delete_path_takes_a_point_from_a_recovery_job(self):
+        self.keep(keep_last=1, gfs={**GFS, "daily": 0, "weekly": 0, "monthly": 0})
+        now = timezone.now()
+        old = self.make(ImageStatus.VERIFIED, 3)
+        due = self.make(
+            ImageStatus.VERIFIED, 2, delete_after=now - timedelta(minutes=1)
+        )
+        self.make(ImageStatus.VERIFIED, 1)
+        orphan = self.make(ImageStatus.VERIFIED, 40, reason=DEVICE_DELETED)
+        Image.objects.filter(pk=orphan.pk).update(agent=None)
+        held = {old.pk, due.pk, orphan.pk}
+
+        def sweep():
+            prune_device(self.agent.pk, now)
+            _tombstones(now)
+            _remove_deleted_devices(now)
+            return held & set(Image.objects.values_list("pk", flat=True))
+
+        for operation, status in (
+            ("restore", "running"),
+            ("export", "queued"),
+            ("push", "preparing"),
+            ("scrub", "running"),
+        ):
+            RecoveryJob.objects.all().delete()
+            for pk in held:
+                RecoveryJob.objects.create(
+                    image_id=pk,
+                    operation=operation,
+                    status=status,
+                    actor="x",
+                    expires_at=now + timedelta(hours=1),
+                )
+            with self.subTest(operation=operation):
+                self.assertEqual(sweep(), held)
+                r = self.client.delete(f"{self.uri}images/{old.pk}/")
+                self.assertEqual(r.status_code, 409)
+                self.assertIn("in progress", str(r.json()))
+                # a row chosen before the job opened
+                self.assertFalse(_remove(old, "x"))
+        # the end of an abandoned job frees the point
+        RecoveryJob.objects.update(expires_at=now - timedelta(seconds=1))
+        self.assertEqual(sweep(), set())
 
     def test_preview_of_a_cleared_zone_uses_the_device_zone(self):
         from . import resolver

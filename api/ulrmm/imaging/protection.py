@@ -93,8 +93,17 @@ class Options(Limits):
     lock_days = serializers.IntegerField(min_value=0, max_value=36500, default=0)
 
 
-def select_rule(profile, members, target):
-    tab = resolver.table()
+def _keyed(model):
+    return model.objects.filter(storage_key__isnull=False).in_bulk()
+
+
+def keyed():
+    """The policies and the targets that hold a key, by id."""
+    return _keyed(BackupPolicy), _keyed(StorageTarget)
+
+
+def _merge(profile, members, target, tab, policies):
+    """(rule, options, refused); `refused` when the target allows no such key."""
     candidates = [
         tab["global"],
         tab["client"].get(members.get("client")),
@@ -103,15 +112,13 @@ def select_rule(profile, members, target):
         tab["policies"].get(profile.policy_id),
     ]
     ids = [p["id"] for p in candidates if p]
-    policies = BackupPolicy.objects.filter(
-        pk__in=ids, storage_key__isnull=False
-    ).in_bulk()
     policy = next((policies[pk] for pk in reversed(ids) if pk in policies), None)
     base = target if target and target.storage_key_id else None
     rule = policy or base
     if not rule:
-        return None, {}
+        return None, {}, False
     options = rule.protection.copy()
+    refused = False
     if base and policy:
         if "capture" in base.protection:
             defaults = base.protection["capture"]
@@ -126,9 +133,32 @@ def select_rule(profile, members, target):
         options["lock_days"] = max(options["lock_days"], base.protection["lock_days"])
         if base.protection["lock_mode"] == "compliance":
             options["lock_mode"] = "compliance"
-        if base.protection["mode"] == "zk" and options["mode"] != "zk":
-            raise ValidationError("This target requires zero-knowledge encryption.")
+        refused = base.protection["mode"] == "zk" and options["mode"] != "zk"
+    return rule, options, refused
+
+
+def select_rule(profile, members, target):
+    rule, options, refused = _merge(
+        profile, members, target, resolver.table(), _keyed(BackupPolicy)
+    )
+    if refused:
+        raise ValidationError("This target requires zero-knowledge encryption.")
     return rule, options
+
+
+def guard(profile, members, target_id, tab, rows=None):
+    """How the next points of a device are protected, None without encryption."""
+    policies, targets = rows or keyed()
+    target = targets.get(resolver.target_of(tab, target_id)["id"])
+    rule, options, refused = _merge(profile, members, target, tab, policies)
+    if not rule:
+        return None
+    return {
+        # a refused combination stores nothing, so leaving it still leaves zk
+        "mode": "zk" if refused else options["mode"],
+        "lock_days": options["lock_days"],
+        "lock_mode": options["lock_mode"],
+    }
 
 
 def _admin(request):

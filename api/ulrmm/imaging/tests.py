@@ -17,7 +17,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 from django.conf import settings
-from django.db import OperationalError
+from django.db import DatabaseError, OperationalError, connection, transaction
 from django.db.models.query import QuerySet
 from django.test import override_settings
 from django.utils import timezone
@@ -1258,11 +1258,79 @@ class StorageRootTests(ULRMMTestCase):
             f"&& sudo chmod 0700 {self.default}",
         )
 
+    def test_a_new_store_ends_its_runs_and_starts_the_usage_again(self):
+        from .models import BackupRun, DeviceBackupState, Profile
+
+        agent = baker.make("agents.Agent", plat="linux")
+        target = StorageTarget.objects.create(name="fleet", used_bytes=80_000)
+        now = timezone.now()
+        due = now + timedelta(hours=700)
+        baker.make(
+            Profile,
+            agent=agent,
+            target=target,
+            effective={"schedule": {"kind": "interval", "hours": 720}},
+            next_run=due,
+        )
+        daily = baker.make(
+            Profile,
+            agent=baker.make("agents.Agent"),
+            effective={"schedule": {"kind": "daily", "time": "02:00"}},
+            next_run=due,
+        )
+        baker.make(
+            DeviceBackupState,
+            agent=agent,
+            usage={str(target.pk): 80_000},
+            last_success_at=now,
+            schedule_since=now - timedelta(days=90),
+            new_bytes_history={str(target.pk): [10] * 5},
+        )
+        done = self._point(status=ImageStatus.VERIFIED, offset=1, size=1, agent=agent)
+        self._stored(self.default, done)
+        point = self._point(status=ImageStatus.UPLOADING, offset=1, agent=agent)
+        runs = [
+            BackupRun.objects.create(image=image, trigger="manual", status=status)
+            for image, status in (
+                (point, "running"),
+                (point, "deferred"),
+                (done, "succeeded"),
+            )
+        ]
+        self.assertTrue(self._check(self.default)[1]["configured"])
+        shutil.rmtree(self.default)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self._start_new(self._folder("fresh"))
+        self.assertEqual(response.status_code, 200, response.content)
+        for run, status in zip(runs, ("failed", "failed", "succeeded")):
+            run.refresh_from_db()
+            self.assertEqual(run.status, status)
+        self.assertIsNotNone(runs[0].ended_at)
+        self.assertIn("was replaced", runs[0].reason)
+        target.refresh_from_db()
+        state = DeviceBackupState.objects.get(agent=agent)
+        self.assertEqual(
+            (target.used_bytes, state.usage, state.last_success_at, state.alerts),
+            (0, {}, None, {}),
+        )
+        # no alert before the next backup can run, no "abnormal" first full one
+        self.assertEqual(state.new_bytes_history, {})
+        self.assertGreaterEqual(state.schedule_since, now)
+        self.assertLessEqual(Profile.objects.get(agent=agent).next_run, timezone.now())
+        daily.refresh_from_db()
+        self.assertEqual(daily.next_run, due)
+
     def test_a_new_store_replaces_a_dead_disk_and_retires_its_points(self):
         agent = baker.make("agents.Agent", plat="linux")
         point = self._point(status=ImageStatus.VERIFIED, offset=1, size=1, agent=agent)
         self._stored(self.default, point)
-        native = self._point(status=ImageStatus.VERIFIED, native={}, agent=agent)
+        native = self._point(
+            status=ImageStatus.VERIFIED,
+            native={},
+            agent=agent,
+            locked_until=timezone.now() + timedelta(days=5),
+            protection={"lock_mode": "compliance"},
+        )
         block = baker.make(
             "imaging.ImageBlock",
             destination="fleet",
@@ -1295,6 +1363,8 @@ class StorageRootTests(ULRMMTestCase):
         self.assertEqual(refused.status_code, 400)
         self.assertIn("empty folder", refused.json()["path"][0])
 
+        # the rows above are part of this transaction, a request starts without any
+        connection.check_constraints()
         response = self._start_new(fresh)
         self.assertEqual(response.status_code, 200, response.content)
         data = response.json()
@@ -1317,6 +1387,11 @@ class StorageRootTests(ULRMMTestCase):
         grant.refresh_from_db()
         self.assertLessEqual(grant.expires_at, timezone.now())
         self.assertFalse(ImagePart.objects.exists() or ImageBlock.objects.exists())
+        # the lock itself is back
+        block = baker.make("imaging.ImageBlock", size=1, stored_size=1)
+        ImagePart.objects.create(image=native, index=0, block=block)
+        with self.assertRaises(DatabaseError), transaction.atomic():
+            ImagePart.objects.all().delete()
         new_store = CoreSettings.objects.get().imaging_store_id
         self.assertNotEqual(new_store, store)
         self.assertEqual(Path(fresh, MARKER).read_text().strip(), new_store)

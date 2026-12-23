@@ -93,6 +93,42 @@ class TestBackupAlerts(RunBase):
             sent.call_args.args[0]["dedupe_key"], f"backup:quota90:{target}"
         )
 
+    def test_watch_during_an_upload_counts_its_data_once(self):
+        from model_bakery import baker
+
+        from .blocks import _over_quota
+        from .models import ImageBlock, ImagePart, ImageStatus
+
+        self.save(quota_bytes=100_000)
+        stored = self.queue()
+        stored.status = ImageStatus.VERIFIED
+        stored.save(update_fields=["status"])
+        image = self.claim()
+        image.status, image.new_bytes = ImageStatus.UPLOADING, 5_000
+        image.save(update_fields=["status", "new_bytes"])
+        for index, (size, points) in enumerate(
+            ((90_000, [stored]), (1_000, [stored, image]), (5_000, [image]))
+        ):
+            block = baker.make(
+                ImageBlock,
+                destination="images",
+                namespace="n",
+                digest=f"{index:064x}",
+                size=1,
+                stored_size=size,
+            )
+            for point in points:
+                ImagePart.objects.create(image=point, index=index, block=block)
+        DeviceBackupState.objects.filter(agent=self.agent).update(
+            alerts={"quota_high": 0}
+        )
+        StorageTarget.objects.filter(pk=image.target_id).update(quota_bytes=100_000)
+        imaging_watch()
+        self.assertEqual(self.state().usage, {str(image.target_id): 91_000})
+        self.assertFalse(_over_quota(image))
+        image.new_bytes = 9_001
+        self.assertTrue(_over_quota(image))
+
     def fill(self, target):
         from model_bakery import baker
 

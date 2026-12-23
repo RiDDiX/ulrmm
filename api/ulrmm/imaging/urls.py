@@ -31,6 +31,10 @@ urlpatterns = [
     path("agents/<str:agent_id>/effective/", views.device_effective),
     path("agents/<str:agent_id>/check/", views.device_check),
     path("agents/<str:agent_id>/hooks/confirm/", views.device_hooks_confirm),
+    path(
+        "agents/<str:agent_id>/restore-tests/<uuid:pk>/screenshot/",
+        views.restore_test_screenshot,
+    ),
     path("agents/<str:agent_id>/runs/", views.runs),
     path("agents/<str:agent_id>/runs/<uuid:run_id>/", views.runs),
     path("agents/<str:agent_id>/runs/<uuid:run_id>/cancel/", views.run_cancel),
