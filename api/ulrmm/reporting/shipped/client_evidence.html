@@ -1,0 +1,155 @@
+{% set report = data_sources.evidence %}
+{= To translate the report, copy the template and change the texts below. =}
+{% set status = {
+  "ok": "OK",
+  "problem": "Problem",
+  "unknown": "Unknown",
+  "not_used": "Not used",
+  "not_permitted": "Not included",
+} %}
+{% set platforms = {
+  "windows": "Windows",
+  "linux": "Linux",
+  "darwin": "macOS",
+  "freebsd": "FreeBSD",
+} %}
+{% set reasons = {
+  "open_updates": "Critical, important or security updates are open",
+  "failed_updates": "Updates failed to install",
+  "restart_pending": "Restart pending",
+  "managed_elsewhere": "Updates are managed outside this system",
+  "not_rated": "Open updates without a security rating",
+  "not_encrypted": "Not encrypted",
+  "protection_suspended": "Encrypted, but protection is suspended",
+  "read_failed": "The state could not be read",
+  "root_not_confirmed": "Encrypted volumes found, system volume not confirmed",
+  "protection": "Protection incomplete",
+  "not_confirmed": "The state is not confirmed",
+  "not_assessed": "Not assessed on this platform",
+  "never_rotated": "Password never rotated",
+  "rotation_overdue": "Rotation overdue",
+  "rotation_failed": "The last rotation failed",
+  "not_escrowed": "No stored password",
+  "account_changed": "The policy names another account since the last rotation",
+  "no_verified_backup": "No verified backup",
+  "backup_old": "The newest verified backup is too old",
+  "last_run_failed": "The last backup run failed",
+  "unusual_size": "Unusual amount of new data, not reviewed",
+  "volumes_missing": "Selected volumes are missing in the backup",
+  "boot_failed": "The restore test failed",
+  "boot_test_due": "No passed restore test within the limit",
+  "never_reported": "The device never reported",
+  "no_data": "No data collected",
+  "outdated": "The last fact or contact is too old",
+  "not_supported": "Not supported on this platform",
+  "not_set_up": "Not set up",
+} %}
+{% set boot = {
+  "not_scheduled": "Not scheduled",
+  "passed": "Passed",
+  "failed": "Failed",
+  "no_result": "No result",
+  "never": "Not tested yet",
+} %}
+{% set titles = {
+  "patches": "Patches",
+  "encryption": "Disk encryption",
+  "protection": "Antivirus and firewall",
+  "laps": "Local administrator password",
+  "backups": "Verified backups",
+} %}
+{% set sources = {
+  "patches": "Open updates from the last complete update scan of each device. Ignored updates and drivers do not count as open. On FreeBSD only packages are checked, not the base system.",
+  "encryption": "BitLocker, FileVault and LUKS state as reported by each device. On Windows every reported volume must be encrypted.",
+  "protection": "Antivirus and firewall state from the last health report of each device. Linux and FreeBSD devices are not assessed.",
+  "laps": "Rotation of the managed local administrator password, compared with the policy of the site.",
+  "backups": "The newest backup whose stored data was read back and matched its checksums, and the last restore test.",
+} %}
+{% set columns = {
+  "patches": [["critical", "Critical"], ["important", "Important"], ["security", "Unrated security"], ["other", "Other"], ["failed", "Failed"], ["ignored", "Ignored"]],
+  "encryption": [["key_stored", "Recovery key stored"]],
+  "protection": [],
+  "laps": [["days", "Age in days"]],
+  "backups": [["points", "Points"], ["verified_at", "Verified"], ["locked_until", "Locked until"], ["boot", "Restore test"]],
+} %}
+{% macro cell(value) %}{% if value is none or value is undefined or value == "" %}-{% elif value is boolean %}{{ "Yes" if value else "No" }}{% else %}{{ value|e }}{% endif %}{% endmacro %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Evidence report - {{ report.client }}</title>
+<style>{{ css }}</style>
+</head>
+<body>
+<h1>Evidence report</h1>
+<p class="client">{{ report.client }}</p>
+<p>State at {{ report.generated_at }} ({{ report.timezone }})</p>
+<p>{{ report.total }} devices. Sites: {% for site in report.sites %}{{ site.name }}{% if not loop.last %}, {% endif %}{% else %}none{% endfor %}</p>
+{% if report.never_reported %}<p>{{ report.never_reported }} of these devices never reported to the server.</p>{% endif %}
+{% if report.limited %}<p class="note">This report covers only the sites that the person running it may see.</p>{% endif %}
+
+<h2>Summary</h2>
+<table class="summary">
+<thead><tr><th>Section</th><th class="number">OK</th><th class="number">Problem</th><th class="number">Unknown</th><th class="number">Not used</th><th class="number">Devices</th></tr></thead>
+<tbody>
+{% for section in report.sections %}
+<tr><td>{{ titles[section.key] }}</td>
+{% if section.permitted %}<td class="number">{{ section.counts.ok }}</td><td class="number">{{ section.counts.problem }}</td><td class="number">{{ section.counts.unknown }}</td><td class="number">{{ section.counts.not_used }}</td><td class="number">{{ report.total }}</td>
+{% else %}<td colspan="5">Not included: the person running this report may not see these facts.</td>{% endif %}</tr>
+{% endfor %}
+</tbody>
+</table>
+
+<h2>Limits used in this report</h2>
+<ul>
+<li>Facts and last contact older than {{ report.limits.stale_days }} days are unknown.</li>
+<li>Antivirus signatures may be {{ report.limits.signature_days }} days old.</li>
+<li>A password rotation may be {{ report.limits.laps_grace_days }} days late.</li>
+<li>The newest verified backup may be {{ report.limits.backup_days }} days old.</li>
+<li>The last passed restore test may be {{ report.limits.boot_test_days }} days old.</li>
+</ul>
+<p class="note">This report lists facts collected by the management server at the time shown. It is evidence for a review, not a statement of compliance. Unknown means that no current fact is available. Verified backup means that the stored data was read back and matched its checksums; it is not a restore test.</p>
+
+{% for section in report.sections %}
+<h2>{{ titles[section.key] }}</h2>
+{% if not section.permitted %}
+<p>Not included: the person running this report may not see these facts.</p>
+{% else %}
+<p class="source">{{ sources[section.key] }}</p>
+{% if not report.total %}
+<p>No devices.</p>
+{% elif not section.exceptions %}
+<p>No exceptions among {{ report.total }} devices.{% if section.counts.not_used %} Not used on {{ section.counts.not_used }} of them.{% endif %}</p>
+{% else %}
+<table>
+<thead><tr><th class="device">Device</th><th class="site">Site</th><th class="short">Platform</th><th class="short">Status</th><th>Reason</th>{% for name, title in columns[section.key] %}<th class="{{ "time" if name in ["verified_at", "locked_until", "boot"] else "count" }}">{{ title }}</th>{% endfor %}<th class="time">Fact from</th>{% if section.key in ["encryption", "protection"] %}<th class="detail">Detail</th>{% endif %}</tr></thead>
+<tbody>
+{% for row in section.exceptions %}
+<tr><td class="name">{{ row.name }}</td><td class="name">{{ row.site }}</td><td>{{ platforms.get(row.plat, "Other") }}</td><td class="{{ row.status }}">{{ status[row.status] }}</td>
+<td>{% for code in row.codes %}{{ reasons[code] }}{% if code in ["volumes_missing", "managed_elsewhere"] %} ({{ row.detail }}){% endif %}{% if not loop.last %}; {% endif %}{% endfor %}</td>
+{% for name, title in columns[section.key] %}<td>{% if name == "boot" and row.boot %}{{ boot[row.boot] }} {{ row.boot_at }}{% else %}{{ cell(row[name]) }}{% endif %}</td>{% endfor %}
+<td>{{ cell(row.at) }}</td>{% if section.key in ["encryption", "protection"] %}<td class="name">{{ cell(row.detail) }}</td>{% endif %}</tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+{% endif %}
+{% endfor %}
+
+<h2>All devices</h2>
+{% if report.devices %}
+<p class="source">The time below a status is the time of the fact.</p>
+<table>
+<thead><tr><th class="device">Device</th><th>Site</th><th class="short">Platform</th><th class="fact">Last contact</th>{% for section in report.sections %}<th class="fact">{{ titles[section.key] }}</th>{% endfor %}</tr></thead>
+<tbody>
+{% for device in report.devices %}
+<tr><td class="name">{{ device.name }}</td><td class="name">{{ device.site }}</td><td>{{ platforms.get(device.plat, "Other") }}</td><td>{{ cell(device.last_seen) }}</td>
+{% for section in report.sections %}{% set fact = device[section.key] %}<td><span class="{{ fact.status }}">{{ status[fact.status] }}</span>{% if fact.at %}<br><small>{{ fact.at }}</small>{% endif %}{% if fact.boot and fact.boot != "not_scheduled" %}<br><small>Restore test: {{ boot[fact.boot] }}</small>{% endif %}</td>{% endfor %}</tr>
+{% endfor %}
+</tbody>
+</table>
+{% else %}
+<p>No devices.</p>
+{% endif %}
+</body>
+</html>

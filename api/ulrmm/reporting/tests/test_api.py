@@ -149,6 +149,8 @@ class TestPermissions(AssetRootMixin, ULRMMTestCase):
 class TestReportTemplates(ULRMMTestCase):
     def setUp(self):
         self.authenticate()
+        # the shipped template of the migration
+        ReportTemplate.objects.all().delete()
 
     def test_list_and_filter(self):
         r = self.client.get(f"{base_url}/templates/")
@@ -607,6 +609,8 @@ class TestExportImport(AssetRootMixin, ULRMMTestCase):
     def setUp(self):
         super().setUp()
         self.authenticate()
+        # the shipped template of the migration
+        ReportTemplate.objects.all().delete()
         self.import_url = f"{base_url}/templates/import/"
 
     def test_export(self):

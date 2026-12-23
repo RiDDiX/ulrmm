@@ -1253,14 +1253,15 @@ def build_queryset(
         fields = [name for name in _names(key, data_source[key]) if name not in defer]
         if "id" not in fields:
             fields.append("id")
-    elif defer:
-        fields = [
-            field.name
-            for field in model._meta.concrete_fields
-            if field.name not in defer or field.primary_key
-        ]
     else:
-        fields = []
+        # names the query does not spell out get the same secret field check
+        readable = [
+            field
+            for field in model._meta.concrete_fields
+            if can_read(model._meta.label, field.name, unrestricted=True)
+            and (field.name not in defer or field.primary_key)
+        ]
+        fields = [field.name if defer else field.attname for field in readable]
     rows = queryset.values(*fields)
 
     custom_fields = data_source.get("custom_fields")
@@ -1328,6 +1329,22 @@ def _statement_timeout():
             )
 
 
+def _builtin_source(
+    query: Dict[str, Any], client: Any, user: Optional["User"]
+) -> DatabaseRow:
+    """A data source whose facts and permissions are fixed in code."""
+    from .evidence import client_evidence
+
+    options = {key: value for key, value in query.items() if key != "builtin"}
+    if "model" in options:
+        raise ResolveModelException("A data source takes either model or builtin")
+    if query["builtin"] != "client_evidence":
+        raise ResolveModelException(
+            f"Unknown built-in data source {query['builtin']!r}"
+        )
+    return client_evidence(options, client, user)
+
+
 def process_data_sources(
     variables: dict[str, Any],
     limit_query_results: Optional[int] = None,
@@ -1341,6 +1358,11 @@ def process_data_sources(
         if isinstance(query, dict):
             _check_deadline()
             with _statement_timeout():
+                if "builtin" in query:
+                    data_sources[name] = _builtin_source(
+                        query, variables.get("client"), user
+                    )
+                    continue
                 data_sources[name] = build_queryset(
                     data_source=resolve_model(data_source=query),
                     limit=limit_query_results,
@@ -1962,9 +1984,11 @@ def run_report(
     format: str = "html",
     user: Optional["User"] = None,
     schedule: Optional[Model] = None,
+    run_by: Optional["User"] = None,
 ) -> Tuple[Union[str, bytes, None], Optional[str], Model]:
     """Render, convert and record one run. Never raises for report errors.
 
+    user gives the role scope, run_by the person in the history (default: user).
     Returns (output, error, history): text for html and plaintext, bytes for
     pdf. Exactly one history row is written per run.
     """
@@ -1989,9 +2013,11 @@ def run_report(
                 output = generate_pdf(output)
     except Exception as error:
         message = report_error_message(error)
-        return None, message, _history(template, user, schedule, error=message)
+        history = _history(template, run_by or user, schedule, error=message)
+        return None, message, history
 
-    return output, None, _history(template, user, schedule, report_data=html)
+    history = _history(template, run_by or user, schedule, report_data=html)
+    return output, None, history
 
 
 def build_report_link(id: int, format: str) -> str:
@@ -2050,22 +2076,26 @@ def run_refusal(user: "User") -> Optional[str]:
 def run_scheduled_report(
     schedule: Model, user: Optional["User"] = None
 ) -> Tuple[Model, Optional[str]]:
-    """Run a schedule with its owner's role scope, or with user's on demand.
+    """Run a schedule with its owner's role scope, or on demand for user.
 
     Schedules without an owner run unscoped. A user who may no longer run
-    reports gets a failed run and no email.
+    reports gets a failed run and no email. On demand a superuser gets the
+    planned run; anyone else runs in their own scope, and that run is not linked
+    to a schedule of someone else, whose owner could read it in the history.
     """
     template = schedule.report_template
-    if user is None:
-        user = getattr(schedule, "owner", None)
+    owner = getattr(schedule, "owner", None)
+    planned = user is None or user == owner or has_superuser_rights(user)
+    scope = owner if planned else user
+    linked = schedule if planned else None
 
-    error = run_refusal(user) if user is not None else None
+    error = run_refusal(scope) if scope is not None else None
     if error:
         logger.info(f"reporting: schedule {schedule.pk} skipped: {error}")
-        output, history = None, _history(template, user, schedule, error=error)
+        output, history = None, _history(template, user or scope, linked, error=error)
     else:
         output, error, history = run_report(
-            template, schedule.dependencies, schedule.format, user, schedule
+            template, schedule.dependencies, schedule.format, scope, linked, user
         )
 
     schedule.last_run = djangotime.now()

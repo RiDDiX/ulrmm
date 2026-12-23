@@ -1,0 +1,34 @@
+@page {
+  size: A4 landscape;
+  margin: 14mm 12mm 16mm;
+  @bottom-left { content: "Evidence report"; font: 8pt sans-serif; color: #555; }
+  @bottom-right { content: "Page " counter(page) " of " counter(pages); font: 8pt sans-serif; color: #555; }
+}
+body { font: 9pt/1.4 "Helvetica Neue", Arial, "Liberation Sans", "DejaVu Sans", sans-serif; color: #1c1c1c; background: #fff; }
+h1 { font-size: 20pt; margin: 0; }
+h2 { font-size: 13pt; margin: 18pt 0 4pt; break-after: avoid; }
+p { margin: 3pt 0; }
+.source { break-after: avoid; }
+ul { margin: 3pt 0; padding-left: 14pt; }
+.client { font-size: 14pt; }
+.note { border-left: 3pt solid #888; padding: 2pt 0 2pt 8pt; margin: 8pt 0; }
+table { width: 100%; table-layout: fixed; border-collapse: collapse; margin: 6pt 0; font-size: 8pt; }
+.summary { width: 60%; }
+.summary, .summary th { font-size: 9pt; }
+th, td { text-align: left; vertical-align: top; padding: 3pt 5pt; border-bottom: 0.5pt solid #ccc; }
+th { font-size: 7pt; background: #f0f0f0; border-bottom: 1pt solid #888; }
+tr { break-inside: avoid; }
+small { color: #555; }
+.number { text-align: right; }
+.summary .number { width: 18mm; }
+.name { overflow-wrap: anywhere; }
+.device { width: 32mm; }
+.site { width: 22mm; }
+.short { width: 16mm; }
+.count { width: 14mm; }
+.time { width: 19mm; }
+.fact { width: 28mm; }
+.detail { width: 48mm; }
+.problem { color: #a31515; font-weight: bold; }
+.unknown { color: #7a5200; font-weight: bold; }
+.ok { color: #1b6e2e; }

@@ -16,6 +16,7 @@ _READABLE_BY_APP = {
     "checks": "Check CheckResult CheckHistory",
     "clients": "Client ClientCustomField Site SiteCustomField",
     "core": "GlobalKVStore",
+    "imaging": "RestoreTest",
     "logs": "AuditLog DebugLog PendingAction",
     "software": "ChocoSoftware InstalledSoftware",
     "winupdate": "WinUpdate WinUpdatePolicy",
@@ -38,7 +39,13 @@ SECRET_FIELDS = {
     # webhook URLs, headers and bodies carry tokens
     "core.URLAction": frozenset(("pattern", "rest_body", "rest_headers")),
     "scripts.Script": frozenset(("env_vars",)),
+    "logs.PendingAction": frozenset(("payload",)),
     "alerts.AlertTemplate": frozenset(("action_env_vars", "resolved_action_env_vars")),
+    # the screenshot needs the restore right and a two-factor code in the
+    # dashboard, the point leads to its storage target and key
+    "imaging.RestoreTest": frozenset(("screenshot", "image")),
+    # reports without a client limit reach the points of a device
+    "imaging.StorageKey": frozenset(("wrapped", "kdf", "verifier")),
 }
 # a safety net for fields added later
 SECRET_FIELD_NAME = re.compile(r"password|secret|token|api_key")

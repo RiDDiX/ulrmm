@@ -1,0 +1,16 @@
+# Facts of the selected client's devices. The numbers are days.
+data_sources:
+  evidence:
+    builtin: client_evidence
+    # facts and last contact older than this are unknown
+    stale_days: 14
+    # age of the antivirus signatures
+    signature_days: 7
+    # added to the rotation interval of the local administrator policy
+    laps_grace_days: 7
+    # age of the newest verified backup
+    backup_days: 7
+    # age of the last passed restore test
+    boot_test_days: 35
+    # for example Europe/Berlin; empty uses the server's time zone
+    timezone: ""
