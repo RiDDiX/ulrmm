@@ -1,5 +1,11 @@
 # Server changelog
 
+## 2.23.12.2026 (2026-12-23)
+
+- Updates: the notice at the top of the dashboard stayed after an update from a signed release, because it compared git commits. It now shows the newest signed release and goes away once that is installed. Commits without a release no longer show there
+- Updates: after an update from a signed release, the **Web interface** tab under **What changes** listed the installed version as new
+- `update.sh`: when **Update from git** failed after an earlier update from a signed release, the rollback put back older code than the one that ran before. It now restores a copy of the running code in every case
+
 ## 1.23.12.2026 (2026-12-23)
 
 - **Restore test**: the newest verified backup of a device starts in a virtual machine on a schedule, with a screenshot, a result per device and an alert when it does not start. Set the days in the backup policy; it is off by default. It works for live backups of Linux and Windows devices and for disk images with a serial console. Standard installations need a few packages, see [Restore test](docs/BACKUP_RECOVERY.md#restore-test)
