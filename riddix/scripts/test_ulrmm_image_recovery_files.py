@@ -782,8 +782,9 @@ class FilesRestoreTest(unittest.TestCase):
     def test_special_fstab_aborts_on_mounts_that_refuse_devices(self):
         cases = [(tarfile.FIFOTYPE, recovery.RecoveryError, "fstab .* not a regular")]
         if os.geteuid() == 0:
-            # opening the node fails: nodev here, no driver for 0:0 elsewhere
-            cases.append((tarfile.BLKTYPE, OSError, ""))
+            # opening the node fails: EACCES on nodev, else ENXIO, no driver for 0:0
+            refused = (PermissionError, recovery.RecoveryError)
+            cases.append((tarfile.BLKTYPE, refused, "denied|not a regular"))
         for kind, error, message in cases:
             data = point(
                 directory(b"v/root"),
