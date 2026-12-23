@@ -53,6 +53,11 @@ jobs:
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/nats-server >/dev/null
           sudo chmod +x /usr/local/bin/nats-server
 
+      - name: Tools of the restore test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dosfstools e2fsprogs fakeroot fdisk mtools
+
       - name: Setup Python ${{ matrix.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -97,7 +102,7 @@ jobs:
             bash -n "$f" || exit 1
           done
 
-      # the example .env with names, and the same in IP mode with the overlay
+      # the example .env with names, with KVM, and in IP mode
       - name: Check compose files
         working-directory: docker
         env:
@@ -108,6 +113,7 @@ jobs:
           MESH_PASSWORD: ci
         run: |
           docker compose --env-file .env.example config -q
+          KVM_GID=104 docker compose --env-file .env.example -f compose.yml -f compose.kvm.yml config -q
           API_DOMAIN= APP_DOMAIN= MESH_DOMAIN= ROOT_DOMAIN= SERVER_IP=192.0.2.10 \
             docker compose --env-file .env.example -f compose.yml -f compose.ip.yml config -q
 

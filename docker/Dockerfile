@@ -19,9 +19,11 @@ LABEL org.opencontainers.image.licenses="FSL-1.1-ALv2" \
 # nsis: the agents service builds the Windows setups; osslsigncode signs them
 # when Windows signing is configured. Group www-data (gid 33, as in the nginx
 # image) lets the api hand finished recovery files to nginx and nobody else.
+# The last line of packages starts backups in a virtual machine for a test.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       git openssl curl ca-certificates postgresql-client jq \
-      libpango-1.0-0 libpangoft2-1.0-0 nsis osslsigncode && \
+      libpango-1.0-0 libpangoft2-1.0-0 nsis osslsigncode \
+      qemu-system-x86 ovmf mtools dosfstools e2fsprogs fdisk fakeroot && \
     rm -rf /var/lib/apt/lists/* && \
     useradd -u 1000 -G www-data -m -s /bin/bash ulrmm
 COPY --from=api-builder /rmm/api/env /rmm/api/env

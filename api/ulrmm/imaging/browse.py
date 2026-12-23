@@ -142,18 +142,23 @@ class Source(io.RawIOBase):
         return self.pos
 
 
+def windows_layout(point):
+    """The members and the layout of a Windows live backup, both checked."""
+    from . import windows
+
+    try:
+        members = windows._report(point, point.native["members"]["report"])
+        return members, windows._layout(point, point.native, members)
+    except windows.Refused as exc:
+        raise Invalid("Invalid Windows layout.") from exc
+
+
 def partitions(src):
     point = src.point
     native = point.native or {}
     layout = point.capture_manifest or {}
     if native.get("method") == WINDOWS_VSS_METHOD:
-        from . import windows
-
-        try:
-            members = windows._report(point, native["members"]["report"])
-            table = windows._layout(point, native, members)
-        except windows.Refused as exc:
-            raise Invalid("Invalid Windows layout.") from exc
+        members, table = windows_layout(point)
         return [
             dict(name=p["role"], offset=members[p["member"]][0], size=p["length"])
             for d in table["disks"]
@@ -473,9 +478,12 @@ class Appliance:
                 stat.S_ISDIR(mode) or stat.S_ISREG(mode) and current == "/" + name,
                 "Blocked link or special file.",
             )
+        return self.entry(name, attrs)
+
+    def entry(self, name, attrs):
         return Entry(
             name,
-            mode,
+            attrs["st_mode"],
             attrs["st_size"],
             attrs["st_mtime_sec"],
             attrs["st_uid"],
@@ -487,8 +495,9 @@ class Appliance:
             if "/" in name:
                 raise Invalid("Unsafe directory entry.")
             path = posixpath.join(node.path, safe(name))
-            if not self.g.is_symlink("/" + path):
-                yield self.lookup(path)
+            attrs = self.g.lstatns("/" + path)
+            if stat.S_ISDIR(attrs["st_mode"]) or stat.S_ISREG(attrs["st_mode"]):
+                yield self.entry(path, attrs)
 
     def read(self, node, offset, n):
         return self.g.pread("/" + node.path, n, offset)
@@ -598,6 +607,12 @@ def contents(src, fs, node):
         yield data
 
 
+class Header(tarfile.TarInfo):
+    def get_info(self):
+        # tarfile ends a folder name with "/", which agents refuse in a push
+        return {**super().get_info(), "name": self.name}
+
+
 def archive(src, fs, nodes):
     # A walk yields each path once; only an overlapping selection repeats one.
     roots = [
@@ -623,7 +638,7 @@ def archive(src, fs, nodes):
         if not node.path:
             continue
         unlocked(src.point)
-        h = tarfile.TarInfo(safe(node.path))
+        h = Header(safe(node.path))
         h.type = tarfile.DIRTYPE if node.directory else tarfile.REGTYPE
         h.mode = node.mode & 0o777
         h.mtime = node.mtime

@@ -180,6 +180,8 @@ def gpt_head(guid, size, parts):
     hdr[16:20] = zlib.crc32(hdr).to_bytes(4, "little")
     head = bytearray(MiB)
     head[510:512] = b"\x55\xaa"
+    head[450] = 0xEE
+    head[454:462] = (1).to_bytes(4, "little") + (size // S - 1).to_bytes(4, "little")
     head[S : S + 92] = hdr
     head[2 * S : 2 * S + len(entries)] = entries
     return head

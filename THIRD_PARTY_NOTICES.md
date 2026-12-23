@@ -38,6 +38,9 @@ LICENSE.md, NOTICE.md and this file under `/usr/share/doc/ulrmm/`.
   `ulrmm-api` image, and rcodesign 0.29.0 (MPL-2.0), downloaded when macOS
   signing is set up; signing agents is optional. goversioninfo 1.4.1 (MIT)
   for the Windows version resource
+- QEMU (GPL-2.0), OVMF (BSD-2-Clause-Patent), mtools, dosfstools and fakeroot
+  (GPL-3.0), e2fsprogs and fdisk (GPL-2.0), from the distribution packages and
+  in the `ulrmm-api` image, for restore tests of backups
 - age (BSD-3-Clause) for encrypted backups, certbot (Apache-2.0) for Let's
   Encrypt certificates, and distribution tools such as git, curl, jq and
   openssl under their own licenses

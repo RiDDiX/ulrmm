@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 RiDDiX / Maximilian Hammerschmid
+# SPDX-License-Identifier: FSL-1.1-ALv2
+#
+# KVM for the restore tests: needed to start Windows backups, and faster for
+# all others. The number of the host group that owns /dev/kvm in .env, then:
+#
+#   echo "KVM_GID=$(stat -c %g /dev/kvm)" >> .env
+#   docker compose -f compose.yml -f compose.kvm.yml up -d
+
+services:
+  # the worker starts the virtual machines, as user 1000
+  celery:
+    devices:
+      - /dev/kvm
+    group_add:
+      - "${KVM_GID:?compose.kvm.yml needs KVM_GID in .env, see stat -c %g /dev/kvm}"

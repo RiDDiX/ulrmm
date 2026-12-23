@@ -613,6 +613,45 @@ class RecoveryJob(models.Model):
     expires_at = models.DateTimeField(db_index=True)
 
 
+class RestoreTest(models.Model):
+    """The lasting result of one scheduled start of a point; its job expires."""
+
+    class Result(models.TextChoices):
+        PASSED = "passed"
+        FAILED = "failed"
+        INCONCLUSIVE = "inconclusive"
+        NOT_POSSIBLE = "not_possible"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    agent = models.ForeignKey(
+        "agents.Agent", on_delete=models.CASCADE, related_name="restore_tests"
+    )
+    image = models.ForeignKey(
+        Image, null=True, on_delete=models.SET_NULL, related_name="+"
+    )
+    # the client of the point, which retention removes before this row
+    client = models.ForeignKey(
+        "clients.Client", null=True, on_delete=models.SET_NULL, related_name="+"
+    )
+    point_at = models.DateTimeField()
+    method = models.CharField(max_length=32, blank=True)
+    result = models.CharField(max_length=12, choices=Result.choices)
+    reason = models.CharField(max_length=24)
+    detail = models.CharField(max_length=255, blank=True)
+    firmware = models.CharField(max_length=4, blank=True)
+    controller = models.CharField(max_length=8, blank=True)
+    accelerator = models.CharField(max_length=4, blank=True)
+    duration_seconds = models.PositiveIntegerField(default=0)
+    screenshot = models.BinaryField(null=True)
+    started_at = models.DateTimeField()
+    finished_at = models.DateTimeField(db_index=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["agent", "-finished_at"], name="imaging_restore_test")
+        ]
+
+
 class SigningProvider(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     kind = models.CharField(max_length=32)
