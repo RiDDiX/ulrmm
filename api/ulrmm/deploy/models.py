@@ -414,6 +414,9 @@ class CommandKey(models.Model):
         return f"{self.kid} {self.state}"
 
 
+URL_MAX = 2048
+
+
 class BaseIso(models.Model):
     """A base installer image kept in ISO_DIR that the ISO builder copies."""
 
@@ -442,7 +445,8 @@ class BaseIso(models.Model):
         max_length=16, choices=Status.choices, default=Status.INSPECTING
     )
     error = models.CharField(max_length=500, blank=True)
-    source_url = models.URLField(blank=True)
+    # signed vendor links are long
+    source_url = models.URLField(max_length=URL_MAX, blank=True)
     expected_sha256 = models.CharField(max_length=64, blank=True)
     added = models.DateTimeField(auto_now_add=True)
     # built: an image the ISO builder made, never offered as a base
@@ -452,6 +456,8 @@ class BaseIso(models.Model):
     deployment = models.ForeignKey(
         "clients.Deployment", null=True, blank=True, on_delete=models.SET_NULL
     )
+    # built: what went into the image, written once by the build
+    provenance = models.JSONField(default=dict, blank=True)
 
     def __str__(self) -> str:
         return self.filename

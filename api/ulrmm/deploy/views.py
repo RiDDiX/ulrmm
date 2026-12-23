@@ -11,6 +11,7 @@ import re
 from xml.sax.saxutils import escape
 
 from django.http import StreamingHttpResponse
+from django.utils import timezone as djangotime
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -71,6 +72,10 @@ def _mask(files, secrets):
     return out
 
 
+def expired(deployment) -> bool:
+    return bool(deployment.expiry and deployment.expiry <= djangotime.now())
+
+
 class _BuilderBase(APIView):
     permission_classes = [IsAuthenticated, DeploymentPerms]
 
@@ -91,6 +96,8 @@ class _BuilderBase(APIView):
             return notify_error("The deployment was not found")
         if not _has_perm_on_site(request.user, deployment.site_id):
             raise PermissionDenied()
+        if expired(deployment):
+            return notify_error("The deployment has expired, create a new one")
         module = matrix.module_for(target_id)
         if module is None:
             return notify_error("Unknown target")

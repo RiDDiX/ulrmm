@@ -152,9 +152,9 @@ _KS = [
 ]
 
 
-# official installer images; pinned point releases, so the links move with
-# each ulrmm release
-_LINKS_AS_OF = "2026-10-26"
+# official installer images; a pinned point release that the publisher has
+# replaced is looked up in its sums file, see checksums.current
+_LINKS_AS_OF = "2026-12-22"
 
 
 def _dl(label, url, sums=None, size=None) -> dict:
@@ -205,7 +205,8 @@ _ARCH_ISO = [
 def _el(base, ver, sizes, dvd=""):
     """Minimal ISO, plus the DVD where it fits the 14 GiB library limit
     (the 9.x DVDs do not)."""
-    iso = f"{base}{ver}/isos/x86_64/"
+    # the folder of the major release always holds the newest point release
+    iso = f"{base}{ver.partition('.')[0]}/isos/x86_64/"
     name = "Rocky" if "rocky" in base else "AlmaLinux"
     out = [
         _dl(
@@ -240,11 +241,11 @@ _DOWNLOADS = {
     ],
     "debian-13": [
         _dl(
-            "Netinstall 13.7",
+            "Netinstall 13.8",
             "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/"
-            "debian-13.7.0-amd64-netinst.iso",
+            "debian-13.8.0-amd64-netinst.iso",
             "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/SHA256SUMS",
-            "756 MiB",
+            "758 MiB",
         )
     ],
     "fedora": [
@@ -268,10 +269,10 @@ _DOWNLOADS = {
             "1.1 GiB",
         ),
     ],
-    "rocky-9": _el(_ROCKY, "9.8", ("2.6 GiB",)),
-    "rocky-10": _el(_ROCKY, "10.2", ("1.9 GiB", "9.5 GiB"), "dvd1"),
-    "alma-9": _el(_ALMA, "9.8", ("2.6 GiB",)),
-    "alma-10": _el(_ALMA, "10.2", ("1.5 GiB", "9.4 GiB"), "dvd"),
+    "rocky-9": _el(_ROCKY, "9.9", ("2.7 GiB",)),
+    "rocky-10": _el(_ROCKY, "10.3", ("1.5 GiB", "10.1 GiB"), "dvd1"),
+    "alma-9": _el(_ALMA, "9.9", ("2.8 GiB",)),
+    "alma-10": _el(_ALMA, "10.3", ("1.5 GiB", "10.1 GiB"), "dvd"),
     "leap-15": [
         _dl(
             f"{kind} 15.6",
@@ -296,11 +297,11 @@ _DOWNLOADS = {
     "endeavouros": _ARCH_ISO,
     "batocera": [
         _dl(
-            "Batocera 43.1 x86_64",
+            "Batocera 44 x86_64",
             "https://mirrors.o2switch.fr/batocera/x86_64/stable/last/"
-            "batocera-x86_64-43.1-20260529.img.gz",
+            "batocera-x86_64-44-20261116.img.gz",
             None,
-            "4.0 GiB",
+            "4.1 GiB",
         )
     ],
 }
@@ -1237,7 +1238,8 @@ class _FirewallSerializer(serializers.Serializer):
 
     def validate_allow(self, value):
         for entry in value:
-            if not (_FW_PORT.match(entry) or _FW_SERVICE.match(entry)):
+            port = _FW_PORT.match(entry) and int(entry.split("/")[0])
+            if not (port and port < 65536 or _FW_SERVICE.match(entry)):
                 raise serializers.ValidationError(
                     f"use PORT/tcp, PORT/udp or a service name, not {entry!r}"
                 )
@@ -1482,6 +1484,11 @@ def profile_fields(target_id: str) -> dict:
     out["disk.filesystem"]["choices"] = _choices((fs, fs) for fs in tgt["filesystems"])
     if tgt["capabilities"]["device_required"]:
         out["disk.device"]["help"] = "Required, for example /dev/sda."
+    elif tgt["kind"] == "kickstart":
+        out["disk.device"]["help"] = (
+            "Empty: the only fixed disk. With several disks the installer asks, "
+            "or stops when the disk is to be encrypted."
+        )
     else:
         out["disk.device"]["help"] = "Empty: the installer chooses."
     if "kernel" in out:
@@ -1642,7 +1649,17 @@ try() {
       # a failed postinst would leave the package half configured and
       # break every later apt run; the download script installs instead
       dpkg -i "$1" || { dpkg -r "$(dpkg-deb -f "$1" Package)"; return 1; } ;;
-    *.rpm) command -v rpm >/dev/null && rpm -i "$1" ;;
+    *.rpm)
+      command -v rpm >/dev/null || return 1
+      # rpm ends with 0 when the postinstall script failed, it only warns
+      t=$(mktemp) || return 1
+      LC_MESSAGES=C rpm -i "$1" 2> "$t"
+      r=$?
+      cat "$t"
+      grep -q "scriptlet failed" "$t" && r=1
+      rm -f "$t"
+      [ $r = 0 ] || rpm -e "$(rpm -qp --qf '%{NAME}' "$1")"
+      return $r ;;
     *.tar.gz)
       t=$(mktemp -d) || return 1
       tar -xzf "$1" -C "$t" && env -u DISPLAY -u XAUTHORITY bash "$t"/*/install.sh
@@ -1673,7 +1690,8 @@ def _seed_copy(root: str, *sources: str) -> str:
     """Copies the media's ulrmm folder into the installed system (root is its
     mount point); a failure never stops the install."""
     copies = [f"cp -a {src} {root}{_SEED} 2>/dev/null" for src in sources]
-    return " || ".join(copies + ["true"])
+    # the folder holds the enrollment token
+    return f"({' || '.join(copies)}) && chmod 700 {root}{_SEED} || true"
 
 
 def _net_wait() -> str:
@@ -1711,8 +1729,8 @@ def _first_boot_unit(script_path: str, unit_path: str, name: str) -> str:
         # the bootstrap is bash; /bin/sh is dash on Debian and Ubuntu
         f"ExecStart=/bin/bash {script_path}\n"
         f"ExecStartPost=-/bin/systemctl disable {name}.service\n"
-        f"ExecStartPost=-/bin/rm -f {unit_path} {script_path}"
-        f" {_local_path(script_path)}\n\n"
+        f"ExecStartPost=-/bin/rm -rf {unit_path} {script_path}"
+        f" {_local_path(script_path)} {_SEED}\n\n"
         "[Install]\n"
         "WantedBy=multi-user.target\n"
     )
@@ -1816,10 +1834,26 @@ def _fw_cmds(tool: str, firewall: dict, ssh_enable: bool) -> list:
     if ssh_enable and not any(e in ("ssh", "22/tcp") for e in entries):
         entries.append("22/tcp")
     if tool == _FW_UFW:
-        cmds = [f"ufw allow {e}" for e in entries]
-        # Arch enables no service on install
-        cmds += ["ufw --force enable", "systemctl enable ufw"]
-        return cmds
+        # ufw asks iptables, which fails without the nf_tables of the kernel, as
+        # in the Debian installer. The installed system sets the rules instead.
+        name = _ident_paths()[0].replace("-firstboot", "-firewall")
+        path = f"/etc/systemd/system/{name}.service"
+        # "-": a rule ufw refuses must not keep the firewall off
+        rules = [f"-/usr/sbin/ufw allow {e}" for e in entries]
+        rules.append("/usr/sbin/ufw --force enable")
+        unit = (
+            "[Unit]\nDescription=Firewall rules of the deployment\n"
+            "After=ufw.service\n\n[Service]\nType=oneshot\n"
+            + "".join(f"ExecStart={rule}\n" for rule in rules)
+            + f"ExecStartPost=-/bin/systemctl disable {name}.service\n"
+            f"ExecStartPost=-/bin/rm -f {path}\n\n"
+            "[Install]\nWantedBy=multi-user.target\n"
+        )
+        return [
+            f"printf %s {_b64(unit)} | base64 -d > {path}",
+            # Arch enables no service on install
+            f"systemctl enable ufw {name}.service",
+        ]
     cmds = []
     for e in entries:
         flag = "--add-port" if _FW_PORT.match(e) else "--add-service"
@@ -2118,6 +2152,37 @@ def _ks_layout(p: dict) -> str:
     return shlex.quote(f"{layout} ({variant})") if variant else layout
 
 
+def _ks_disk(disk: str) -> list:
+    return [
+        "zerombr",
+        f"ignoredisk --only-use={disk}",
+        f"clearpart --all --initlabel --drives={disk}",
+    ]
+
+
+# one fixed disk is the target. With several, nothing is included and
+# Anaconda asks for the disk instead of erasing one that holds data
+_KS_ONE_DISK = """%pre{fail} --interpreter=/bin/sh
+set -- $(lsblk -dbnro NAME,TYPE,RO,RM,SIZE,TRAN | awk '$2 == "disk" && $3 == 0 \
+  && $4 == 0 && $5 >= 8000000000 && $6 != "usb" && $1 !~ /^(zram|nbd)/ {{print $1}}')
+: > /tmp/ulrmm-storage.ks
+if [ $# -eq 1 ]; then
+cat > /tmp/ulrmm-storage.ks <<EOF_DISK
+{disk}
+EOF_DISK
+cat >> /tmp/ulrmm-storage.ks <<'EOF_LAYOUT'
+{autopart}
+EOF_LAYOUT
+{other}fi
+%end
+"""
+# asking for the disk drops the whole layout, Anaconda has no way to ask for LUKS
+_KS_NO_LUKS = """else
+echo 'Disk encryption needs one fixed disk or the disk device in the builder.' >&2
+exit 1
+"""
+
+
 def _render_kickstart(tgt, deployment, p):
     user = p["_admin_name"]
     ver = tgt["ksver"]
@@ -2151,11 +2216,6 @@ def _render_kickstart(tgt, deployment, p):
     if _desktop(tgt, p):
         # Initial Setup would stop the first graphical boot for questions
         lines += ["xconfig --startxonboot", "firstboot --disable"]
-    lines.append("zerombr")
-    clear = "clearpart --all --initlabel"
-    if p["disk"].get("device"):
-        clear += f" --drives={p['disk']['device'].split('/')[-1]}"
-    lines.append(clear)
     # without --type Anaconda picks LVM (RHEL) or btrfs (Fedora)
     fs = p["disk"]["filesystem"]
     if fs == "btrfs":
@@ -2168,10 +2228,25 @@ def _render_kickstart(tgt, deployment, p):
         quoted = shlex.quote(p["_luks_pass"])
         autopart += f" --encrypted --luks-version=luks2 --passphrase={quoted}"
         p["_secrets"].append(quoted)
-    lines.append(autopart)
+    # without ignoredisk Anaconda wipes or extends the volume group to every disk
+    if device := p["disk"].get("device"):
+        lines += [*_ks_disk(device.removeprefix("/dev/")), autopart]
+    else:
+        lines += ["%include /tmp/ulrmm-storage.ks"]
     # an image left in the drive would boot and install again
     lines.append("reboot --eject")
     lines.append("")
+    if not device:
+        disk = "\n".join(_ks_disk("$1"))
+        luks = bool(p["_luks_pass"])
+        lines.append(
+            _KS_ONE_DISK.format(
+                disk=disk,
+                autopart=autopart,
+                fail=" --erroronfail" if luks else "",
+                other=_KS_NO_LUKS if luks else "",
+            )
+        )
     lines.append("%packages")
     lines.append("@^" + (_desktop(tgt, p) or "minimal-environment"))
     for pkg in _packages(tgt, p, ssh_pkg="openssh-server"):

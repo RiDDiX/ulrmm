@@ -47,8 +47,8 @@ from ulrmm.util_settings import get_backend_url
 
 from . import checksums, iso, iso_layout, matrix, tasks
 from .bundle import _safe
-from .models import BaseIso
-from .views import CHUNK, _body, _BuilderBase
+from .models import URL_MAX, BaseIso
+from .views import CHUNK, _body, _BuilderBase, expired
 
 JOB_ID = re.compile(r"^[0-9a-f]{32}$")
 _NAME = re.compile(r"[^A-Za-z0-9._-]+")
@@ -56,7 +56,7 @@ _NAME = re.compile(r"[^A-Za-z0-9._-]+")
 _HIDDEN = ("path", "user")
 _FIELDS = (
     "id name filename size sha256 label os bios efi udf status error "
-    "source_url added kind built_by target expected_sha256"
+    "source_url added kind built_by target expected_sha256 provenance"
 ).split()
 LINK_TTL = 10 * 60
 
@@ -80,6 +80,10 @@ def _family(target_id: str) -> str:
 def _row(row: BaseIso) -> dict:
     out = {f: getattr(row, f) for f in _FIELDS}
     out["added"] = row.added.isoformat()
+    # a built image is of no use once its enrollment token is
+    out["enrolls"] = row.kind != BaseIso.Kind.BUILT or bool(
+        row.deployment and not expired(row.deployment)
+    )
     live = (BaseIso.Status.DOWNLOADING, BaseIso.Status.VERIFYING)
     out["progress"] = tasks.dl_progress(row.pk) if row.status in live else None
     return out
@@ -187,12 +191,18 @@ class IsoLibrary(APIView):
                 host = None
             if not host:
                 return notify_error("The URL has no usable host")
+            if len(url) > URL_MAX:
+                return notify_error(f"The URL is longer than {URL_MAX} characters")
             sha = data.get("sha256")
             if sha in (None, ""):
                 sha = ""
                 if data.get("sha256_url"):
                     try:
-                        sha = checksums.expected_sha256(url, data["sha256_url"])
+                        # only our own links may move to a newer point release
+                        if url in matrix.download_urls():
+                            url, sha = checksums.current(url, data["sha256_url"])
+                        else:
+                            sha = checksums.expected_sha256(url, data["sha256_url"])
                     except ValueError as e:
                         return notify_error(str(e))
             elif not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
@@ -236,6 +246,7 @@ class IsoLibrary(APIView):
             if target:
                 row.target = target
             row.save()
+            tasks.dl_reset(row.pk)
             tasks.download_base_iso.delay(row.pk)
             return Response(_row(row))
         name = data.get("filename")
@@ -263,9 +274,11 @@ class IsoProgress(APIView):
 
     def get(self, request):
         St = BaseIso.Status
-        rows = BaseIso.objects.filter(
-            status__in=(St.DOWNLOADING, St.VERIFYING, St.ERROR)
-        ).order_by("-added", "-id")
+        rows = (
+            BaseIso.objects.filter(status__in=(St.DOWNLOADING, St.VERIFYING, St.ERROR))
+            .select_related("deployment")
+            .order_by("-added", "-id")
+        )
         return Response(
             [
                 {
@@ -279,6 +292,7 @@ class IsoProgress(APIView):
                     "source_url": r.source_url,
                 }
                 for r in rows
+                if _may_see(request.user, r)
             ]
         )
 
@@ -293,6 +307,7 @@ class IsoCancel(APIView):
         if row.status != BaseIso.Status.DOWNLOADING:
             return notify_error("The image is not downloading")
         tasks.dl_cancel(pk)
+        row.refresh_from_db()
         return Response(_row(row))
 
 
@@ -303,13 +318,18 @@ class IsoRetry(APIView):
         row = BaseIso.objects.filter(pk=pk).first()
         if row is None or not _may_see(request.user, row):
             return Response("not found", status=404)
-        # an upload has no URL: its file is inspected again
+        if row.kind == BaseIso.Kind.BUILT:
+            return notify_error("Check the image again, or build a new one")
+        # an upload has no URL: its file is inspected again and, when it
+        # changed on the disk, accepted as it is now
         upload = not row.source_url and os.path.isfile(tasks.iso_path(row.filename))
         if row.status != BaseIso.Status.ERROR or not (row.source_url or upload):
             return notify_error("The image cannot be retried")
         St = BaseIso.Status
         row.status, row.error = St.INSPECTING if upload else St.DOWNLOADING, ""
-        row.save(update_fields=["status", "error"])
+        row.sha256 = ""
+        row.save(update_fields=["status", "error", "sha256"])
+        tasks.dl_reset(pk)
         (tasks.inspect_base_iso if upload else tasks.download_base_iso).delay(pk)
         return Response(_row(row))
 
@@ -334,10 +354,15 @@ class IsoVerify(APIView):
         row = BaseIso.objects.filter(pk=pk).first()
         if row is None or not _may_see(request.user, row):
             return Response("not found", status=404)
-        row.status = BaseIso.Status.INSPECTING
-        row.error = ""
-        row.save(update_fields=["status", "error"])
+        St = BaseIso.Status
+        # a running download or check owns the row
+        if not BaseIso.objects.filter(pk=pk, status__in=(St.READY, St.ERROR)).update(
+            status=St.INSPECTING, error=""
+        ):
+            return notify_error("The image is busy, wait until it is ready")
+        row.status, row.error = St.INSPECTING, ""
         tasks.inspect_base_iso.delay(row.pk)
+        _audit(request, f"started a check of image {row.name}", row.deployment)
         return Response(_row(row))
 
 
@@ -357,6 +382,7 @@ class IsoDelete(APIView):
         if row is None or not _may_see(request.user, row):
             return Response("not found", status=404)
         _drop(row)
+        _audit(request, f"deleted image {row.name}", row.deployment)
         return Response("ok")
 
 
@@ -642,8 +668,12 @@ class IsoBuild(_BuilderBase):
                 "A Windows target needs a Windows base image, "
                 "any other target a Linux one"
             )
+        try:
+            tasks.need_space(base.size)
+        except ValueError as e:
+            return notify_error(str(e))
         job_id = uuid.uuid4().hex
-        tasks.iso_job_set(
+        tasks.iso_job_new(
             job_id,
             user=request.user.username,
             state="queued",
@@ -690,10 +720,12 @@ class IsoJob(_Job):
         rec, err = self._record(request, job_id)
         if err:
             return err
-        # discarding a finished build removes its library row and file
+        # a running build stops when its record is gone; discarding a finished
+        # one removes its library row and file
         if rec.get("iso") and (row := BaseIso.objects.filter(pk=rec["iso"]).first()):
             _drop(row)
         if rec.get("path") and os.path.isfile(rec["path"]):
             os.remove(rec["path"])
         cache.delete(tasks.iso_job_key(job_id))
+        _audit(request, f"discarded ISO build {rec.get('name') or job_id}")
         return Response("ok")

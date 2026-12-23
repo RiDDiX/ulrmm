@@ -154,6 +154,12 @@ def _windows_full(deployment, files, agent, base) -> Layout:
     found = base.get("os")
     if found != "windows":
         notes.append(f"The base image does not look like Windows ({found}).")
+    if base.get("arch") in ("arm64", "386"):
+        from . import iso
+
+        raise iso.IsoError(
+            f"The base image is for {base['arch']}, the answer file for 64-bit x86"
+        )
     files = _windows_files(deployment, files, agent)
     return Layout(None, files, notes=notes)
 
@@ -199,7 +205,7 @@ _SEED_NOTES = {
 _BASE_OS = {
     "autoinstall": ("ubuntu",),
     "preseed": ("debian",),
-    "kickstart": ("rhel", "fedora"),
+    "kickstart": ("rhel",),
     "autoyast": ("suse",),
     "agama": ("suse",),
     "archinstall": ("arch",),
@@ -269,7 +275,15 @@ def _menu_edit(path: str, arg: str):
         text = re.sub(r"^default harddisk$", "default linux", text, flags=re.M)
         text = re.sub(r"^timeout 0$", "timeout 50", text, flags=re.M)
         # Debian's speech menu boots on timeout without the answer file
-        text = re.sub(r"^ontimeout .*\n?", "", text, flags=re.M)
+        text, speech = re.subn(r"^ontimeout .*\n?", "", text, flags=re.M)
+        if speech:
+            text = re.sub(r"^timeout \d+$", "timeout 50", text, flags=re.M)
+            text = re.sub(
+                r"^menu autoboot .*$",
+                "menu autoboot The unattended install starts in # second{,s}...",
+                text,
+                flags=re.M,
+            )
         # RHEL and Fedora default to the media check, which fails on a
         # rewritten image and halts the installer
         text = re.sub(r"[ \t]+rd\.live\.check(?=[ \t]|$)", "", text, flags=re.M)
@@ -309,8 +323,16 @@ def _linux_full(target_id, kind, deployment, files, agent, base) -> Layout:
         edits = {m: _menu_edit(m, arg) for m in linux._ISO_MENUS.split()}
     notes = _agent_notes(agent)
     found = base.get("os")
-    if found not in _BASE_OS[kind]:
-        notes.append(f"The base image does not match this target ({found}).")
+    wanted = ("fedora",) if target_id.startswith("fedora") else _BASE_OS[kind]
+    if found not in ("unknown", "", None) and found not in wanted:
+        from . import iso
+
+        raise iso.IsoError(
+            f"The base image does not match this target: it holds {found}, "
+            f"the target needs {' or '.join(wanted)}"
+        )
+    if found not in wanted:
+        notes.append("The system in the base image was not recognised.")
     if kind == "archinstall":
         notes.append(
             "Boot the Arch live ISO, copy the three files from "

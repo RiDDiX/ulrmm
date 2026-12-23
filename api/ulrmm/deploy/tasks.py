@@ -5,9 +5,11 @@ import asyncio
 import contextlib
 import datetime as dt
 import glob
+import hashlib
 import ipaddress
 import itertools
 import os
+import shutil
 import socket
 import time
 from urllib.parse import urlparse
@@ -19,7 +21,7 @@ from django.core.cache import cache
 from django.utils import timezone as djangotime
 
 from agents.models import Agent
-from packages.utils import remove_stale_uploads
+from packages.utils import UPLOAD_HEADROOM, remove_stale_uploads
 from ulrmm.celery import app
 from ulrmm.constants import ONLINE_AGENTS, AgentPlat
 
@@ -30,6 +32,17 @@ SECURITY_EVENT_DAYS = 90
 # media runs past 8 GiB
 MAX_DOWNLOAD = 14 * 1024**3
 ISO_JOB_TTL = 24 * 3600
+NO_USB = (
+    "The MBR and GPT of the base image are not carried over: boot the result as a "
+    "CD/DVD or virtual media, or write it to USB with Rufus or Ventoy."
+)
+USB_MBR = (
+    "The image keeps the MBR of the base image but not its GPT. A USB stick with a "
+    "plain copy (dd) starts in BIOS and UEFI mode; where a firmware refuses it, "
+    "use Rufus or Ventoy."
+)
+DL_DEAD = 240
+_STARTED = time.time()
 
 
 def _online(pk: int):
@@ -84,10 +97,36 @@ def iso_job_key(job_id: str) -> str:
     return f"iso:job:{job_id}"
 
 
-def iso_job_set(job_id: str, **fields) -> None:
-    rec = cache.get(iso_job_key(job_id)) or {}
+def iso_job_new(job_id: str, **fields) -> None:
+    cache.set(iso_job_key(job_id), fields, ISO_JOB_TTL)
+
+
+def iso_job_set(job_id: str, **fields) -> bool:
+    """False when the job was discarded; its record does not come back."""
+    rec = cache.get(iso_job_key(job_id))
+    if rec is None:
+        return False
     rec.update(fields)
     cache.set(iso_job_key(job_id), rec, ISO_JOB_TTL)
+    return True
+
+
+class Discarded(Exception):
+    pass
+
+
+def need_space(size: int = 0) -> None:
+    """Images share the disk with the database; a full disk stops the server."""
+    free = shutil.disk_usage(iso_dir()).free
+    if free < size + UPLOAD_HEADROOM:
+        raise ValueError(
+            f"Not enough free space: the image needs {_gib(size + UPLOAD_HEADROOM)} "
+            f"with headroom, the server has {_gib(free)} free"
+        )
+
+
+def _gib(size: int) -> str:
+    return f"{size / (1 << 30):.1f} GiB"
 
 
 def iso_path(filename: str) -> str:
@@ -116,7 +155,14 @@ def _inspect(row: BaseIso, sha: str | None = None) -> str:
     rows = BaseIso.objects.filter(pk=row.pk)
     path = iso_path(row.filename)
     if rows.update(status=BaseIso.Status.INSPECTING, error=""):
+        # a fresh download brings its own checked hash, any other file must
+        # still be the one that was recorded
+        known = "" if sha else (row.sha256 or row.expected_sha256).lower()
         sha = sha or iso.sha256_of(path)
+        if known and sha.lower() != known:
+            raise ValueError(
+                f"The file changed on the disk: SHA-256 {sha}, recorded {known}"
+            )
         info = iso.inspect(path)
         done = {
             "sha256": sha,
@@ -174,12 +220,25 @@ def dl_progress(pk) -> dict | None:
 
 def dl_set(pk, **fields) -> None:
     rec = cache.get(dl_key(pk)) or {}
-    rec.update(fields)
+    rec.update(fields, at=time.time())
     cache.set(dl_key(pk), rec, ISO_JOB_TTL)
 
 
 def dl_cancel(pk) -> None:
+    """The running task stops at its next chunk. One that is queued, or gone
+    without a word for longer than its network timeouts, is ended here."""
     cache.set(f"iso:dl:cancel:{pk}", 1, 3600)
+    if time.time() - (dl_progress(pk) or {}).get("at", 0) > DL_DEAD:
+        BaseIso.objects.filter(pk=pk, status=BaseIso.Status.DOWNLOADING).update(
+            status=BaseIso.Status.ERROR, error="cancelled"
+        )
+        cache.delete(f"iso:dl:lock:{pk}")
+        dl_set(pk, status="error", error="cancelled")
+
+
+def dl_reset(pk) -> None:
+    """An old cancel or progress record must not reach a new download."""
+    cache.delete_many([f"iso:dl:cancel:{pk}", dl_key(pk)])
 
 
 @worker_ready.connect
@@ -195,6 +254,13 @@ def interrupted_isos(**kwargs) -> None:
     for pk in pks:
         cache.delete(f"iso:dl:lock:{pk}")
         dl_set(pk, status="error", error="interrupted")
+    # builds leave their file; one newer than this process is running again
+    for path in glob.glob(os.path.join(settings.ISO_DIR, "jobs", "*.iso")):
+        with contextlib.suppress(OSError):
+            if os.path.getmtime(path) < _STARTED:
+                os.remove(path)
+                job_id = os.path.splitext(os.path.basename(path))[0]
+                iso_job_set(job_id, state="error", text="Failed", error="interrupted")
 
 
 def url_host(url: str) -> str | None:
@@ -295,8 +361,12 @@ def download_base_iso(pk: int) -> str:
     row = BaseIso.objects.filter(pk=pk).first()
     if row is None:
         return "gone"
+    if row.status != BaseIso.Status.DOWNLOADING:
+        return "cancelled"
     if not cache.add(f"iso:dl:lock:{pk}", 1, ISO_JOB_TTL):
         return "busy"
+    # a cancel must see this task while it still connects
+    dl_set(pk, status="downloading", error="")
     dest = iso_path(row.filename)
     part = dest + ".part"
     cancel_key = f"iso:dl:cancel:{pk}"
@@ -347,6 +417,7 @@ def download_base_iso(pk: int) -> str:
                 total = length
             if total > MAX_DOWNLOAD:
                 raise ValueError("the file is larger than the 14 GiB limit")
+            need_space(max(total - have, 0))
             done = have
             t0, b0 = time.monotonic(), done
             speed, last = 0.0, 0.0
@@ -389,6 +460,7 @@ def download_base_iso(pk: int) -> str:
                     if now - last >= 0.5:
                         last = now
                         report()
+                        need_space()
             report()
         if total and done != total:
             raise ValueError("the download ended early")
@@ -439,8 +511,18 @@ def build_iso_task(job_id: str, body: dict, username: str) -> str:
     from . import iso, iso_layout
     from .iso_views import _claim, _taken, iso_name, render_for
 
-    iso_job_set(job_id, state="running", pct=0, text="Rendering")
+    jobs = os.path.join(iso_dir(), "jobs")
+    os.makedirs(jobs, exist_ok=True)
+    out = os.path.join(jobs, f"{job_id}.iso")
+
+    def step(**fields):
+        if not iso_job_set(job_id, **fields):
+            raise Discarded()
+
     try:
+        # from here on a dead worker leaves this file, see interrupted_isos
+        open(out, "wb").close()
+        step(state="running", pct=0, text="Rendering")
         user = User.objects.get(username=username)
         deployment, target_id, _clean, files, family = render_for(user, body)
         base = BaseIso.objects.get(pk=body.get("base"))
@@ -449,27 +531,28 @@ def build_iso_task(job_id: str, body: dict, username: str) -> str:
         layout = iso_layout.full(
             target_id, deployment, files, agent, base=iso.inspect(base_path)
         )
-        jobs = os.path.join(iso_dir(), "jobs")
-        os.makedirs(jobs, exist_ok=True)
-        out = os.path.join(jobs, f"{job_id}.iso")
+        need_space(base.size)
         last = [-1]
 
         def progress(done, total):
             pct = int(85 * done / total) if total else 0
             if pct != last[0]:
                 last[0] = pct
-                iso_job_set(job_id, pct=pct, text="Writing the image")
+                step(pct=pct, text="Writing the image")
+                # another build or download may fill the disk meanwhile
+                need_space()
 
-        try:
-            with open(out, "w+b") as f:
-                res = iso.inject(
-                    base_path, f, layout.files, edits=layout.edits, progress=progress
-                )
-            info = iso.inspect(out)
-        except BaseException:
-            if os.path.exists(out):
-                os.remove(out)
-            raise
+        with open(out, "w+b") as f:
+            res = iso.inject(
+                base_path, f, layout.files, edits=layout.edits, progress=progress
+            )
+        if layout.edits and not res["edited"]:
+            raise ValueError(
+                "No known boot menu was found in the base image, the installer "
+                "would not start by itself. Use a seed ISO or another image"
+            )
+        info = iso.inspect(out)
+        step(pct=95, text="Checking the image")
         # client and site names can be long, a file name has 255 bytes. The
         # row is made before the move: its unique filename settles two builds
         # that finish at the same moment
@@ -493,43 +576,57 @@ def build_iso_task(job_id: str, body: dict, username: str) -> str:
                 built_by=username,
                 target=target_id,
                 deployment=deployment,
+                provenance={
+                    "base": base.filename,
+                    "base_sha256": base.sha256,
+                    "base_url": base.source_url,
+                    "agent": agent[0] if agent else "",
+                    "agent_version": settings.LATEST_AGENT_VER if agent else "",
+                    "agent_sha256": (
+                        hashlib.sha256(agent[1]).hexdigest() if agent else ""
+                    ),
+                    "server_version": settings.ULRMM_VERSION,
+                    "enroll_until": (
+                        deployment.expiry.isoformat() if deployment.expiry else ""
+                    ),
+                },
             )
             if row is not None:
                 break
         dest = iso_path(name)
         try:
             os.replace(out, dest)
+            os.chmod(dest, 0o644)
+            step(
+                state="done",
+                pct=100,
+                text="Done",
+                name=name,
+                size=res["size"],
+                sha256=res["sha256"],
+                label=label,
+                notes=layout.notes
+                + (
+                    []
+                    if res.get("mbr_kept", True)
+                    else [USB_MBR if res.get("usb") else NO_USB]
+                ),
+                path=dest,
+                iso=row.pk,
+            )
         except BaseException:
             row.delete()
-            if os.path.exists(out):
-                os.remove(out)
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(dest)
             raise
-        os.chmod(dest, 0o644)
-        iso_job_set(
-            job_id,
-            state="done",
-            pct=100,
-            text="Done",
-            name=name,
-            size=res["size"],
-            sha256=res["sha256"],
-            label=label,
-            notes=layout.notes
-            + (
-                []
-                if res.get("mbr_kept", True)
-                else [
-                    "The MBR and GPT of the base image are not carried over: boot "
-                    "the result as a CD/DVD or virtual media, or write it to USB "
-                    "with Rufus or Ventoy."
-                ]
-            ),
-            path=dest,
-            iso=row.pk,
-        )
+    except Discarded:
+        return "discarded"
     except Exception as e:
         iso_job_set(job_id, state="error", text="Failed", error=str(e)[:500])
         return "error"
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(out)
     return "done"
 
 

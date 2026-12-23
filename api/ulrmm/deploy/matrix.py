@@ -69,6 +69,10 @@ def all_targets():
     return targets
 
 
+def download_urls() -> set:
+    return {d["url"] for t in all_targets() for d in t.get("downloads") or ()}
+
+
 def module_for(target_id: str):
     """The module that validates and renders a target, by family."""
     if windows.target(target_id) is not None:

@@ -382,6 +382,9 @@ def inject(src: str, out, files, *, edits=None, progress=None) -> dict:
     """Copy src to out with files added or replaced in every namespace the
     image has; edits rewrite files already on the image. Boot catalog and
     hybrid MBR are carried over as they are."""
+    # read now, the base image may be deleted while its copy is written
+    with open(src, "rb") as fp:
+        boots = [check for check in (_has_mbr_fp, _has_gpt) if check(fp)]
     iso = _open(src)
     try:
         _drop_unmovable_mbr(iso)
@@ -389,6 +392,8 @@ def inject(src: str, out, files, *, edits=None, progress=None) -> dict:
         _grow_boot_images(iso, src)
         report, _keep = _put(iso, files, edits)
         _fix_udf(iso)
+        # pycdlib writes this MBR anew, with its EFI partition in the right place
+        hybrid = iso.isohybrid_mbr is not None and iso.isohybrid_mbr.efi
         cb = None if progress is None else (lambda done, total: progress(done, total))
         iso.write_fp(out, blocksize=_CHUNK, progress_cb=cb)
     except PyCdlibException as e:
@@ -404,14 +409,10 @@ def inject(src: str, out, files, *, edits=None, progress=None) -> dict:
     return {
         "sha256": h.hexdigest(),
         "size": size,
-        "mbr_kept": _kept(_has_mbr_fp, src, out) and _kept(_has_gpt, src, out),
+        "mbr_kept": all(check(out) for check in boots),
+        "usb": bool(hybrid and _has_mbr_fp(out)),
         **report,
     }
-
-
-def _kept(check, src: str, out) -> bool:
-    with open(src, "rb") as fp:
-        return not check(fp) or check(out)
 
 
 def _has_mbr_fp(fp) -> bool:
@@ -477,6 +478,9 @@ def _detect(iso, label):
     return "unknown", label
 
 
+_EFI_ARCH = (("amd64", "BOOTX64"), ("arm64", "BOOTAA64"), ("386", "BOOTIA32"))
+
+
 def inspect(src: str) -> dict:
     iso = _open(src)
     try:
@@ -498,6 +502,14 @@ def inspect(src: str) -> dict:
             "rock_ridge": bool(iso.has_rock_ridge()),
             "isohybrid": iso.isohybrid_mbr is not None,
             "mbr": _has_mbr(src),
+            "arch": next(
+                (
+                    arch
+                    for arch, name in _EFI_ARCH
+                    if _find(iso, f"/EFI/BOOT/{name}.EFI") is not None
+                ),
+                "",
+            ),
             "os": os_name,
             "info": info,
             "files": [_name(iso, ns, r) for r in _children(iso, ns, "/")],

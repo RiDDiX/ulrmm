@@ -5,6 +5,7 @@ import base64
 import datetime as dt
 import importlib
 import json
+import time
 from io import StringIO
 from unittest.mock import patch
 
@@ -662,7 +663,11 @@ class TestAgentEndpoints(TokenBase):
         url = f"{self.base}/selfheal/"
         with patch("agents.utils.get_agent_url", return_value="https://x/a"), patch(
             "agents.utils.get_agent_artifact_sha256", return_value="ab" * 32
-        ), patch("deploy.envelope.seal_response", return_value=Response("x")) as seal:
+        ), patch(
+            "deploy.envelope.seal_response", return_value=Response("x")
+        ) as seal, patch(
+            "deploy.signing.time.time", return_value=time.time()
+        ):
             data = self.client.get(url).data
             self.assertEqual(data["sha256"], "ab" * 32)
             self.assertEqual(self.client.get(url, HTTP_X_ULRMM_SEAL="1").data, "x")

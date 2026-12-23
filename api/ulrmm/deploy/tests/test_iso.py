@@ -318,7 +318,7 @@ class TestInject(unittest.TestCase):
         self.assertEqual(res["replaced"], ["/ISOLINUX/isolinux.bin"])
         self.assertEqual(res["edited"], ["/boot/grub/grub.cfg"])
         self.assertEqual(res["sha256"], iso.sha256_of(self.out))
-        self.assertTrue(res["mbr_kept"])
+        self.assertTrue(res["mbr_kept"] and res["usb"])
         self.assertEqual(res["size"], os.path.getsize(self.out))
         with open(self.out, "rb") as f:
             mbr = f.read(512)
@@ -459,7 +459,7 @@ class TestInject(unittest.TestCase):
             f.write(second + first)
         with open(self.out, "w+b") as out:
             res = iso.inject(self.src, out, [("/a.cfg", b"x")])
-        self.assertFalse(res["mbr_kept"])
+        self.assertFalse(res["mbr_kept"] or res["usb"])
         info = iso.inspect(self.out)
         self.assertTrue(info["bios"])
         self.assertTrue(info["efi"])

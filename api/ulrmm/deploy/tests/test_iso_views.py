@@ -17,7 +17,16 @@ from knox.models import AuthToken
 from model_bakery import baker
 
 from accounts.utils import grant_console_stepup
-from deploy import iso, iso_layout, iso_views, signing, tasks, windows
+from deploy import (
+    checksums,
+    iso,
+    iso_layout,
+    iso_views,
+    matrix,
+    signing,
+    tasks,
+    windows,
+)
 from deploy.models import BaseIso
 from logs.models import AuditLog
 from ulrmm.test import LOCMEM_CACHE, ULRMMTestCase
@@ -188,6 +197,41 @@ class TestLibrary(IsoTestCase):
             )
         self.assertEqual(bad.status_code, 400)
 
+    def test_catalogue_link_moves_to_the_next_point_release(self):
+        target = next(t for t in matrix.all_targets() if t.get("downloads"))
+        d = target["downloads"][0]
+        new = d["url"].rpartition("/")[0] + "/newer.iso"
+        with mock.patch.object(
+            checksums, "current", return_value=(new, "ab" * 32)
+        ) as current:
+            r = self.client.post(
+                "/deploy/iso/library/",
+                {
+                    "url": d["url"],
+                    "sha256_url": d["sha256_url"],
+                    "target": target["id"],
+                },
+                format="json",
+            )
+        self.assertEqual(r.status_code, 200, r.data)
+        current.assert_called_once_with(d["url"], d["sha256_url"])
+        self.assertEqual(
+            (r.data["source_url"], r.data["filename"], r.data["expected_sha256"]),
+            (new, "newer.iso", "ab" * 32),
+        )
+        # someone else's link keeps the exact file they asked for
+        with mock.patch.object(
+            checksums, "expected_sha256", return_value="cd" * 32
+        ) as exact:
+            r = self.client.post(
+                "/deploy/iso/library/",
+                {"url": "https://x.test/o.iso", "sha256_url": "https://x.test/S"},
+                format="json",
+            )
+        self.assertEqual(r.status_code, 200, r.data)
+        exact.assert_called_once()
+        self.assertEqual(r.data["source_url"], "https://x.test/o.iso")
+
     def test_progress_endpoint(self):
         row = baker.make(
             "deploy.BaseIso", name="d", filename="d.iso", status="downloading"
@@ -199,6 +243,43 @@ class TestLibrary(IsoTestCase):
         self.assertEqual(r.data[0]["id"], row.pk)
         self.assertEqual(r.data[0]["progressPercent"], 42.0)
         self.assertEqual(r.data[0]["filename"], "d.iso")
+
+    def test_long_signed_link_is_stored(self):
+        url = "https://x.test/w.iso?sig=" + "a" * 400
+        r = self.client.post("/deploy/iso/library/", {"url": url}, format="json")
+        self.assertEqual((r.status_code, r.data["source_url"]), (200, url))
+        url += "a" * 2000
+        r = self.client.post("/deploy/iso/library/", {"url": url}, format="json")
+        self.assertEqual(r.status_code, 400)
+
+    def test_progress_hides_images_of_other_sites(self):
+        self.ready(filename="b.iso", kind="built", status="error")
+        user = self.create_user_with_roles(["can_list_deployments"])
+        self.client.force_authenticate(user=user)
+        self.assertEqual(self.client.get("/deploy/iso/library/progress/").data, [])
+
+    def test_cancel_ends_a_dead_download_and_retry_forgets_it(self):
+        row = baker.make(
+            "deploy.BaseIso",
+            name="d",
+            filename="d.iso",
+            status="downloading",
+            source_url="https://x.test/d.iso",
+        )
+        url = f"/deploy/iso/library/{row.pk}"
+        # a task that still reports stops by itself
+        tasks.dl_set(row.pk, status="downloading")
+        r = self.client.post(f"{url}/cancel/")
+        self.assertEqual(r.data["status"], "downloading")
+        cache.set(f"iso:dl:lock:{row.pk}", 1, 60)
+        cache.set(tasks.dl_key(row.pk), {"at": 1}, 60)
+        r = self.client.post(f"{url}/cancel/")
+        self.assertEqual((r.data["status"], r.data["error"]), ("error", "cancelled"))
+        # its message may still be in the queue
+        self.assertEqual(tasks.download_base_iso(row.pk), "cancelled")
+        self.assertEqual(self.client.post(f"{url}/retry/").status_code, 200)
+        self.assertIsNone(cache.get(f"iso:dl:cancel:{row.pk}"))
+        self.assertIsNone(cache.get(f"iso:dl:lock:{row.pk}"))
 
     def test_cancel_and_retry(self):
         row = baker.make(
@@ -253,8 +334,11 @@ class TestLibrary(IsoTestCase):
         self.assertEqual(r.data["status"], "inspecting")
         self.assertEqual(r.data["error"], "")
         self.assertEqual(len(self.client.get("/deploy/iso/library/").data), 2)
+        r = self.client.post(f"/deploy/iso/library/{row.pk}/verify/")
+        self.assertEqual(r.status_code, 400)
         r = self.client.delete(f"/deploy/iso/library/{row.pk}/")
         self.assertEqual(r.status_code, 200)
+        self.assertIn("deleted image a", AuditLog.objects.latest("id").message)
         self.assertFalse(os.path.exists(os.path.join(self.dir, "a.iso")))
         self.assertFalse(BaseIso.objects.filter(pk=row.pk).exists())
         self.assertEqual(
@@ -300,6 +384,46 @@ class TestLibraryTasks(IsoTestCase):
             self.assertEqual(tasks.inspect_base_iso(row.pk), "gone")
         self.assertFalse(BaseIso.objects.filter(pk=row.pk).exists())
         self.assertEqual(os.listdir(self.dir), [])
+
+    def test_check_reports_a_changed_file(self):
+        self.put("w.iso", b"changed")
+        row = self.ready(sha256=hashlib.sha256(b"first").hexdigest())
+        with mock.patch.object(iso, "inspect", return_value=INFO):
+            tasks.inspect_base_iso(row.pk)
+            row.refresh_from_db()
+            self.assertEqual(row.status, "error")
+            self.assertIn("changed on the disk", row.error)
+            self.assertEqual(row.sha256, hashlib.sha256(b"first").hexdigest())
+            # the owner accepts the replaced file with Retry
+            r = self.client.post(f"/deploy/iso/library/{row.pk}/retry/")
+            self.assertEqual(r.status_code, 200)
+            tasks.inspect_base_iso(row.pk)
+        row.refresh_from_db()
+        self.assertEqual(row.status, "ready")
+        self.assertEqual(row.sha256, hashlib.sha256(b"changed").hexdigest())
+
+    def test_download_needs_free_space(self):
+        row = baker.make(
+            "deploy.BaseIso",
+            name="d",
+            filename="d.iso",
+            source_url="https://x.test/d.iso",
+            status="downloading",
+        )
+        resp = mock.MagicMock(headers={"Content-Length": str(3 << 30)}, history=[])
+        resp.__enter__.return_value = resp
+        with (
+            mock.patch.object(tasks, "_check_host"),
+            mock.patch.object(tasks, "_fetch", return_value=resp),
+            mock.patch.object(
+                tasks.shutil, "disk_usage", return_value=SimpleNamespace(free=2 << 30)
+            ),
+        ):
+            tasks.download_base_iso(row.pk)
+        resp.iter_content.assert_not_called()
+        row.refresh_from_db()
+        self.assertEqual(row.status, "error")
+        self.assertIn("Not enough free space", row.error)
 
     def test_inspect_error_is_kept(self):
         row = baker.make("deploy.BaseIso", name="w", filename="w.iso")
@@ -626,6 +750,12 @@ class TestIsoBuilds(IsoTestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def job(self, char):
+        job = char * 32
+        tasks.iso_job_new(job, user="john", state="queued", pct=0)
+        self.addCleanup(cache.delete, f"iso:job:{job}")
+        return job
+
     def test_plan_seed_and_full(self):
         self.mocks()
         r = self.client.post("/deploy/iso/plan/", self.body, format="json")
@@ -741,6 +871,10 @@ class TestIsoBuilds(IsoTestCase):
             ("built", "john", "win11-pro", self.deployment),
         )
         self.assertEqual(row.sha256, hashlib.sha256(b"IMAGE").hexdigest())
+        self.assertEqual(row.provenance["base"], "w.iso")
+        self.assertEqual(
+            row.provenance["agent_sha256"], hashlib.sha256(b"M").hexdigest()
+        )
         path = os.path.join(self.dir, row.filename)
         with open(path, "rb") as f:
             self.assertEqual(f.read(), b"IMAGE")
@@ -769,8 +903,7 @@ class TestIsoBuilds(IsoTestCase):
         self.mocks()
         base = self.ready()
         self.put("w.iso")
-        job = "a" * 32
-        self.addCleanup(cache.delete, f"iso:job:{job}")
+        job = self.job("a")
         body = {**self.body, "base": base.pk}
         with (
             mock.patch.object(iso, "inspect", return_value=INFO),
@@ -785,8 +918,7 @@ class TestIsoBuilds(IsoTestCase):
         self.mocks()
         base = self.ready()
         self.put("w.iso")
-        job = "b" * 32
-        self.addCleanup(cache.delete, f"iso:job:{job}")
+        job = self.job("b")
         body = {**self.body, "base": base.pk}
 
         def inject(src, out, files, *, edits=None, progress=None):
@@ -801,6 +933,99 @@ class TestIsoBuilds(IsoTestCase):
             self.assertEqual(tasks.build_iso_task(job, body, "john"), "error")
         self.assertFalse(BaseIso.objects.filter(kind="built").exists())
         self.assertFalse(os.path.exists(os.path.join(self.dir, "jobs", f"{job}.iso")))
+
+    def test_discard_stops_a_running_build(self):
+        self.mocks()
+        base = self.ready()
+        self.put("w.iso")
+        job = self.job("d")
+        body = {**self.body, "base": base.pk}
+
+        def inject(src, out, files, *, edits=None, progress=None):
+            progress(1, 10)
+            r = self.client.delete(f"/deploy/iso/jobs/{job}/")
+            self.assertEqual(r.status_code, 200)
+            progress(5, 10)
+            raise AssertionError("the build went on")
+
+        with (
+            mock.patch.object(iso, "inspect", return_value=INFO),
+            mock.patch.object(iso, "inject", side_effect=inject),
+        ):
+            self.assertEqual(tasks.build_iso_task(job, body, "john"), "discarded")
+        self.assertIsNone(cache.get(f"iso:job:{job}"))
+        self.assertFalse(BaseIso.objects.filter(kind="built").exists())
+        self.assertEqual(os.listdir(os.path.join(self.dir, "jobs")), [])
+
+    def test_build_needs_free_space(self):
+        self.mocks()
+        base = self.ready(size=5 << 30)
+        self.put("w.iso")
+        body = {**self.body, "base": base.pk}
+        with mock.patch.object(
+            tasks.shutil, "disk_usage", return_value=SimpleNamespace(free=2 << 30)
+        ):
+            r = self.client.post("/deploy/iso/build/", body, format="json")
+            self.assertEqual(r.status_code, 400)
+            self.assertIn("Not enough free space", str(r.data))
+            job = self.job("e")
+            with mock.patch.object(iso, "inspect", return_value=INFO):
+                self.assertEqual(tasks.build_iso_task(job, body, "john"), "error")
+        self.assertIn("Not enough free space", cache.get(f"iso:job:{job}")["error"])
+        self.assertEqual(os.listdir(os.path.join(self.dir, "jobs")), [])
+
+    def test_worker_start_ends_the_builds_of_a_killed_worker(self):
+        old, new = self.job("1"), self.job("2")
+        os.makedirs(os.path.join(self.dir, "jobs"))
+        for job in (old, new):
+            self.put(f"jobs/{job}.iso")
+        os.utime(os.path.join(self.dir, "jobs", f"{old}.iso"), (1, 1))
+        later = tasks._STARTED + 5
+        os.utime(os.path.join(self.dir, "jobs", f"{new}.iso"), (later, later))
+        tasks.interrupted_isos()
+        self.assertEqual(os.listdir(os.path.join(self.dir, "jobs")), [f"{new}.iso"])
+        rec = cache.get(f"iso:job:{old}")
+        self.assertEqual((rec["state"], rec["error"]), ("error", "interrupted"))
+        self.assertEqual(cache.get(f"iso:job:{new}")["state"], "queued")
+
+    def test_expired_deployment_builds_nothing(self):
+        self.mocks()
+        base = self.ready()
+        row = self.ready(filename="b.iso", kind="built", deployment=self.deployment)
+        body = {**self.body, "base": base.pk}
+        rows = self.client.get("/deploy/iso/library/").data
+        self.assertTrue(all(r["enrolls"] for r in rows))
+        self.deployment.expiry = djangotime.now() - dt.timedelta(minutes=1)
+        self.deployment.save()
+        r = self.client.post("/deploy/iso/build/", body, format="json")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("expired", str(r.data))
+        # it can also expire while the build waits
+        job = self.job("f")
+        self.assertEqual(tasks.build_iso_task(job, body, "john"), "error")
+        self.assertIn("expired", cache.get(f"iso:job:{job}")["error"])
+        rows = {r["id"]: r for r in self.client.get("/deploy/iso/library/").data}
+        self.assertEqual(
+            (rows[base.pk]["enrolls"], rows[row.pk]["enrolls"]), (True, False)
+        )
+
+    def test_build_without_a_known_boot_menu_fails(self):
+        self.mocks()
+        base = self.ready()
+        self.put("w.iso")
+        job = self.job("3")
+        lay = layout()
+        lay.edits = {"/boot/grub/grub.cfg": bytes}
+        report = {"edited": [], "sha256": "ab" * 32, "size": 5}
+        with (
+            mock.patch.object(iso_layout, "full", return_value=lay),
+            mock.patch.object(iso, "inspect", return_value=INFO),
+            mock.patch.object(iso, "inject", return_value=report),
+        ):
+            body = {**self.body, "base": base.pk}
+            self.assertEqual(tasks.build_iso_task(job, body, "john"), "error")
+        self.assertIn("boot menu", cache.get(f"iso:job:{job}")["error"])
+        self.assertFalse(BaseIso.objects.filter(kind="built").exists())
 
     def test_bad_job_ids_are_404(self):
         for job in ("../etc", "A" * 32, "b" * 31, "c" * 32):

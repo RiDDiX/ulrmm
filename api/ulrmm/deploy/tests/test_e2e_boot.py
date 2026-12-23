@@ -206,7 +206,7 @@ class TestNetworkWait(Base):
                     base64.b64decode(m).decode()
                     for m in re.findall(r"printf %s (\S+) \| base64 -d", text)
                 ]
-                units = [b for b in bodies if "[Service]" in b]
+                units = [b for b in bodies if "first boot enrollment" in b]
                 self.assertEqual(len(units), 1, target_id)
                 self.assertIn("Restart=on-failure", units[0])
                 self.assertIn("/dev/tcp/", units[0])

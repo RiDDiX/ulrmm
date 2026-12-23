@@ -4,9 +4,11 @@
 import base64
 import datetime as dt
 import json
+import os
 import re
 import shlex
 import subprocess
+import tempfile
 from unittest import mock
 from xml.etree import ElementTree as ET
 
@@ -143,12 +145,13 @@ class TestValidate(LinuxBase):
             linux.validate_profile("ubuntu-24.04", _profile(keyboard="US_QWERTY!"))
 
     def test_bad_firewall_entry(self):
-        with self.assertRaises(ValidationError) as cm:
-            linux.validate_profile(
-                "ubuntu-24.04",
-                _profile(firewall={"enable": True, "allow": ["22/sctp"]}),
-            )
-        self.assertIn("firewall", cm.exception.detail)
+        for entry in ("22/sctp", "99999/tcp", "0/udp"):
+            with self.subTest(entry), self.assertRaises(ValidationError) as cm:
+                linux.validate_profile(
+                    "ubuntu-24.04",
+                    _profile(firewall={"enable": True, "allow": [entry]}),
+                )
+            self.assertIn("firewall", cm.exception.detail)
 
     def test_bad_ssh_key(self):
         with self.assertRaises(ValidationError):
@@ -301,6 +304,28 @@ class TestAutoinstall(LinuxBase):
 
 
 class TestPreseed(LinuxBase):
+    def test_ufw_rules_are_set_on_the_installed_system(self):
+        # ufw does not work in the chroot of the Debian installer
+        cmds = linux._fw_cmds("ufw", {"allow": ["443/tcp"]}, True)
+        self.assertFalse([c for c in cmds if c.startswith("ufw ")])
+        unit = base64.b64decode(cmds[0].split()[2]).decode()
+        starts = [
+            line.split("=", 1)[1]
+            for line in unit.splitlines()
+            if line.startswith("ExecStart=")
+        ]
+        self.assertEqual(
+            starts,
+            [
+                "-/usr/sbin/ufw allow 443/tcp",
+                "-/usr/sbin/ufw allow 22/tcp",
+                "/usr/sbin/ufw --force enable",
+            ],
+        )
+        name = cmds[1].split()[-1]
+        self.assertTrue(cmds[0].endswith(f"/etc/systemd/system/{name}"))
+        self.assertIn(name, unit)
+
     def test_lines(self):
         files, _ = self.render("debian-12")
         text = files[0]["content"]
@@ -344,6 +369,61 @@ class TestKickstart(LinuxBase):
             "autopart --type=lvm --fstype=ext4 --encrypted --luks-version=luks2", text
         )
         self.assertIn("%packages", text)
+
+    def test_a_given_disk_is_the_only_one_touched(self):
+        for device, want in (
+            ("/dev/sda", "sda"),
+            ("/dev/disk/by-id/ata-X_1", "disk/by-id/ata-X_1"),
+        ):
+            prof = _profile(luks={"enable": False}, disk={"device": device})
+            text = self.render("rocky-10", prof)[0][0]["content"]
+            self.assertIn(f"\nignoredisk --only-use={want}\n", text)
+            self.assertIn(f"\nclearpart --all --initlabel --drives={want}\n", text)
+            self.assertNotIn("%include", text)
+
+    def test_without_a_disk_only_a_single_one_is_used(self):
+        self._one_disk("")
+        self._one_disk("it's $HOME `id` \\ #1")
+
+    def _one_disk(self, phrase):
+        luks = {"enable": True, "passphrase": phrase} if phrase else {"enable": False}
+        prof = _profile(luks=luks, disk={})
+        text = self.render("rocky-10", prof)[0][0]["content"]
+        fail = " --erroronfail" if phrase else ""
+        before, _, rest = text.partition(f"%pre{fail} --interpreter=/bin/sh\n")
+        self.assertIn("\n%include /tmp/ulrmm-storage.ks\n", before)
+        for word in ("clearpart", "zerombr", "autopart"):
+            self.assertNotIn(word, before)
+        script = rest.partition("%end\n")[0]
+        usb = "sdu disk 0 0 64000000000 usb\nsr0 rom 1 1 900000000 sata\n"
+        sda = "sda disk 0 0 64000000000 sata\n"
+        for disks, used in (
+            (sda + usb, "sda"),
+            ("vda disk 0 0 64000000000 \nzram0 disk 0 0 9000000000 \n", "vda"),
+            (sda + "sdb disk 0 0 9000000000000 sata\n" + usb, None),
+            (usb, None),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                tool = os.path.join(tmp, "lsblk")
+                with open(tool, "w") as f:
+                    f.write(f"#!/bin/sh\ncat <<'X'\n{disks}X\n")
+                os.chmod(tool, 0o755)
+                out = os.path.join(tmp, "out.ks")
+                done = subprocess.run(
+                    ["sh", "-c", script.replace("/tmp/ulrmm-storage.ks", out)],
+                    env={"PATH": f"{tmp}:{os.environ['PATH']}"},
+                )
+                # an encrypted install never goes on without its encryption
+                self.assertEqual(done.returncode, int(used is None and bool(phrase)))
+                with open(out) as f:
+                    got = f.read()
+            if used is None:
+                self.assertEqual(got, "")
+                continue
+            self.assertIn(f"ignoredisk --only-use={used}\n", got)
+            self.assertIn(f"--drives={used}\n", got)
+            args = shlex.split(_autopart(got), comments=True)
+            self.assertEqual(f"--passphrase={phrase}" in args, bool(phrase))
 
     def test_rhel10_omits_removed(self):
         files, _ = self.render("rhel-10")
@@ -496,7 +576,9 @@ class TestArch(LinuxBase):
         files, _ = self.render("arch", _arch_profile(filesystem="btrfs"))
         cfg = json.loads(files[0]["content"])
         self.assertEqual(cfg["network_config"], {"type": "iso"})
-        self.assertIn("systemctl enable ufw", cfg["custom_commands"])
+        self.assertTrue(
+            any(c.startswith("systemctl enable ufw ") for c in cfg["custom_commands"])
+        )
         boot, root = cfg["disk_config"]["device_modifications"][0]["partitions"]
         self.assertEqual((boot["mountpoint"], boot["fs_type"]), ("/boot", "fat32"))
         self.assertEqual(boot["flags"], ["boot", "esp"])

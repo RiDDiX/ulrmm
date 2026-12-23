@@ -183,6 +183,8 @@ class TestIsoDownload(DownloadE2E):
         self.hook = None
         new = random.Random(8).randbytes(len(BODY))
         self.srv.body = new
+        # what Retry does
+        BaseIso.objects.filter(pk=row.pk).update(status="downloading")
         self.assertEqual(tasks.download_base_iso(row.pk), "ready")
         self.assertTrue(self.srv.ranges[1].startswith("bytes="))
         with open(self.dest, "rb") as f:
@@ -234,6 +236,22 @@ class TestIsoDownload(DownloadE2E):
         self.assertFalse(os.path.exists(self.dest))
         row.refresh_from_db()
         self.assertEqual((row.status, row.error), ("error", "cancelled"))
+
+    def test_cancel_while_it_still_connects(self):
+        row = self.start()
+        url = f"/deploy/iso/library/{row.pk}"
+        real, seen = tasks._open, []
+
+        def slow(*args):
+            seen.append(self.client.post(f"{url}/cancel/").data["status"])
+            seen.append(self.client.post(f"{url}/retry/").status_code)
+            seen.append(tasks.download_base_iso(row.pk))
+            return real(*args)
+
+        with mock.patch.object(tasks, "_open", slow):
+            self.assertEqual(tasks.download_base_iso(row.pk), "cancelled")
+        # the running task ends itself, no second one writes the same file
+        self.assertEqual(seen, ["downloading", 400, "busy"])
 
     def test_killed_worker_leaves_a_retryable_row(self):
         row = self.start()

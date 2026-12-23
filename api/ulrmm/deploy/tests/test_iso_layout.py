@@ -5,6 +5,7 @@ import base64
 import datetime as dt
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 from unittest import mock
 
@@ -13,7 +14,7 @@ from django.conf import settings
 from django.utils import timezone as djangotime
 from model_bakery import baker
 
-from deploy import installers, iso_layout, linux, signing, windows
+from deploy import installers, iso, iso_layout, linux, signing, windows
 from deploy.signing import EnrollmentError
 from ulrmm.test import ULRMMTestCase
 
@@ -225,10 +226,14 @@ class TestLinux(Base):
         spk = (
             "default installspk\ntimeout 300\n"
             "ontimeout /install.amd/vmlinuz vga=788 speakup.synth=soft\n"
+            "menu autoboot Press a key, otherwise speech synthesis will be"
+            " started in # second{,s}...\n"
             "label installspk\n  append initrd=/install.amd/initrd.gz quiet\n"
         )
         out = layout.edits["/isolinux/spkgtk.cfg"](spk.encode()).decode()
         self.assertNotIn("ontimeout", out)
+        self.assertNotIn("speech synthesis will", out)
+        self.assertIn("\ntimeout 50\n", out)
         self.assertIn("append auto=true priority=critical preseed/file=", out)
 
     def test_full_rhel_skips_the_media_check(self):
@@ -283,17 +288,40 @@ class TestLinux(Base):
         with self.assertRaises(ValueError):
             iso_layout.full("rhel-9", self.deployment, files, None, {"os": "rhel"})
 
-    def test_full_notes_a_foreign_base(self):
+    def test_full_refuses_a_foreign_base(self):
         files = self.linux_files("debian-12")
-        layout = iso_layout.full(
-            "debian-12",
-            self.deployment,
-            files,
-            ("a.deb", b"x"),
-            {"label": "D", "os": "ubuntu"},
-        )
+
+        def full(found):
+            return iso_layout.full(
+                "debian-12",
+                self.deployment,
+                files,
+                ("a.deb", b"x"),
+                {"label": "D", "os": found},
+            )
+
+        with self.assertRaisesRegex(iso.IsoError, "holds ubuntu.*needs debian"):
+            full("ubuntu")
+        for target, found in (("fedora", "rhel"), ("rhel-9", "fedora")):
+            with self.assertRaises(iso.IsoError):
+                iso_layout.full(
+                    target,
+                    self.deployment,
+                    self.linux_files(target),
+                    None,
+                    {"label": "X", "os": found},
+                )
+        with self.assertRaisesRegex(iso.IsoError, "arm64"):
+            iso_layout.full(
+                "win11-pro",
+                self.deployment,
+                [],
+                None,
+                {"os": "windows", "arch": "arm64"},
+            )
+        layout = full("unknown")
         self.assertEqual(len(layout.notes), 2)
-        self.assertIn("does not match", layout.notes[0])
+        self.assertIn("not recognised", layout.notes[0])
         # a full image left attached would install again on the next boot
         self.assertIn("installs again", layout.notes[1])
         self.assertIn("/preseed.cfg", _layout_paths(layout))
@@ -404,6 +432,33 @@ class TestLocalAgent(Base):
         )
         r = subprocess.run(["bash", "-c", local, "x", "/dev/null"], capture_output=True)
         self.assertEqual(r.returncode, 1)
+
+    def test_failed_rpm_script_is_not_a_success(self):
+        for warning, code in (("%post(x) scriptlet failed, exit status 1", 1), ("", 0)):
+            with self.subTest(code), tempfile.TemporaryDirectory() as tmp:
+                seed = Path(tmp, "seed")
+                seed.mkdir()
+                Path(seed, "agent.rpm").touch()
+                rpm = Path(tmp, "rpm")
+                rpm.write_text(
+                    f'#!/bin/sh\necho "$1" >> {tmp}/calls\n'
+                    f'[ "$1" != -i ] || echo "{warning}" >&2\n'
+                )
+                rpm.chmod(0o755)
+                boot = Path(tmp, "boot.sh")
+                boot.write_text("download")
+                r = subprocess.run(
+                    ["bash", "-c", linux._LOCAL_PKG.replace(linux._SEED, str(seed))]
+                    + ["x", str(boot)],
+                    capture_output=True,
+                    env={"PATH": f"{tmp}:/usr/bin:/bin"},
+                )
+                self.assertEqual(r.returncode, code, r.stderr)
+                calls = Path(tmp, "calls").read_text().split()
+                self.assertEqual("-e" in calls, bool(code))
+                # the seed and the download script stay for the next try
+                self.assertEqual(seed.exists(), bool(code))
+                self.assertEqual(boot.read_text() == "download", bool(code))
 
     def test_copy_from_the_media(self):
         ks = self.linux_files("rhel-9")[0]["content"]

@@ -43,6 +43,28 @@ class TestChecksums(TestCase):
         with self.assertRaises(ValueError):
             checksums.expected_sha256(self.url, "http://m.test/S")
 
+    def test_current_takes_the_next_point_release(self):
+        url = "https://m.test/iso-cd/debian-13.7.0-amd64-netinst.iso"
+        text = (
+            f"{A}  debian-13.9.0-amd64-netinst.iso\n"
+            f"{B}  debian-13.10.0-amd64-netinst.iso\n"
+            f"{A}  debian-edu-13.11.0-amd64-netinst.iso\n"
+            f"{A}  debian-14.0.0-amd64-netinst.iso\n"
+        )
+        with fetch(text):
+            self.assertEqual(
+                checksums.current(url, "https://m.test/S"),
+                (
+                    "https://m.test/iso-cd/debian-13.10.0-amd64-netinst.iso",
+                    B.lower(),
+                ),
+            )
+        with fetch(text + f"{A}  debian-13.7.0-amd64-netinst.iso\n"):
+            self.assertEqual(checksums.current(url, "https://m.test/S"), (url, A))
+        with fetch(f"{A}  debian-14.0.0-amd64-netinst.iso\n"):
+            with self.assertRaisesRegex(ValueError, "no checksum"):
+                checksums.current(url, "https://m.test/S")
+
     def test_sums_url_on_a_private_host_is_refused(self):
         gai = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 443))]
         with (
