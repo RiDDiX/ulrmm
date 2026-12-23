@@ -852,6 +852,14 @@ $(nginx_uwsgi_api)
         uwsgi_read_timeout 300s;
     }
 
+    # an artifact to sign has up to 512 MiB (signing_tools.LIMIT), plus the form
+    location ~ ^/imaging/signing/(sign|test)/\$ {
+        client_max_body_size 513m;
+$(nginx_uwsgi_api)
+        uwsgi_ignore_client_abort on;
+        uwsgi_read_timeout 300s;
+    }
+
     # Recovery sends one bounded chunk per request. Internal deployments use
     # a separate VPN-only listener to attest the ingress in a uWSGI parameter.
     # nginx reads each chunk into memory first, so a slow link does not hold a

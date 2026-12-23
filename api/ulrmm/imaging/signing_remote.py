@@ -18,15 +18,21 @@ from .signing_pki import Refused, check
 from .service import audit
 
 
+class Unavailable(Refused):
+    """No answer for now; the submission at the provider goes on."""
+
+
 def request(method, url, **kwargs):
     try:
         r = requests.request(
             method, url, timeout=(8, 120), allow_redirects=False, **kwargs
         )
+        if r.status_code in (408, 429) or r.status_code >= 500:
+            raise Unavailable("Signing service unavailable.")
         check(200 <= r.status_code < 300, "Signing service rejected the request.")
         return r
     except requests.RequestException:
-        raise Refused("Signing service unavailable.") from None
+        raise Unavailable("Signing service unavailable.") from None
 
 
 def download(url, path, **options):

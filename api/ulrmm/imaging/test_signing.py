@@ -10,6 +10,7 @@ from datetime import timedelta
 from unittest.mock import Mock
 
 import pytest
+import requests
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.fernet import InvalidToken
@@ -405,6 +406,57 @@ def test_provider_contract(operator, ca, kind, monkeypatch, settings):
     )
     provider.refresh_from_db()
     assert provider.last_test == "signed"
+
+
+def test_short_outage_keeps_a_submission(operator, ca, monkeypatch):
+    opts, values = cloud(pki.SP)
+    provider = call(
+        operator,
+        "create",
+        name=uuid.uuid4().hex,
+        kind=pki.SP,
+        options=opts,
+        credentials=values,
+    ).data["id"]
+
+    def submit(submission):
+        pk = call(
+            operator,
+            "sign",
+            provider=str(provider),
+            authority=str(ca.pk),
+            file=SimpleUploadedFile("sample.exe", package()),
+        ).data["id"]
+        SigningArtifact.objects.filter(pk=pk).update(submission=submission)
+        return pk
+
+    def poll(pk, answer):
+        monkeypatch.setattr(remote.requests, "request", Mock(side_effect=[*answer]))
+        SigningArtifact.objects.filter(pk=pk, status="queued").update(status="pending")
+        jobs.sign.run(str(pk))
+        job = SigningArtifact.objects.get(pk=pk)
+        return job.status, jobs.path(job, "input").exists()
+
+    done = Mock(status_code=200)
+    done.json.return_value = {"status": "Completed"}
+    cut = Mock(status_code=200, __enter__=lambda r: r, __exit__=lambda *a: None)
+    cut.iter_content.side_effect = requests.exceptions.ChunkedEncodingError
+    waiting = Mock(status_code=200)
+    waiting.json.return_value = {"status": "InProgress"}
+    pk = submit(str(uuid.uuid4()))
+    for answer in (
+        [requests.ConnectionError()],
+        [Mock(status_code=503)],
+        [Mock(status_code=429)],
+        [done, cut],
+    ):
+        assert poll(pk, answer) == ("pending", True)
+        assert "unavailable" in SigningArtifact.objects.get(pk=pk).detail
+    assert poll(pk, [waiting]) == ("pending", True)
+    assert SigningArtifact.objects.get(pk=pk).detail == ""
+    assert poll(pk, [Mock(status_code=403)]) == ("failed", False)
+    # without a submission nothing waits at the provider
+    assert poll(submit(""), [requests.ConnectionError()]) == ("failed", False)
 
 
 def test_stalled_signing_claim_fails_and_stays_failed(operator, ca, monkeypatch):

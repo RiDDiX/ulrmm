@@ -70,6 +70,7 @@ Without a timestamp, a Windows signature stops being valid when the certificate 
 
 - The dashboard warns 60, 30 and 7 days before an identity expires and again when it has expired. The internal publisher certificate is valid for 365 days. For an external provider, enter the expiry date yourself.
 - **Rotate** replaces the internal certificate chain at once and revokes the old one. Devices need the new trust, and Linux devices need the new key in their firmware. For a gradual change, create a second internal PKI and move the devices in groups.
+- When a cloud provider does not answer, the job stays queued and is tried again for a while. A refused login or file ends the job at once.
 - **Revoke** deletes the stored credentials and removes the trust from managed devices at their next contact. Revoke a certificate from another issuer there too.
 
 ## Linux kernel modules and Secure Boot

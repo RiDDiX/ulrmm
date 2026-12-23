@@ -11,6 +11,7 @@ import tempfile
 from datetime import timedelta
 from pathlib import Path
 
+import requests
 from celery import shared_task
 from django.conf import settings
 from django.db import transaction
@@ -169,6 +170,9 @@ def sign(pk):
         return
     job = SigningArtifact.objects.select_related("provider", "authority").get(pk=pk)
     job.status = "failed"
+    job.detail = ""
+    # before this run: a submission whose upload broke off never completes
+    submitted = bool(job.submission)
     try:
         pki.active(job.provider)
         pki.active(job.authority)
@@ -183,6 +187,10 @@ def sign(pk):
         job.status = "signed" if result else "pending"
         if result:
             verify(job)
+    except (remote.Unavailable, requests.RequestException):
+        # the next tick asks again, up to the end of the signing window
+        job.detail = "Signing service unavailable."
+        job.status = "pending" if submitted else "failed"
     except Refused as e:
         job.detail = str(e)
         job.status = "failed"

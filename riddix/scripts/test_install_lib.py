@@ -511,6 +511,23 @@ class TestTexts(Base):
         # a verification read or a slow seal answer past 60 s is no 504
         self.assertIn("uwsgi_read_timeout 300s;", body)
 
+    def test_signing_uploads_fit_the_limit_of_the_application(self):
+        conf = self.render(
+            "rmm_nginx_conf api.example.com rmm.example.com /c/cert.pem /c/key.pem"
+        )
+        pattern, body = re.search(
+            r"location ~ (\^/imaging/signing/\S+) \{\n(.*?)\n    \}", conf, re.S
+        ).groups()
+        for action in ("sign", "test"):
+            self.assertTrue(re.search(pattern, f"/imaging/signing/{action}/"))
+        self.assertFalse(re.search(pattern, "/imaging/signing/create/"))
+        tools = REPO / "api/ulrmm/imaging/signing_tools.py"
+        limit = re.search(r"^LIMIT = (\d+) << 20$", tools.read_text(), re.M).group(1)
+        size = re.search(r"client_max_body_size (\d+)m;", body).group(1)
+        self.assertGreater(int(size), int(limit))
+        for line in ("uwsgi_pass  ulrmm;", "uwsgi_read_timeout 300s;"):
+            self.assertIn(f"        {line}", body)
+
     def test_imaging_ingest_streams_to_nats_api(self):
         conf = self.render(
             "rmm_nginx_conf api.example.com rmm.example.com /c/cert.pem /c/key.pem"
@@ -831,8 +848,8 @@ class TestIpMode(Base):
         self.assertEqual(r.stdout.split()[-2:], ["mesh.ex.com", "443"])
 
     def test_default_output_is_unchanged(self):
-        # sha256 of these renders before IP mode existed, plus the recovery
-        # location; any change to a default install's nginx sites or
+        # sha256 of these renders before IP mode existed, plus the recovery and
+        # signing locations; any change to a default install's nginx sites or
         # MeshCentral config shows up here
         sites = (
             # the curve list follows the host's OpenSSL
@@ -845,7 +862,7 @@ class TestIpMode(Base):
         r = self.lib(sites)
         self.assertEqual(
             hashlib.sha256(r.stdout.encode()).hexdigest(),
-            "879c7e34146c3f46dc7b79d2949095e6b8c3252e61a0f8eeb7dbbff831c35ca5",
+            "47f4ba69a0e73a41affa253ced3a78047975cd08ca0f9f33ebbd9ca2ed991154",
         )
         jq = re.search(r"^jq -n --arg mesh .*?^}'", INSTALL.read_text(), re.S | re.M)
         r = self.bash(
@@ -1267,6 +1284,17 @@ class TestDockerCompose(Base):
         r = self.config(self.env_file(**names), "compose.yml")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("or SERVER_IP with compose.ip.yml", r.stderr)
+
+    def test_kvm_overlay_reaches_only_the_worker(self):
+        r = self.config(self.env_file(KVM_GID="104"), "compose.yml", "compose.kvm.yml")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.count("source: /dev/kvm"), 1)
+        celery = r.stdout.split("\n  celery:\n")[1].split("\n  celerybeat:\n")[0]
+        self.assertIn("source: /dev/kvm", celery)
+        self.assertIn('    group_add:\n      - "104"\n', celery)
+        r = self.config(self.env_file(), "compose.yml", "compose.kvm.yml")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("needs KVM_GID in .env", r.stderr)
 
 
 class TestLetsencryptWildcard(Base):
