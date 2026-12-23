@@ -29,6 +29,7 @@ from .models import (
     PatchErrorKind,
     PatchEvent,
     PatchEventType,
+    PatchHostState,
     PatchSeverity,
     PatchState,
 )
@@ -353,11 +354,18 @@ def sync_agent_updates(agent: "Agent", actor: str) -> dict:
     return counts
 
 
-def mirror_agent_updates(agent: "Agent") -> None:
-    """T-2: mirror an ingest into the patch records. Never breaks the ingest."""
+def mirror_agent_updates(agent: "Agent", complete: bool = True) -> None:
+    """T-2: mirror an ingest into the patch records. Never breaks the ingest.
+
+    complete: every update source answered, so the scan time may be stored.
+    """
     from logs.models import DebugLog
 
     try:
+        if complete:
+            now = {"scanned_at": djangotime.now()}
+            if not PatchHostState.objects.filter(agent=agent).update(**now):
+                PatchHostState.objects.update_or_create(agent=agent, defaults=now)
         sync_agent_updates(agent, ACTOR_MIRRORED)
     except Exception as e:
         DebugLog.error(

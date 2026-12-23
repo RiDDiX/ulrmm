@@ -25,6 +25,7 @@ from .models import (
     Patch,
     PatchDevice,
     PatchEvent,
+    PatchHostState,
     PatchPolicy,
 )
 from .tasks import prune_patch_events
@@ -359,6 +360,56 @@ class TestIngestMirror(ULRMMTestCase):
         self.assertEqual(record.patch.candidate_version, "10.42-1+deb12u1")
         self.assertEqual(PatchEvent.objects.get().actor, ACTOR_MIRRORED)
 
+    def scanned_at(self):
+        state = PatchHostState.objects.filter(agent=self.agent).first()
+        return state and state.scanned_at
+
+    def test_scan_time_set_by_a_windows_scan_without_open_updates(self):
+        # an empty scan is refused, so it is no evidence either
+        r = self.client.post(self.url, {"wua_updates": []}, format="json")
+        self.assertEqual(r.status_code, 400)
+        self.assertIsNone(self.scanned_at())
+
+        item = {**self.wua_update("{done}"), "installed": True}
+        r = self.client.post(self.url, {"wua_updates": [item]}, format="json")
+        self.assertEqual(r.status_code, 200)
+        self.assertIsNotNone(self.scanned_at())
+
+    def test_scan_time_kept_when_a_source_failed(self):
+        _import_updates(self.agent, parse_packages_output("R\t0\n"))
+        before = self.scanned_at()
+        self.assertIsNotNone(before)
+        for key in (
+            "apt",
+            "softwareupdate",
+            "apt-update",
+            "zypper-refresh",
+            "apk-refresh",
+            "brew-refresh",
+            "pkg-refresh",
+            "none",
+            "apt-skipped",
+        ):
+            with self.subTest(key=key):
+                _import_updates(
+                    self.agent, parse_packages_output(f"E\t{key}\tfailed\nR\t0\n")
+                )
+                self.assertEqual(self.scanned_at(), before)
+
+        # an inventory error says nothing about the updates
+        _import_updates(
+            self.agent, parse_packages_output("E\tsnap-inventory\tfailed\nR\t0\n")
+        )
+        self.assertGreater(self.scanned_at(), before)
+
+    def test_scan_time_failure_leaves_the_ingest_alone(self):
+        with patch(
+            "patches.mirror.PatchHostState.objects.update_or_create",
+            side_effect=Exception("boom"),
+        ):
+            _import_updates(self.agent, parse_packages_output(PCRE))
+        self.assertEqual(self.agent.winupdates.count(), 1)
+
     def test_the_mirror_leaves_the_update_rows_alone(self):
         win_update(self.agent, "{one}", action="approve")
         win_update(self.agent, "{two}", action="ignore", installed=True)
@@ -504,9 +555,10 @@ class TestIngestMirror(ULRMMTestCase):
         with CaptureQueriesContext(connection) as queries:
             mirror_agent_updates(self.agent)
 
-        # read the rows, read and refresh the catalogue, read the records,
-        # plus the savepoint pair the atomic block takes inside the test
-        self.assertEqual(len(queries), 6)
+        # store the scan time, read the rows, read and refresh the catalogue,
+        # read the records, plus the savepoint pair the atomic block takes
+        # inside the test
+        self.assertEqual(len(queries), 7)
 
 
 class TestPatchEventPrune(ULRMMTestCase):

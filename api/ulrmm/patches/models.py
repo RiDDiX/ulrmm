@@ -427,6 +427,8 @@ class PatchHostState(models.Model):
         choices=SystemUpgradeState.choices,
         default=SystemUpgradeState.CURRENT,
     )
+    # the last complete update scan; without one an empty list proves nothing
+    scanned_at = models.DateTimeField(null=True, blank=True)
 
     def __str__(self):
         return self.agent.hostname

@@ -6,6 +6,8 @@ import copy
 import pytest
 
 from checks.health import (
+    AV_UNKNOWN,
+    SIGNATURES_UNKNOWN,
     ERROR,
     FAILING,
     MIN_RUN_INTERVAL,
@@ -14,6 +16,7 @@ from checks.health import (
     evaluate,
     is_virtual,
     run_interval,
+    security_facts,
 )
 
 # shapes as measured on the fleet (2026-09-24)
@@ -446,9 +449,54 @@ def test_partly_read_security_never_passes():
     assert sec("windows", h) == (FAILING, WARNING, "Defender status not read")
 
 
+def test_defender_without_signatures():
+    # Windows Server without definitions: no Security Center, no age sent
+    server = copy.deepcopy(PC_WZ_HA)
+    server["av"] = []
+    del server["defender"]["sig_age_days"]
+    status, severity, text = sec("windows", server)
+    assert (status, severity) == (PASSING, None)
+    assert SIGNATURES_UNKNOWN in text
+    assert security_facts("windows", server, 7)[:2] == ([], [SIGNATURES_UNKNOWN])
+
+    # the Security Center vouches for the definitions
+    client = {**server, "av": PC_WZ_HA["av"]}
+    assert security_facts("windows", client, 7)[:2] == ([], [])
+    client["av"] = [{**PC_WZ_HA["av"][0], "up_to_date": None}]
+    assert security_facts("windows", client, 7)[1] == [SIGNATURES_UNKNOWN]
+
+
 def test_run_interval():
     assert run_interval("security", 0, 120) == 900
     assert run_interval("hwhealth", 30, 120) == MIN_RUN_INTERVAL
     assert run_interval("hwhealth", 3600, 120) == 3600
     assert run_interval("cpuload", 0, 120) == 120
     assert run_interval("cpuload", 30, 120) == 30
+
+
+def test_security_facts_keep_unread_apart():
+    assert security_facts("windows", RIDDIX_PC, 7) == (
+        [],
+        [],
+        ["antivirus ESET Security"],
+    )
+    off = {**RIDDIX_PC, "firewall": {"enabled": False}}
+    assert security_facts("windows", off, 7)[0] == ["firewall off"]
+
+    unread = {
+        **RIDDIX_PC,
+        "firewall": {"enabled": None},
+        "errors": ["security center: no answer; try again"],
+    }
+    problems, gaps, _ = security_facts("windows", unread, 7)
+    assert problems == []
+    assert gaps == [
+        "firewall state unknown",
+        "not read: security center: no answer; try again",
+    ]
+
+    server = {"v": 1, "av": [], "firewall": {"enabled": True}}
+    assert security_facts("windows", server, 7)[:2] == ([], [AV_UNKNOWN])
+    for broken in (None, [], {}, {"v": 1}, {"v": 1, "av": 3, "firewall": {}}):
+        problems, gaps, _ = security_facts("windows", broken, 7)
+        assert problems == [] and len(gaps) == 1

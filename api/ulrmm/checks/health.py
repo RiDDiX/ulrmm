@@ -85,6 +85,13 @@ VM_MAKERS = (
     "hypervisor",
 )
 
+# texts that say something was not read, not that it is wrong
+AV_UNKNOWN = "antivirus state unknown (no Security Center)"
+DEFENDER_UNREAD = "Defender status not read"
+SIGNATURES_UNKNOWN = "Defender signature age unknown"
+FIREWALL_UNKNOWN = "firewall state unknown"
+NOT_READ = "not read: "
+
 Problems = list[tuple[str, str]]
 
 
@@ -194,26 +201,29 @@ def _security(
             problems.append((ERROR, "Defender real-time protection off"))
         else:
             # server editions have no Security Center to ask
-            notes.append("antivirus state unknown (no Security Center)")
+            notes.append(AV_UNKNOWN)
 
         in_use = any(
             "defender" in _s(e.get("name"), MAX_STR).lower() for e in enabled
         ) or (not wsc and defender_on)
         age = _n(defender.get("sig_age_days"))
         if in_use and not defender:
-            problems.append((WARNING, "Defender status not read"))
+            problems.append((WARNING, DEFENDER_UNREAD))
         elif in_use and age is not None:
             if err and age > err:
                 problems.append((ERROR, f"Defender signatures {age:g} days old"))
             elif warn and age > warn:
                 problems.append((WARNING, f"Defender signatures {age:g} days old"))
+        elif in_use and not any(e.get("up_to_date") is True for e in enabled):
+            # the agent sends no age when signatures were never installed
+            notes.append(SIGNATURES_UNKNOWN)
     elif plat == "darwin" and not enabled:
         problems.append((ERROR, "XProtect missing"))
 
     if firewall_on is False:
         problems.append((ERROR, "firewall off"))
     elif firewall_on is None:
-        problems.append((WARNING, "firewall state unknown"))
+        problems.append((WARNING, FIREWALL_UNKNOWN))
 
     notes.insert(0, f"antivirus {names}")
     return problems, notes
@@ -265,24 +275,17 @@ def _hardware(health: dict, warn: Any, err: Any) -> tuple[Problems, list[str]]:
     return problems, [f"{len(disks)} disk(s)"]
 
 
-def evaluate(
-    check_type: str,
-    plat: str,
-    health: Any,
-    warn: Any,
-    err: Any,
-    make_model: Callable[[], Any] = lambda: "",
-) -> tuple[str, Optional[str], str]:
-    """Returns (status, severity or None when passing, text for more_info).
-    ``make_model`` gives the device's stored make and model; it is only read
-    when a hardware report lists no disk because smartctl is missing."""
+def _judge(
+    kind: str, plat: str, health: Any, warn: Any, err: Any
+) -> tuple[Problems, list[str], list[str]]:
+    """Problems, notes and collector errors. ValueError: a report nothing can
+    be said about, with the reason as its text."""
     if health is None:
-        return FAILING, WARNING, "no health report, agent update required"
+        raise ValueError("no health report, agent update required")
     version = health.get("v") if isinstance(health, dict) else None
     if not isinstance(version, int):
-        return FAILING, WARNING, "malformed health report"
+        raise ValueError("malformed health report")
 
-    kind = SECURITY if check_type == SECURITY else HW_HEALTH
     raw_errors = health.get("errors")
     errors = [
         e[:MAX_STR]
@@ -300,7 +303,7 @@ def evaluate(
     ]
     if judged and missing:
         why = "; ".join(errors[:MAX_REASONS]) or "no " + ", ".join(missing)
-        return FAILING, WARNING, f"health report incomplete: {why}"[:MAX_TEXT]
+        raise ValueError(f"health report incomplete: {why}"[:MAX_TEXT])
 
     try:
         if kind == SECURITY:
@@ -308,14 +311,49 @@ def evaluate(
         else:
             problems, notes = _hardware(health, warn, err)
     except Exception:
-        return FAILING, WARNING, "malformed health report"
+        raise ValueError("malformed health report")
 
     if judged:
         problems += [
-            (WARNING, f"not read: {e}")
-            for e in errors
-            if e.startswith(GAP_ERRORS[kind])
+            (WARNING, NOT_READ + e) for e in errors if e.startswith(GAP_ERRORS[kind])
         ]
+    return problems, notes, errors
+
+
+def security_facts(
+    plat: str, health: Any, signature_days: int
+) -> tuple[list[str], list[str], list[str]]:
+    """The security verdict as (problems, what was not read, notes)."""
+    try:
+        found, notes, _ = _judge(SECURITY, plat, health, signature_days, signature_days)
+    except ValueError as error:
+        return [], [str(error)], []
+    unread = [
+        text
+        for text in [text for _, text in found] + notes
+        if text in (AV_UNKNOWN, DEFENDER_UNREAD, SIGNATURES_UNKNOWN, FIREWALL_UNKNOWN)
+        or text.startswith(NOT_READ)
+    ]
+    problems = [text for _, text in found if text not in unread]
+    return problems, unread, [text for text in notes if text not in unread]
+
+
+def evaluate(
+    check_type: str,
+    plat: str,
+    health: Any,
+    warn: Any,
+    err: Any,
+    make_model: Callable[[], Any] = lambda: "",
+) -> tuple[str, Optional[str], str]:
+    """Returns (status, severity or None when passing, text for more_info).
+    ``make_model`` gives the device's stored make and model; it is only read
+    when a hardware report lists no disk because smartctl is missing."""
+    kind = SECURITY if check_type == SECURITY else HW_HEALTH
+    try:
+        problems, notes, errors = _judge(kind, plat, health, warn, err)
+    except ValueError as error:
+        return FAILING, WARNING, str(error)
 
     extra = []
     if (

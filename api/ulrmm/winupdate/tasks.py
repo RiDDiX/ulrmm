@@ -53,6 +53,15 @@ LOG = DebugLogType.WIN_UPDATES
 # error keys of posix_packages.sh that name an inventory source, not a manager
 SOURCE_ALIASES = {"system_profiler": ["app"], "brew": ["brew", "brew-cask"]}
 UPDATE_SOURCES = set(PACKAGE_MANAGERS)
+# after a failed refresh the scan goes on with the old package index
+SCAN_GAPS = UPDATE_SOURCES | {
+    "apt-update",
+    "zypper-refresh",
+    "apk-refresh",
+    "brew-refresh",
+    "pkg-refresh",
+    "none",
+}
 
 _BUSY = object()
 
@@ -342,7 +351,9 @@ def _import_updates(agent, parsed: ParsedPackages) -> None:
         agent.needs_reboot = bool(parsed.reboot_required)
         agent.save(update_fields=["needs_reboot"])
 
-    mirror.mirror_agent_updates(agent)
+    keys = _error_keys(parsed)
+    complete = not keys & SCAN_GAPS and not any(k.endswith("-skipped") for k in keys)
+    mirror.mirror_agent_updates(agent, complete=complete)
 
 
 def _save_software(agent, parsed: ParsedPackages) -> None:

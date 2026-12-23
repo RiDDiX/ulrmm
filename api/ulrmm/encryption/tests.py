@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
 import json
+import time
 from unittest.mock import patch
 
 from django.core.cache import cache
@@ -17,9 +18,10 @@ from ulrmm.constants import AgentPlat, AuditActionType
 from ulrmm.test import LOCMEM_CACHE, ULRMMTestCase
 
 from .models import EncryptionState, KeyStatus, RecoveryKey
-from .tasks import collect_recovery_keys_task
+from .tasks import TRY_EVERY, collect_recovery_keys_task
 from .utils import (
     COLLECT_TIMEOUT,
+    COLLECTORS,
     MAX_MARKERS,
     ROTATE_TIMEOUT,
     SCRIPTS,
@@ -617,26 +619,61 @@ class TestSummary(EncryptionTestCase):
 
 class TestTask(EncryptionTestCase):
     @patch("agents.models.Agent.nats_cmd")
-    def test_online_windows_agents_only(self, nats):
-        online = baker.make_recipe("agents.online_agent", plat=AgentPlat.WINDOWS)
-        baker.make_recipe("agents.offline_agent", plat=AgentPlat.WINDOWS)
-        baker.make_recipe("agents.online_agent", plat=AgentPlat.LINUX)
-        baker.make_recipe("agents.online_agent", plat=AgentPlat.DARWIN)
-        nats.return_value = WIN_OK
+    def test_online_agents_of_every_platform(self, nats):
+        windows, mac, linux, _ = [
+            baker.make_recipe("agents.online_agent", plat=plat)
+            for plat in (
+                AgentPlat.WINDOWS,
+                AgentPlat.DARWIN,
+                AgentPlat.LINUX,
+                AgentPlat.FREEBSD,
+            )
+        ]
+        for plat in COLLECTORS:
+            baker.make_recipe("agents.offline_agent", plat=plat)
+        replies = {
+            (SCRIPTS / "collect_windows.ps1").read_text(): WIN_OK,
+            (SCRIPTS / "status_mac.sh").read_text(): reply(
+                "ULRMM-FVS on|100|true\nULRMM-END\n"
+            ),
+            (SCRIPTS / "status_linux.sh").read_text(): reply(
+                "ULRMM-LUKS /dev/sda3|/\nULRMM-END\n"
+            ),
+        }
+        nats.side_effect = lambda data, **kwargs: replies[data["payload"]["code"]]
 
         collect_recovery_keys_task()
-        nats.assert_called_once()
-        self.assertEqual(
-            nats.call_args.args[0]["payload"]["code"],
-            (SCRIPTS / "collect_windows.ps1").read_text(),
-        )
+        self.assertEqual(nats.call_count, 3)
         self.assertEqual(
             set(RecoveryKey.objects.values_list("agent_id", "protector_id")),
-            {(online.pk, ID1), (online.pk, ID2)},
+            {(windows.pk, ID1), (windows.pk, ID2)},
         )
-        state = EncryptionState.objects.get()
-        self.assertEqual(state.agent_id, online.pk)
-        self.assertIsNotNone(state.collected_at)
+        states = {s.agent_id: s for s in EncryptionState.objects.all()}
+        self.assertEqual(set(states), {windows.pk, mac.pk, linux.pk})
+        for state in states.values():
+            self.assertIsNotNone(state.collected_at)
+        self.assertEqual(states[mac.pk].volumes[0]["kind"], "filevault")
+        self.assertEqual(states[linux.pk].volumes[0]["mount"], "/")
+
+    @override_settings(CACHES=LOCMEM_CACHE)
+    @patch("agents.models.Agent.nats_cmd")
+    def test_a_device_is_tried_once_in_20_hours(self, nats):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        agent = baker.make_recipe("agents.online_agent", plat=AgentPlat.WINDOWS)
+        # a failed read waits too
+        nats.return_value = "timeout"
+        collect_recovery_keys_task()
+        collect_recovery_keys_task()
+        self.assertEqual(nats.call_count, 1)
+        self.assertNotEqual(EncryptionState.objects.get().error, "")
+
+        later = time.time() + TRY_EVERY + 1
+        with patch("django.core.cache.backends.locmem.time.time", return_value=later):
+            nats.return_value = WIN_OK
+            collect_recovery_keys_task()
+        self.assertEqual(nats.call_count, 2)
+        self.assertEqual(RecoveryKey.objects.filter(agent=agent).count(), 2)
 
     @patch("agents.models.Agent.nats_cmd")
     def test_a_failing_agent_does_not_stop_the_run(self, nats):

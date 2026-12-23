@@ -977,6 +977,111 @@ def test_script_pkg_scan(tmp_path):
     ]
 
 
+def scan(function, tools):
+    runner = (
+        script_function("lastmsg")
+        + script_function("err")
+        + script_function(function)
+        + tools
+        + f'T=$(mktemp -d)\nDNF=dnf\n{function}\nrm -rf "$T"\n'
+    )
+    r = subprocess.run(["sh", "-c", runner], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    parsed = parse_packages_output(r.stdout + "R\t0\n")
+    assert not parsed.errors
+    return {
+        u["name"]: (u["severity"], u["categories"], u["description"])
+        for u in parsed.updates
+    }
+
+
+UNRATED = ["security", "severity not rated"]
+
+
+@pytest.mark.skipif(
+    not shutil.which("sh") or not shutil.which("awk"), reason="needs sh and awk"
+)
+@pytest.mark.parametrize("dnf5", [False, True])
+def test_script_dnf_advisory_without_severity(tmp_path, dnf5):
+    advisories = (
+        ("FEDORA-EPEL-1", "None", "foo-2-1.el9.x86_64"),
+        ("FEDORA-EPEL-2", "Low", "low-2-1.el9.x86_64"),
+        ("FEDORA-EPEL-3", "Important", "both-2-1.el9.x86_64"),
+        ("FEDORA-EPEL-4", "None", "both-2-1.el9.x86_64"),
+    )
+    (tmp_path / "ui").write_text(
+        "".join(
+            (
+                f"{advisory} security {severity} {nevra} 2026-12-01 10:00:00\n"
+                if dnf5
+                else f"{advisory} {severity}/Sec. {nevra}\n"
+            )
+            for advisory, severity, nevra in advisories
+        )
+    )
+    names = ("foo", "low", "both", "plain")
+    (tmp_path / "up").write_text(
+        "".join(f"{name}.x86_64  2-1.el9  epel\n" for name in names)
+    )
+    (tmp_path / "rpm").write_text(
+        "".join(f"{name}.x86_64\t1-1.el9\n" for name in names)
+    )
+    found = scan(
+        "scan_dnf",
+        f'rpm() {{ cat "{tmp_path}/rpm"; }}\n'
+        'dnf() { case "$*" in *updateinfo*) cat "'
+        f'{tmp_path}/ui" ;; *) cat "{tmp_path}/up"; return 100 ;; esac; }}\n',
+    )
+    change = "1-1.el9 -> 2-1.el9"
+    note = f"{change} (security, severity not rated)"
+    assert found == {
+        "foo": ("Low", UNRATED, note),
+        "low": ("Low", ["security"], f"{change} (security)"),
+        "both": ("Important", UNRATED, note),
+        "plain": ("", [], change),
+    }
+
+
+@pytest.mark.skipif(
+    not shutil.which("sh") or not shutil.which("awk"), reason="needs sh and awk"
+)
+def test_script_zypper_patch_without_severity(tmp_path):
+    (tmp_path / "updates").write_text(
+        "S | Repository | Name | Current Version | Available Version | Arch\n"
+        "--+------------+------+-----------------+-------------------+-------\n"
+        + "".join(
+            f"v | Main       | {name} | 1-1 | 2-1 | x86_64\n"
+            for name in ("foo", "low", "plain")
+        )
+    )
+    (tmp_path / "patches").write_text(
+        "Repository | Name | Category | Severity | Status\n"
+        "-----------+------+----------+----------+-------\n"
+        "Main | SUSE-1 | security | unspecified | needed\n"
+        "Main | SUSE-2 | security | low | needed\n"
+    )
+    (tmp_path / "info").write_text(
+        "".join(
+            f"Information for patch SUSE-{n}:\n-----\nName        : SUSE-{n}\n"
+            f"Severity    : {severity}\nConflicts   : [1]\n"
+            f"    {name}.x86_64 < 2-1\n\n"
+            for n, severity, name in ((1, "unspecified", "foo"), (2, "low", "low"))
+        )
+    )
+    found = scan(
+        "scan_zypper",
+        'zypper() { case "$*" in\n'
+        f'*list-updates*) cat "{tmp_path}/updates" ;;\n'
+        f'*list-patches*) cat "{tmp_path}/patches" ;;\n'
+        f'*info*) cat "{tmp_path}/info" ;;\nesac; }}\n',
+    )
+    assert found == {
+        "foo": ("Low", UNRATED, "1-1 -> 2-1 (security, severity not rated)"),
+        "low": ("Low", ["security"], "1-1 -> 2-1 (security)"),
+        "plain": ("", ["Main"], "1-1 -> 2-1 (Main)"),
+    }
+
+
 @pytest.mark.skipif(
     not shutil.which("sh") or not shutil.which("awk"), reason="needs sh and awk"
 )

@@ -9,6 +9,7 @@
 # Output is one tab separated record per line:
 #   S source name version publisher size_bytes install_epoch location [source_name source_version]
 #   U manager name arch current new severity category advisory summary
+#     (category security-unrated: a security advisory names no severity)
 #   R 0|1
 #   I guid exitcode message
 #   E manager message
@@ -457,7 +458,7 @@ scan_dnf() {
             return s == "Critical" ? 4 : s == "Important" ? 3 : s == "Moderate" ? 2 : s == "Low" ? 1 : 0
         }
         function catrank(c) {
-            return c == "security" ? 3 : c == "bugfix" ? 2 : c == "enhancement" ? 1 : 0
+            return c == "security-unrated" ? 4 : c == "security" ? 3 : c == "bugfix" ? 2 : c == "enhancement" ? 1 : 0
         }
         FILENAME == ARGV[1] { cur[$1] = $2; next }
         FILENAME == ARGV[2] {
@@ -480,7 +481,8 @@ scan_dnf() {
                 if (i == 4) sev = $3
             } else next
             if (nevra == "") next
-            if (type == "security" && rank(sev) == 0) sev = "Low"
+            unrated = (type == "security" && rank(sev) == 0)
+            if (unrated) sev = "Low"
             if (type != "security") sev = ""
             arch = nevra
             sub(/.*\./, "", arch)
@@ -489,6 +491,7 @@ scan_dnf() {
             sub(/-[^-]*-[^-]*$/, "", name)
             key = name "." arch
             if (rank(sev) > rank(usev[key])) usev[key] = sev
+            if (unrated) type = "security-unrated"
             if (catrank(type) > catrank(ucat[key])) ucat[key] = type
             if (index("," uadv[key] ",", "," adv ",") == 0)
                 uadv[key] = (uadv[key] == "") ? adv : uadv[key] "," adv
@@ -548,20 +551,22 @@ scan_zypper() {
             return s == "Critical" ? 4 : s == "Important" ? 3 : s == "Moderate" ? 2 : s == "Low" ? 1 : 0
         }
         FILENAME == ARGV[1] {
-            if ($0 ~ /^Information for patch /) { adv = ""; sev = ""; inc = 0; next }
+            if ($0 ~ /^Information for patch /) { adv = ""; sev = ""; unrated = 0; inc = 0; next }
             if ($0 !~ /^[ \t]/) inc = 0
             if ($0 ~ /^Name *:/) { adv = $0; sub(/^Name *: */, "", adv) }
             else if ($0 ~ /^Severity *:/) {
                 sev = $0
                 sub(/^Severity *: */, "", sev)
                 sev = toupper(substr(sev, 1, 1)) tolower(substr(sev, 2))
-                if (rank(sev) == 0) sev = "Low"
+                unrated = (rank(sev) == 0)
+                if (unrated) sev = "Low"
             } else if ($0 ~ /^Conflicts *:/) inc = 1
             else if (inc && $0 ~ /^[ \t]+[^ ]+ < /) {
                 split(trim($0), c, " ")
                 key = c[1]
                 if (key ~ /^srcpackage:/) next
                 if (rank(sev) > rank(usev[key])) usev[key] = sev
+                if (unrated) nosev[key] = 1
                 if (index("," uadv[key] ",", "," adv ",") == 0)
                     uadv[key] = (uadv[key] == "") ? adv : uadv[key] "," adv
             }
@@ -577,7 +582,7 @@ scan_zypper() {
             name = trim($col["Name"])
             arch = trim($col["Arch"])
             key = name "." arch
-            cat = (usev[key] != "") ? "security" : trim($col["Repository"])
+            cat = (key in nosev) ? "security-unrated" : (usev[key] != "") ? "security" : trim($col["Repository"])
             print "U", "zypper", name, arch, trim($col["Current Version"]), trim($col["Available Version"]), usev[key], cat, uadv[key], ""
         }' "$T/pi" "$T/lu"
 }

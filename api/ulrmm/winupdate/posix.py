@@ -40,6 +40,10 @@ SCRIPT_ENV_VARS = [
 ]
 
 SEVERITIES = ("Critical", "Important", "Moderate", "Low")
+# the script's category for an update with a security advisory that names no
+# severity; its severity is Low then, or that of another advisory
+SECURITY_UNRATED = "security-unrated"
+UNRATED_SEVERITY = "severity not rated"
 
 # guid prefixes, keep in sync with valid_guid() in posix_packages.sh
 PACKAGE_MANAGERS = (
@@ -294,16 +298,19 @@ def _update(rec: list[str], errors: list[str]) -> dict | None:
         )
         return None
 
+    categories = [category] if category else []
+    if category == SECURITY_UNRATED:
+        categories = ["security", UNRATED_SEVERITY]
     description = f"{current} -> {new}"
-    if category:
-        description += f" ({category})"
+    if categories:
+        description += f" ({', '.join(categories)})"
 
     return {
         "guid": guid,
         "kb": name[:100],
         "title": SUPERSEDED_TITLE_RE.sub(r"[\1", name),
         "severity": severity if severity in SEVERITIES else "",
-        "categories": [category] if category else [],
+        "categories": categories,
         "kb_article_ids": [i for i in advisory.split(",") if i],
         "description": description,
         "manager": manager,
