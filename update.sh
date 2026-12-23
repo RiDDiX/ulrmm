@@ -13,7 +13,7 @@
 # All code sits in functions and main runs from the last line: the checkout
 # replaces this file while it runs.
 
-SCRIPT_VERSION="193"
+SCRIPT_VERSION="194"
 
 # cron and some sudo setups leave USER unset
 USER=${USER:-$(id -un)}
@@ -206,8 +206,7 @@ on_exit() {
     rm -rf "${TMP_PATHS[@]}"
   fi
   # the new tree is in /rmm but the update did not finish: previous tree back
-  if [ "$rc" -ne 0 ] && [ "$TREE_REPLACED" = true ] && [ "$ROLLING_BACK" != true ] &&
-    { { [ "$RELEASE" = true ] && [ -n "$ROLLBACK_DIR" ]; } || { [ "$RELEASE" != true ] && [ -n "$PREV_COMMIT" ]; }; }; then
+  if [ "$rc" -ne 0 ] && [ "$TREE_REPLACED" = true ] && [ "$ROLLING_BACK" != true ] && [ -n "$ROLLBACK_DIR" ]; then
     rollback "${DIE_MSG:-the update stopped, see the log}"
   fi
   if [ "$rc" -ne 0 ] && [ "$PROG_FINAL" != true ]; then
@@ -261,12 +260,12 @@ rollback() { # reason
   for s in celerybeat celery nginx nats-api nats rmm daphne; do
     sudo systemctl stop "$s"
   done
-  if [ "$RELEASE" = true ]; then
-    rsync -a --delete "${TREE_SYNC[@]}" "${ROLLBACK_DIR}/" /rmm/ || warn "WARNING: could not copy ${ROLLBACK_DIR} back."
-  elif [ -n "$PREV_COMMIT" ]; then
+  if [ "$RELEASE" != true ] && [ -n "$PREV_COMMIT" ]; then
     git -C /rmm checkout --quiet -f -B "$GIT_BRANCH" "$PREV_COMMIT" && git -C /rmm reset --quiet --hard "$PREV_COMMIT" &&
       git -C /rmm clean -df -e /api/ulrmm/ulrmm/private || warn "WARNING: git checkout of ${PREV_COMMIT:0:8} failed."
   fi
+  # a signed release leaves HEAD at an older commit, only the copy is the code that ran
+  rsync -a --delete "${TREE_SYNC[@]}" "${ROLLBACK_DIR}/" /rmm/ || warn "WARNING: could not copy ${ROLLBACK_DIR} back."
   if [ -d /var/www/rmm/dist.old ]; then
     sudo rm -rf /var/www/rmm/dist && sudo mv /var/www/rmm/dist.old /var/www/rmm/dist
     echo "${DEPLOYED_WEB_COMMIT}" | sudo tee /var/www/rmm/.ulrmm-web-commit >/dev/null
@@ -823,12 +822,10 @@ EOF
   sudo rm -rf /var/www/rmm/dist.old
   mkdir -p "${MAINT_DIR}/rollback"
   cp /usr/local/bin/nats-api "${MAINT_DIR}/rollback/nats-api" 2>/dev/null || true
-  if [ "$RELEASE" = true ]; then
-    command -v rsync >/dev/null || sudo apt install -y rsync || die "rsync is needed for a release update."
-    ROLLBACK_DIR="${MAINT_DIR}/rollback/${CURRENT_ULRMM_VER:-unknown}"
-    mkdir -p "$ROLLBACK_DIR"
-    rsync -a --delete "${TREE_SYNC[@]}" /rmm/ "${ROLLBACK_DIR}/" || die "could not copy /rmm to ${ROLLBACK_DIR} for the rollback."
-  fi
+  command -v rsync >/dev/null || sudo apt install -y rsync || die "rsync is needed for the rollback."
+  ROLLBACK_DIR="${MAINT_DIR}/rollback/${CURRENT_ULRMM_VER:-unknown}"
+  mkdir -p "$ROLLBACK_DIR"
+  rsync -a --delete "${TREE_SYNC[@]}" /rmm/ "${ROLLBACK_DIR}/" || die "could not copy /rmm to ${ROLLBACK_DIR} for the rollback."
 
   # packages, CPython, nats-server, npm and MeshCentral while the services still serve
   local s ME

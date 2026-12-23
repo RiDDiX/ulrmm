@@ -7,6 +7,7 @@ and the order of the steps in update.sh."""
 import fcntl
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -114,6 +115,53 @@ class TestUpdateOrder(unittest.TestCase):
                 self.assertEqual(
                     "sudo systemctl start meshcentral" in r.stdout, started, r.stdout
                 )
+
+    def test_git_rollback_after_a_signed_release(self):
+        # the release replaced the files of 1 with 2 and left HEAD at 1
+        text = UPDATE.read_text()
+        body = text[: text.rindex('main "$@"; exit')]
+        with tempfile.TemporaryDirectory() as tmp:
+            rmm, copy = Path(tmp, "rmm"), Path(tmp, "maint", "rollback", "2")
+            private = rmm / "api/ulrmm/ulrmm/private"
+            private.mkdir(parents=True)
+            copy.mkdir(parents=True)
+            git = ["git", "-C", str(rmm), "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run(["git", "init", "-q", "-b", "main", str(rmm)], check=True)
+            heads = {}
+            for v in ("1", "3"):
+                (rmm / "VERSION").write_text(v)
+                (rmm / f"only{v}").write_text(v)
+                subprocess.run([*git, "add", "VERSION", f"only{v}"], check=True)
+                subprocess.run([*git, "commit", "-qm", v], check=True)
+                heads[v] = subprocess.run(
+                    [*git, "rev-parse", "HEAD"], check=True, capture_output=True
+                ).stdout.decode()
+            (copy / "VERSION").write_text("2")
+            (copy / "only2").write_text("2")
+            (private / "key").write_text("k")
+            body = re.sub(r"(?<!\w)/(var/www/)?rmm\b", str(rmm), body)
+            script = (
+                body
+                + 'sudo() { echo "sudo $*"; }\nmanage() { :; }\n'
+                + "GIT_BRANCH=main TREE_REPLACED=true\n"
+                + f"PREV_COMMIT={heads['1'].strip()} ROLLBACK_DIR='{copy}'\n"
+                + "trap on_exit EXIT\nexit 1\n"
+            )
+            r = subprocess.run(
+                ["bash", "-c", script],
+                env=dict(os.environ, MAINT_DIR=os.path.join(tmp, "maint")),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertEqual((rmm / "VERSION").read_text(), "2", r.stderr)
+            self.assertEqual(sorted(p.name for p in rmm.glob("only*")), ["only2"])
+            self.assertEqual((private / "key").read_text(), "k")
+            head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True)
+            self.assertEqual(head.stdout.decode(), heads["1"])
+            self.assertIn("ROLLED BACK", r.stdout)
+            self.assertIn("sudo systemctl start rmm", r.stdout)
 
 
 if __name__ == "__main__":
