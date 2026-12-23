@@ -1,5 +1,51 @@
 # Server changelog
 
+## 1.23.12.2026 (2026-12-23)
+
+- **Restore test**: the newest verified backup of a device starts in a virtual machine on a schedule, with a screenshot, a result per device and an alert when it does not start. Set the days in the backup policy; it is off by default. It works for live backups of Linux and Windows devices and for disk images with a serial console. Standard installations need a few packages, see [Restore test](docs/BACKUP_RECOVERY.md#restore-test)
+- **Verify boot** works for live backups of Linux devices too, and tries SATA and NVMe when a system does not start from a virtio disk
+- **Restore test** and **Verify boot** start live backups of Windows devices: Windows has to answer the power button. This needs `/dev/kvm` on the server, 5 GiB of free memory, and with Docker the new file `compose.kvm.yml`, see [Windows needs KVM](docs/BACKUP_RECOVERY.md#windows-needs-kvm)
+- **Commands and scripts for devices that are off**: they wait on the server and run once when the device is back, or never when they expire first. Agents need no update
+- `restore.sh` closes the waiting commands of a backup, because they may have run since. After loading a database dump by hand run `manage.py hold_queued_commands`, see [Restore](README.md#restore) and [Docker Compose](README.md#docker-compose)
+- **Evidence report** per client as PDF or HTML: patches, disk encryption, antivirus and firewall, local administrator password, verified backups and restore tests. What is not known is shown as Unknown. After the update patches stay Unknown until the first scan of each device, up to 8 hours
+- disk encryption: Macs and Linux devices are read automatically, and every online device once a day at any hour. The encryption widget counts them now, so many Linux servers move from Unknown to Not encrypted
+- patches: a security advisory without a severity, common in EPEL, shows the categories `security, severity not rated`. Approval rules treat it as Low, as before
+- security check: Defender that never received signatures is named in the text of the check
+- backups: the file list of a damaged or manipulated archive could use up the memory of the server
+- Linux recovery helper: the fallback loader of openSUSE systems was copied without `grub.efi`
+- patches: the time of the last complete scan is stored. A scan whose package index could not be refreshed does not count
+- reports: a data query without `only` returned the secret columns of a model, for example the environment variables of a script. They are left out now
+- reports: **Run now** by a superuser on the schedule of another user makes the same report as the planned run, with the rights of the owner
+- Docker: the API image is about 160 MB larger because of the virtual machine for restore tests
+- ISO builder: RHEL family images erased every disk of a machine. Without a disk name the installer now takes the only fixed disk, and asks when there are several. With disk encryption it stops there, because the question would have left the disk unencrypted
+- ISO builder: the firewall was off on installed Debian systems, although the settings had it on. `ufw` cannot run inside the Debian installer; its rules are now set at the first start. Check systems installed before with `ufw status`
+- ISO builder: RHEL, Rocky, AlmaLinux, Fedora and SUSE systems never enrolled when the first start could not reach the server. `rpm` reports a failed agent install as success, and the enrollment token was deleted. It is tried again now until it works. Build new images; the old ones keep the error
+- ISO builder: a base image of another system, or a Windows image that is not 64-bit x86, is refused before the build. A Linux image without a known boot menu is refused too, because the installer would have waited for input
+- ISO builder: full Debian images start unattended after 5 seconds. The boot menu started the speech installer before
+- ISO builder: the disk space is checked before and during a download and a build. Canceling a build stops it and removes the partial file; an interrupted build is marked and cleaned up
+- ISO builder: the build result says whether a plain copy on a USB stick starts. Debian, Rocky Linux and AlmaLinux images do, in BIOS and UEFI mode
+- images: a download link whose point release the publisher has replaced goes to the newest one of the same version, with the checksum of the publisher. The links are updated to Debian 13.8, Rocky Linux and AlmaLinux 9.9 and 10.3 and Batocera 44
+- images: **Verify** compares a file with its recorded SHA-256 and marks a changed file. Built images record their base image, versions and author, and show when their enrollment has expired
+- images: checks, deletions and discarded builds are in the audit log, and roles limited to some clients see only the progress of their own images
+- Linux installs: the folder with the enrollment token is readable by root only and is removed after the first start
+- backups: another target can be made the default. The request failed with "storage target with this is default already exists". Leaving a default target with encryption needs a superuser and the two-factor code
+- backups: **Start a new store** failed when points with a `compliance` lock were stored in the lost folder
+- backups: a check waits when the storage is not reachable, instead of marking points as failed
+- backups: a point that is being restored, exported or browsed is not deleted by hand or by retention
+- backups: a scrub that finds damage marks the point as failed, and the next backup stores the damaged blocks again
+- backups: a device whose settings would lose encryption or a lock through a change of tags, groups or sites keeps the old ones until a superuser confirms
+- backups: a target with backup encryption was listed as "No application-layer encryption"
+- backups: failed uploads no longer count against the quota of a device or a target
+- backups: a missed schedule after a time change runs once, and a point uploaded for a deleted target is refused
+- recovery: sending a folder from a backup to a device failed every time, because the agent refused the folder entry in the archive. It works with agents in the field too
+- recovery: a push shows why it failed on the device, and how many extended attributes the target folder could not hold
+- recovery: the file list of a point over 256 MiB is prepared in the background; the first request could take minutes
+- recovery: exports and other jobs that stop are ended and their files are removed
+- code signing: files up to 512 MiB can be uploaded, 100 MiB was the limit in nginx. A short outage of a cloud provider no longer ends a job. Run `update.sh`; sites with their own nginx file need the block for `/imaging/signing/`
+- Linux recovery helper: a restore stopped after partitioning on rescue systems with util-linux before 2.39, for example Debian 12
+- Linux recovery helper: a restore checks the free inodes and the file system features before it writes
+- docs: new guide for the [ISO builder](docs/ISO_BUILDER.md), and the steps from the first backup to a tested restore in [Encrypted backups and recovery](docs/BACKUP_RECOVERY.md)
+
 ## 1.22.12.2026 (2026-12-22)
 
 - backups, zero knowledge: a point that needs more than 15 minutes to read was never verified, because each unlock started the check again. The check now goes on where it stopped, and unlocking again extends the open session without a gap
