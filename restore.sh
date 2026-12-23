@@ -7,7 +7,7 @@
 #
 #   bash ulrmm/restore.sh [options] rmm-backup-xxxx.tar[.age]     (--help lists the options)
 
-SCRIPT_VERSION="80"
+SCRIPT_VERSION="81"
 
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 GREEN='\033[0;32m'
@@ -645,6 +645,8 @@ venv_pip pip==25.1 &&
 
 manage() { (cd /rmm/api/ulrmm && /rmm/api/env/bin/python manage.py "$@"); }
 manage migrate || lib_die "manage.py migrate failed."
+# a waiting command in the backup may have run since
+manage hold_queued_commands || lib_die "manage.py hold_queued_commands failed."
 manage generate_json_schemas
 manage collectstatic --no-input || lib_die "manage.py collectstatic failed."
 manage create_natsapi_conf || lib_die "manage.py create_natsapi_conf failed."

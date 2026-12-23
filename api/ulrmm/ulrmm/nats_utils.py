@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
 import asyncio
+import datetime as dt
 from typing import Any
 
 import msgpack
 import nats
+from django.utils import timezone as djangotime
 from nats.errors import NoRespondersError
 from nats.errors import TimeoutError as NatsTimeoutError
 
@@ -62,3 +64,24 @@ async def a_nats_cmd(*, nc, sub: str, data, timeout: int = 10):
         return msgpack.loads(raw)
     except Exception as e:
         return str(e)
+
+
+async def a_nats_send_once(
+    *, nc, sub: str, payload: bytes, timeout: int, not_after: dt.datetime
+) -> str:
+    """Sends a command that must never run twice: "replied", "not_sent" when it
+    certainly did not leave the server, else "no_reply"."""
+    if djangotime.now() >= not_after:
+        return "not_sent"
+    try:
+        await envelope.request(nc, sub, payload, timeout)
+    except NoRespondersError:
+        return "not_sent"
+    except envelope.Refused as e:
+        # every other refusal comes from the handshake, before the command
+        return "no_reply" if e.answer == envelope.REPLY_REFUSED else "not_sent"
+    except Exception as e:
+        if not isinstance(e, NatsTimeoutError):
+            logger.error("NATS send to %s failed: %s", sub, type(e).__name__)
+        return "no_reply"
+    return "replied"

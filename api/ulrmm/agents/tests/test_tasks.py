@@ -4,7 +4,9 @@
 from datetime import timedelta
 from unittest.mock import patch
 
+from django.db import connection
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone as djangotime
 from model_bakery import baker
 
@@ -73,6 +75,16 @@ class TestAgentTasks(ULRMMTestCase):
         self.assertEqual(
             list(AgentHistory.objects.values_list("pk", flat=True)), [recent.pk]
         )
+
+    def test_prune_agent_history_does_not_read_the_output(self):
+        history = baker.make("agents.AgentHistory", agent=self.agent, results="x")
+        action = baker.make("logs.PendingAction", agent=self.agent, history=history)
+        with CaptureQueriesContext(connection) as queries:
+            tasks.prune_agent_history(-1)
+        self.assertFalse(AgentHistory.objects.exists())
+        self.assertFalse([q for q in queries if "results" in q["sql"]])
+        action.refresh_from_db()
+        self.assertIsNone(action.history_id)
 
     @patch("core.models.CoreSettings.send_mail", return_value=("ok", True))
     @patch("agents.models.Agent.run_script")

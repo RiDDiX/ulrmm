@@ -18,6 +18,7 @@ TOKEN_COLUMNS = (
     ("deploy.AgentCredential", "legacy_nats", "deploy.tokens", "LEGACY_NATS_INFO"),
     ("deploy.CommandKey", "seed", "deploy.signing", "CMD_KEY_INFO"),
     ("assets.License", "key", "assets.models", "HKDF_INFO"),
+    ("logs.PendingAction", "payload", "logs.models", "QUEUE_INFO"),
     ("discovery.Scan", "snmp_community", "discovery.models", "HKDF_INFO"),
     ("encryption.RecoveryKey", "key", "encryption.utils", "_KEY_INFO"),
     ("laps.LapsState", "pending_secret", "vault.models", "HKDF_INFO"),

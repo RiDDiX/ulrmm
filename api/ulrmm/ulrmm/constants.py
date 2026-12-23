@@ -52,6 +52,7 @@ CACHE_DB_FIELDS_TASK_LOCK = "cache-db-fields-task-lock-key"
 NETMON_POLL_LOCK = "netmon-poll-lock-key"
 NETMON_VLAN_LOCK = "netmon-vlan-lock-key"
 SCHED_TASK_RUNNER_LOCK = "sched-task-runner-lock-key"
+QUEUED_COMMANDS_LOCK = "queued-commands-lock-key"
 
 ULRMM_WS_MAX_SIZE = getattr(settings, "ULRMM_WS_MAX_SIZE", 100 * 2**20)
 ULRMM_MAX_REQUEST_SIZE = getattr(settings, "ULRMM_MAX_REQUEST_SIZE", 10 * 2**20)
@@ -334,6 +335,19 @@ class CheckStatus(models.TextChoices):
 class PAStatus(models.TextChoices):
     PENDING = "pending", "Pending"
     COMPLETED = "completed", "Completed"
+    # queued commands and scripts only
+    SENT = "sent", "Sent"
+    FAILED = "failed", "Not run"
+    EXPIRED = "expired", "Expired"
+    UNKNOWN = "unknown", "Unknown"
+
+
+PA_FINAL = (
+    PAStatus.COMPLETED,
+    PAStatus.FAILED,
+    PAStatus.EXPIRED,
+    PAStatus.UNKNOWN,
+)
 
 
 class PAAction(models.TextChoices):
@@ -345,6 +359,9 @@ class PAAction(models.TextChoices):
     RUN_PATCH_SCAN = "runpatchscan", "Run Patch Scan"
     RUN_PATCH_INSTALL = "runpatchinstall", "Run Patch Install"
     WINGET_INSTALL = "wingetinstall", "Winget Software Install"
+
+
+QUEUED_RUNS = (PAAction.RUN_CMD, PAAction.RUN_SCRIPT)
 
 
 class CheckType(models.TextChoices):

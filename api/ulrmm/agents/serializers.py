@@ -263,6 +263,8 @@ class AgentNoteSerializer(serializers.ModelSerializer):
 
 class AgentHistorySerializer(serializers.ModelSerializer):
     script_name = serializers.ReadOnlyField(source="script.name")
+    # annotated by the view: the state of a queued run, else null
+    queued_status = serializers.ReadOnlyField(default=None)
 
     class Meta:
         model = AgentHistory

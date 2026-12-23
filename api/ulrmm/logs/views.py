@@ -6,6 +6,7 @@ from datetime import timedelta
 
 from django.core.cache import cache
 from django.core.paginator import Paginator
+from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone as djangotime
 from rest_framework.decorators import api_view, permission_classes
@@ -16,8 +17,10 @@ from rest_framework.throttling import UserRateThrottle
 from rest_framework.views import APIView
 
 from agents.models import Agent
+from agents.queued import OPEN, close, is_queued_run, queued_runs, recount
 from ulrmm.constants import (
     AGENT_DEFER,
+    PA_FINAL,
     AuditActionType,
     AuditObjType,
     PAAction,
@@ -25,7 +28,12 @@ from ulrmm.constants import (
 )
 from ulrmm.helpers import notify_error
 from ulrmm.middleware import get_debug_info
-from ulrmm.permissions import _audit_log_filter, _has_perm_on_agent, _is_restricted
+from ulrmm.permissions import (
+    _audit_log_filter,
+    _has_perm,
+    _has_perm_on_agent,
+    _is_restricted,
+)
 
 from .models import AuditLog, DebugLog, PendingAction
 from .permissions import AuditLogPerms, DebugLogPerms, PendingActionPerms
@@ -209,8 +217,12 @@ class GetDebugLog(APIView):
         return Response(DebugLogSerializer(lines, many=True).data)
 
 
+# the dialog loads the finished rows on request
+STATUS_FILTER = {"open": OPEN, "finished": PA_FINAL}
+
+
 class CancelThrottle(UserRateThrottle):
-    # a cancel can hold a worker for the 10 s NATS timeout
+    # the cancel of a reboot can hold a worker for the 10 s NATS timeout
     scope = "pendingaction_cancel"
 
 
@@ -226,7 +238,11 @@ class PendingActions(APIView):
     permission_classes = [IsAuthenticated, PendingActionPerms]
 
     def get_throttles(self):
-        if self.request.method == "DELETE":
+        # a queued run is cancelled without the device
+        if (
+            self.request.method == "DELETE"
+            and not queued_runs().filter(pk=self.kwargs.get("pk")).exists()
+        ):
             return [CancelThrottle()]
         return super().get_throttles()
 
@@ -242,14 +258,26 @@ class PendingActions(APIView):
         else:
             actions = PendingAction.objects.filter_by_role(request.user)
 
+        # any other value was ignored before and still is
+        if states := STATUS_FILTER.get(request.query_params.get("status")):
+            actions = actions.filter(status__in=states)
+
         actions = (
-            actions.select_related("agent__site__client")
-            .defer("agent__services", "agent__wmi_detail")
+            actions.select_related("agent__site__client", "history")
+            .defer(
+                "agent__services",
+                "agent__wmi_detail",
+                "history__results",
+                "history__script_results",
+            )
             .order_by("pk")
         )
+        context = {"show_commands": _has_perm(request, "can_list_agent_history")}
         # the list without page stays for older web builds
         if "page" not in request.query_params:
-            return Response(PendingActionSerializer(actions, many=True).data)
+            return Response(
+                PendingActionSerializer(actions, many=True, context=context).data
+            )
         try:
             rows = min(
                 max(_number(request.query_params.get("rows", "50"), "rows"), 1),
@@ -262,7 +290,7 @@ class PendingActions(APIView):
         return Response(
             {
                 "actions": PendingActionSerializer(
-                    paginator.get_page(page), many=True
+                    paginator.get_page(page), many=True, context=context
                 ).data,
                 "total": paginator.count,
             }
@@ -281,6 +309,9 @@ class PendingActions(APIView):
         if not _has_perm_on_agent(request.user, agent.agent_id):
             raise PermissionDenied()
 
+        if is_queued_run(action):
+            return self._cancel_queued(request, action.pk, agent)
+
         lock = f"pendingaction_cancel:{action.pk}"
         if not cache.add(lock, True, 15):
             return notify_error("A cancel for this pending action is already running.")
@@ -288,6 +319,30 @@ class PendingActions(APIView):
             return self._cancel(request, action, agent)
         finally:
             cache.delete(lock)
+
+    def _cancel_queued(self, request, pk, agent):
+        # the row lock decides against a delivery that starts right now
+        with transaction.atomic():
+            action = get_object_or_404(PendingAction.objects.select_for_update(), pk=pk)
+            # ?close=true: give up on the result of a run that was sent
+            if request.query_params.get("close") == "true":
+                action.agent = agent
+                if not close(action, request.user.username):
+                    return notify_error("This command is not waiting for a result.")
+                return Response(
+                    f"{agent.hostname}: {action.description} is now marked as unknown. "
+                    "This does not stop it on the device."
+                )
+            if action.status == PAStatus.SENT:
+                return notify_error(
+                    "This command was already sent to the device and cannot be "
+                    "cancelled."
+                )
+            waiting = action.status == PAStatus.PENDING
+            recount([agent.pk])
+            return self._delete(
+                request, action, agent, "cancelled" if waiting else "removed"
+            )
 
     def _cancel(self, request, action, agent):
         # a reboot that is done has no Windows task left to remove
@@ -307,6 +362,9 @@ class PendingActions(APIView):
             if r != "ok":
                 return notify_error(r)
 
+        return self._delete(request, action, agent)
+
+    def _delete(self, request, action, agent, verb="cancelled"):
         description = action.description
         snapshot = {
             "id": action.pk,
@@ -324,6 +382,6 @@ class PendingActions(APIView):
             get_debug_info(),
             action=AuditActionType.DELETE,
             before_value=snapshot,
-            message=f"{username} cancelled pending action {what} on {agent.hostname}",
+            message=f"{username} {verb} pending action {what} on {agent.hostname}",
         )
-        return Response(f"{agent.hostname}: {description} was cancelled")
+        return Response(f"{agent.hostname}: {description} was {verb}")

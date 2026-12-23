@@ -30,6 +30,7 @@ from rest_framework.views import APIView
 from accounts.models import User
 from agents.models import UNINSTALL_CODE_INFO, Agent, AgentHistory, Note
 from agents.permissions import AgentInstallerPerms
+from agents.queued import device_back, finish
 from agents.serializers import AgentHistoryResultSerializer
 from alerts.models import Alert
 from alerts.tasks import cache_agents_alert_template
@@ -501,6 +502,7 @@ class Drivers(AgentTokenView):
 class CheckRunnerInterval(AgentTokenView):
     def get(self, request, agentid):
         agent = _token_agent(request, agentid)
+        device_back(agent.pk)
         return Response(
             {
                 "agent": agent.pk,
@@ -638,8 +640,12 @@ class AgentHistoryResult(AgentTokenView):
                 | Q(script_results={})
             )
         )
-        if fields and not empty.update(**fields):
-            return notify_error("")
+        # together, else a stored result could still end as "no result"
+        if fields:
+            with transaction.atomic():
+                if not empty.update(**fields):
+                    return notify_error("")
+                finish(hist)
         for name, value in fields.items():
             setattr(hist, name, value)
 
@@ -990,6 +996,7 @@ class Software(AgentTokenView):
 class AgentConfig(AgentTokenView):
     def get(self, request, agentid):
         agent = _token_agent(request, agentid, Agent.objects.only("plat", "goarch"))
+        device_back(agent.pk)
         return Response(get_agent_config(agent)._to_dict())
 
 

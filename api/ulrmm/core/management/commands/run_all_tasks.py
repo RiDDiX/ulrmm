@@ -17,6 +17,7 @@ class Command(BaseCommand):
         for task in (
             agents.auto_self_agent_update_task,
             agents.agent_outages_task,
+            agents.queued_commands_tick,
             alerts.unsnooze_alerts,
             core.cache_db_fields_task,
             core.core_maintenance_tasks,

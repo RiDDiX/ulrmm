@@ -52,6 +52,7 @@ BEAT_TABLE = (
     ),
     ("agent-outages-task", "agents.tasks.agent_outages_task", timedelta(seconds=150.0)),
     ("unsnooze-alerts", "alerts.tasks.unsnooze_alerts", every_minute),
+    ("queued-commands-tick", "agents.tasks.queued_commands_tick", every_minute),
     (
         "core-maintenance-tasks",
         "core.tasks.core_maintenance_tasks",
@@ -100,7 +101,7 @@ BEAT_TABLE = (
     (
         "encryption-collect",
         "encryption.tasks.collect_recovery_keys_task",
-        crontab(minute=10, hour=4),
+        crontab(minute=10),
     ),
     (
         "rustdesk-check-releases",

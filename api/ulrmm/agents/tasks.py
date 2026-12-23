@@ -17,7 +17,8 @@ from logs.models import DebugLog
 from scripts.models import Script
 from ulrmm.celery import app
 from ulrmm.constants import AGENT_DEFER, AGENT_OUTAGES_LOCK, AGENT_STATUS_OVERDUE
-from ulrmm.constants import MINUTE_LOCK_EXPIRE, CheckStatus, DebugLogType
+from ulrmm.constants import MINUTE_LOCK_EXPIRE, QUEUED_COMMANDS_LOCK
+from ulrmm.constants import CheckStatus, DebugLogType
 from ulrmm.logger import logger
 from ulrmm.utils import redis_lock
 
@@ -187,7 +188,26 @@ def clear_faults_task(older_than_days: int) -> None:
 @app.task
 def prune_agent_history(older_than_days: int) -> str:
     cutoff = djangotime.now() - dt.timedelta(days=older_than_days)
-    AgentHistory.objects.filter(time__lt=cutoff).delete()
+    # queued commands point here, so the delete reads the rows; not their output
+    AgentHistory.objects.filter(time__lt=cutoff).only("pk").delete()
+    return "ok"
+
+
+@app.task
+def deliver_queued_task(agent_pks: list[int]) -> None:
+    from agents.queued import deliver
+
+    deliver(agent_pks)
+
+
+@app.task(bind=True)
+def queued_commands_tick(self) -> str:
+    from agents.queued import sweep
+
+    with redis_lock(QUEUED_COMMANDS_LOCK, self.app.oid, MINUTE_LOCK_EXPIRE) as acquired:
+        if not acquired:
+            return f"{self.app.oid} still running"
+        sweep()
     return "ok"
 
 

@@ -33,6 +33,9 @@ TOO_LARGE = {
 }
 NOT_JSON = {"error": "could not process audit value"}
 
+# never change: stored payloads could no longer be decrypted
+QUEUE_INFO = b"logs.PendingAction.payload"
+
 # keys of a serialised model that hold NAME=value lists
 ENV_KEYS = ("env_vars", "action_env_vars", "resolved_action_env_vars")
 MASKED_ENV = re.compile(r"^[^=]*=hmac:[0-9a-f]{16}$")
@@ -579,6 +582,34 @@ class PendingAction(models.Model):
         max_length=255, choices=PAStatus.choices, default=PAStatus.PENDING
     )
     details = models.JSONField(null=True, blank=True)
+    # queued commands and scripts (agents/queued.py)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    sent_at = models.DateTimeField(null=True, blank=True)
+    queued_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="+",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+    )
+    history = models.ForeignKey(
+        "agents.AgentHistory",
+        related_name="queued_actions",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+    )
+    # what to run, encrypted; empty once the run is final
+    payload = models.TextField(blank=True, default="", db_default="")
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["agent", "id"],
+                name="logs_pa_open_idx",
+                condition=models.Q(status__in=("pending", "sent")),
+            )
+        ]
 
     def __str__(self) -> str:
         return f"{self.agent.hostname} - {self.action_type}"
@@ -608,6 +639,10 @@ class PendingAction(models.Model):
         if kind in (PAAction.CHOCO_INSTALL, PAAction.WINGET_INSTALL):
             name = self._details().get("name")
             return f"{name} software install" if name else "Software install"
+        if kind == PAAction.RUN_CMD and self._details().get("shell"):
+            return f"Command ({self._details()['shell']})"
+        if kind == PAAction.RUN_SCRIPT and self._details().get("name"):
+            return f"Script {self._details()['name']}"
         if kind in (
             PAAction.RUN_CMD,
             PAAction.RUN_SCRIPT,

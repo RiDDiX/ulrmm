@@ -29,6 +29,33 @@ def _dispatch(agent_pks, history_fields, build_message) -> None:
     asyncio.run(abulk_nats_command(items=batch))
 
 
+def command_message(history_pk, cmd: str, shell: str, timeout: int, run_as_user: bool):
+    return {
+        "func": "rawcmd",
+        "timeout": timeout,
+        "payload": {"command": cmd, "shell": shell},
+        "run_as_user": run_as_user,
+        "id": history_pk,
+    }
+
+
+def script_message(
+    script, agent, history_pk, args, env_vars, timeout: int, run_as_user: bool
+):
+    shell = script.shell
+    return {
+        "func": "runscriptfull",
+        "id": history_pk,
+        "timeout": timeout,
+        "script_args": script.parse_script_args(agent, shell, args),
+        "payload": {"code": script.code, "shell": shell},
+        "run_as_user": run_as_user or script.run_as_user,
+        "env_vars": script.parse_script_env_vars(agent, shell, env_vars),
+        "nushell_enable_config": settings.NUSHELL_ENABLE_CONFIG,
+        "deno_default_permissions": settings.DENO_DEFAULT_PERMISSIONS,
+    }
+
+
 @app.task
 def bulk_command_task(
     *,
@@ -40,13 +67,7 @@ def bulk_command_task(
     timeout: int,
 ) -> None:
     def message(agent, history_pk):
-        return {
-            "func": "rawcmd",
-            "timeout": timeout,
-            "payload": {"command": cmd, "shell": shell},
-            "run_as_user": run_as_user,
-            "id": history_pk,
-        }
+        return command_message(history_pk, cmd, shell, timeout, run_as_user)
 
     _dispatch(
         agent_pks,
@@ -83,21 +104,11 @@ def bulk_script_task(
     save_to_agent_note: bool = False,
 ) -> None:
     script = Script.objects.get(pk=script_pk)
-    shell = script.shell
-    as_user = run_as_user or script.run_as_user
 
     def message(agent, history_pk):
-        return {
-            "func": "runscriptfull",
-            "id": history_pk,
-            "timeout": timeout,
-            "script_args": script.parse_script_args(agent, shell, args),
-            "payload": {"code": script.code, "shell": shell},
-            "run_as_user": as_user,
-            "env_vars": script.parse_script_env_vars(agent, shell, env_vars),
-            "nushell_enable_config": settings.NUSHELL_ENABLE_CONFIG,
-            "deno_default_permissions": settings.DENO_DEFAULT_PERMISSIONS,
-        }
+        return script_message(
+            script, agent, history_pk, args, env_vars, timeout, run_as_user
+        )
 
     history_fields = {
         "type": AgentHistoryType.SCRIPT_RUN,

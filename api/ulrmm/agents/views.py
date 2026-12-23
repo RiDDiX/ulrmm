@@ -102,6 +102,7 @@ from winupdate.operations import get_operations
 from winupdate.serializers import WinUpdatePolicySerializer
 from winupdate.tasks import bulk_check_for_updates_task, bulk_install_updates_task
 
+from . import queued
 from .models import UNINSTALL_CODE_INFO, Agent, AgentCustomField, AgentHistory, Note
 from .models import _MAX_CHECK_INTERVAL, _MIN_RUN_INTERVAL
 from .perf import parse_perf, perf_command
@@ -177,6 +178,42 @@ def _ip(request) -> dict[str, Any]:
 def _url_part(value) -> str:
     # node ids use @ and $ in place of + and /; MeshCentral expects them as is
     return quote(str(value or ""), safe="@$")
+
+
+def _wants_queue(data, key: str) -> bool:
+    wanted = data.get(key, False)
+    if not isinstance(wanted, bool):
+        raise _Refused(f"{key} must be true or false")
+    return wanted
+
+
+def _queue_one(request, agent: Agent, kind, payload: dict, **details) -> Response:
+    """Queues one command or script for one device."""
+    try:
+        with transaction.atomic():
+            rows, _ = queued.queue_run(
+                request.user,
+                [agent],
+                kind,
+                payload,
+                details,
+                request.data.get("expires_minutes"),
+            )
+            if not rows:
+                raise _Refused(
+                    f"This device already has {queued.MAX_QUEUED} queued commands."
+                )
+            queued.audit_queued(rows[0], payload, _ip(request))
+    except queued.QueueError as e:
+        raise _Refused(str(e))
+    return Response(
+        {
+            "queued": rows[0].pk,
+            "expires_at": rows[0].expires_at.isoformat(),
+            "message": f"Queued for {agent.hostname}. It runs once when the device "
+            "is online.",
+        }
+    )
 
 
 def _agent_or_404(agent_id: str, *, defer=AGENT_DEFER) -> Agent:
@@ -590,7 +627,6 @@ def send_raw_cmd(request, agent_id):
         return notify_error("cmd, shell and timeout are required")
     if not isinstance(run_as_user, bool):
         return notify_error("run_as_user must be true or false")
-    timeout = min(max(timeout, 1), MAX_WAIT_TIMEOUT)
 
     custom = data.get("custom_shell")
     if shell == "custom":
@@ -601,6 +637,19 @@ def send_raw_cmd(request, agent_id):
             return notify_error(CUSTOM_SHELL_MISSING)
         shell = custom
 
+    try:
+        if _wants_queue(data, "queue"):
+            run = {
+                "cmd": cmd,
+                "shell": shell,
+                "timeout": timeout,
+                "run_as_user": run_as_user,
+            }
+            return _queue_one(request, agent, PAAction.RUN_CMD, run, shell=shell)
+    except _Refused as e:
+        return notify_error(str(e))
+
+    timeout = min(max(timeout, 1), MAX_WAIT_TIMEOUT)
     history = AgentHistory.objects.create(
         agent=agent,
         type=AgentHistoryType.CMD_RUN,
@@ -653,6 +702,19 @@ def _check_keystore_placeholders(request, values) -> None:
         raise PermissionDenied("Key store values need the key store permission.")
 
 
+def _script_run(script: Script, data, args, env_vars, timeout: int) -> dict:
+    return queued.script_payload(
+        script,
+        args=args,
+        env_vars=env_vars,
+        timeout=timeout,
+        run_as_user=data["run_as_user"],
+        custom_field_pk=None,
+        collector_all_output=False,
+        save_to_agent_note=False,
+    )
+
+
 @api_view(["POST"])
 @permission_classes([IsAuthenticated, RunScriptPerms])
 def run_script(request, agent_id):
@@ -676,6 +738,14 @@ def run_script(request, agent_id):
         return notify_error(
             "script, output, args, env_vars, timeout and run_as_user are required"
         )
+    try:
+        to_queue = _wants_queue(data, "queue")
+    except _Refused as e:
+        return notify_error(str(e))
+    if to_queue and data.get("run_on_server"):
+        return notify_error("Server scripts cannot be queued.")
+    if to_queue and output != "forget":
+        return notify_error("Queued scripts save their output to the history.")
     waits = output in ("wait", "collector", "note") or data.get("run_on_server")
     if waits and timeout > MAX_WAIT_TIMEOUT:
         return notify_error(
@@ -687,6 +757,20 @@ def run_script(request, agent_id):
     env_vars = keep_masked_env_vars(env_vars, script.env_vars)
     check_env_vars(env_vars, script)
     _check_keystore_placeholders(request, args + env_vars)
+
+    if to_queue:
+        run = _script_run(script, data, args, env_vars, timeout)
+        try:
+            return _queue_one(
+                request,
+                agent,
+                PAAction.RUN_SCRIPT,
+                run,
+                name=script.name,
+                shell=script.shell,
+            )
+        except _Refused as e:
+            return notify_error(str(e))
 
     custom_field = None
     if output == "collector":
@@ -1298,7 +1382,12 @@ class AgentHistoryView(APIView):
             if agent_id
             else AgentHistory.objects.filter_by_role(request.user)
         )
-        rows = rows.select_related("script").order_by("pk")
+        run = PendingAction.objects.filter(history=OuterRef("pk")).values("status")
+        rows = (
+            rows.select_related("script")
+            .annotate(queued_status=Subquery(run[:1]))
+            .order_by("pk")
+        )
         # ?newest=N: the N latest rows, oldest first; other values are ignored
         newest = _as_int(request.query_params.get("newest"))
         if newest is not None and 1 <= newest <= 500:
@@ -1575,6 +1664,72 @@ def bulk(request):
         return notify_error(str(e))
 
 
+def _bulk_extras(data: dict) -> dict:
+    """Where the output of a bulk script goes besides the history."""
+    keys = ("custom_field", "collector_all_output", "save_to_agent_note")
+    # older dashboards do not send these
+    complete = all(key in data for key in keys)
+    field, collect_all, to_note = (data[k] if complete else None for k in keys)
+    return {
+        "custom_field_pk": _as_int(field) if field is not None else None,
+        "collector_all_output": bool(collect_all),
+        "save_to_agent_note": bool(to_note),
+    }
+
+
+def _bulk_queue(request, data: dict, script, agents) -> Response:
+    """Every target gets a queued run, the devices that are online start now."""
+    rows = list(agents.defer(*AGENT_DEFER).select_related("site"))
+    if not rows:
+        raise _Refused(_NONE_FOUND)
+    timeout = _as_int(data["timeout"])
+    if script is None:
+        what, kind = "Command", PAAction.RUN_CMD
+        shell = data["shell"] if data["shell"] != "custom" else data["custom_shell"]
+        run = {
+            "cmd": data["cmd"],
+            "shell": shell,
+            "timeout": timeout,
+            "run_as_user": data["run_as_user"],
+        }
+        details = {"shell": shell}
+    else:
+        what, kind = script.name, PAAction.RUN_SCRIPT
+        run = _script_run(script, data, data["args"], data["env_vars"], timeout)
+        run.update(_bulk_extras(data))
+        details = {"name": script.name, "shell": script.shell}
+    try:
+        with transaction.atomic():
+            made, full = queued.queue_run(
+                request.user,
+                rows,
+                kind,
+                run,
+                {**details, "bulk": True},
+                data.get("expires_minutes"),
+            )
+            if not made:
+                raise _Refused("The queue of every selected device is full.")
+            AuditLog.audit_bulk_action(
+                request.user.username,
+                data["mode"],
+                data,
+                [row.agent_id for row in made],
+                0,
+                debug_info=_ip(request),
+            )
+    except queued.QueueError as e:
+        raise _Refused(str(e))
+    offline = sum(not row.agent.is_online for row in made)
+    skipped = (
+        f", {full} devices were skipped because their queue is full" if full else ""
+    )
+    return Response(
+        f"{what} queued for {len(made)} devices ({offline} offline). Devices that are "
+        f"online run it now, the others once they are back{skipped}."
+    )
+
+
 def _bulk(request, data: dict) -> Response:
     for key in ("mode", "target", "monType", "osType"):
         if key not in data:
@@ -1582,6 +1737,9 @@ def _bulk(request, data: dict) -> Response:
     mode = data["mode"]
     if mode not in _BULK_NEEDS:
         raise _Refused("Something went wrong")
+    to_queue = _wants_queue(data, "queue_offline")
+    if to_queue and mode not in ("command", "script"):
+        raise _Refused("Only commands and scripts can be queued.")
 
     flag = _BULK_FLAGS.get(mode)
     if mode == "patch" and data.get("patchMode") == "install":
@@ -1601,6 +1759,8 @@ def _bulk(request, data: dict) -> Response:
         _check_keystore_placeholders(request, data["args"] + data["env_vars"])
 
     agents = _bulk_queryset(request, data)
+    if to_queue:
+        return _bulk_queue(request, data, script, agents)
     if mode == "package":
         return _bulk_package(request, data, agents)
     if mode == "wake":
@@ -1654,14 +1814,6 @@ def _bulk(request, data: dict) -> Response:
         )
 
     if mode == "script":
-        extras = ("custom_field", "collector_all_output", "save_to_agent_note")
-        if all(key in data for key in extras):
-            field, collect_all, to_note = (data[key] for key in extras)
-            field = _as_int(field) if field is not None else None
-            collect_all, to_note = bool(collect_all), bool(to_note)
-        else:
-            # older dashboards do not send these
-            field, collect_all, to_note = None, False, False
         bulk_script_task.delay(
             script_pk=script.pk,
             agent_pks=pks,
@@ -1670,9 +1822,7 @@ def _bulk(request, data: dict) -> Response:
             username=username,
             run_as_user=data["run_as_user"],
             env_vars=data["env_vars"],
-            custom_field_pk=field,
-            collector_all_output=collect_all,
-            save_to_agent_note=to_note,
+            **_bulk_extras(data),
         )
         return Response(
             f"{script.name} will now be run on {len(pks)} agents{skipped}. {history}"

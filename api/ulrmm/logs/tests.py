@@ -121,3 +121,33 @@ class TestListCaps(ULRMMTestCase):
         self.assertEqual(r.data["total"], 3)
         self.assertEqual(len(r.data["actions"]), 1)
         self.assertEqual(self.client.get(url, {"page": "x"}).status_code, 400)
+
+
+class TestPruneQueuedRuns(ULRMMTestCase):
+    def test_counts_from_the_end_of_the_run(self):
+        agent = baker.make_recipe("agents.agent")
+        now = djangotime.now()
+        old, minute = now - timedelta(days=31), now - timedelta(minutes=1)
+        for status, sent_at, expires_at in (
+            # waited for 30 days and has just ended
+            ("expired", None, minute),
+            ("completed", minute, old),
+            ("pending", None, old),
+            ("sent", old, old),
+            ("completed", old, old),
+            ("failed", None, old),
+            ("expired", None, old),
+            ("unknown", old, old),
+        ):
+            row = baker.make(
+                "logs.PendingAction",
+                agent=agent,
+                action_type="runcmd",
+                status=status,
+                sent_at=sent_at,
+                expires_at=expires_at,
+            )
+            PendingAction.objects.filter(pk=row.pk).update(entry_time=old)
+        prune_pending_actions(30)
+        left = PendingAction.objects.order_by("pk").values_list("status", flat=True)
+        self.assertEqual(list(left), ["expired", "completed", "pending", "sent"])

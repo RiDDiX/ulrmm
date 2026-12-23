@@ -30,9 +30,9 @@ from scripts.models import check_env_vars
 from scripts.permissions import ScriptsPerms
 from ulrmm.constants import (
     AGENT_DEFER,
+    PA_FINAL,
     AuditActionType,
     AuditObjType,
-    PAStatus,
     ScriptShell,
 )
 from ulrmm.helpers import (
@@ -335,7 +335,7 @@ def server_maintenance(request):
             count += qs.count()
             qs.delete()
         if "pending_actions" in prune_tables:
-            qs = PendingAction.objects.filter(status=PAStatus.COMPLETED)
+            qs = PendingAction.objects.filter(status__in=PA_FINAL)
             count += qs.count()
             qs.delete()
         if "alerts" in prune_tables:
