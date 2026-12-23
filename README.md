@@ -143,11 +143,16 @@ also as PDF in [English](docs/UniversalLocal-RMM-Showcase-EN.pdf) and
   shell bootstrap with a detached Ed25519 signature (amd64, i386, arm64, armhf).
 - Bootable ISOs: a base image from the image library is rewritten on the server
   with pycdlib, the answer file and the agent added. The El Torito boot catalog
-  and, where the library can carry it, the hybrid MBR/GPT of the base image are
-  kept. When the MBR cannot be carried over, the build result says so: boot the
-  ISO as CD/DVD or virtual media, or write it to USB with Rufus or Ventoy. The
-  EFI boot entry of Windows media is widened to the size the FAT boot sector
-  declares, so the rewritten ISO still boots on UEFI.
+  and, where the library recognises it (Debian, Rocky Linux, AlmaLinux), the
+  hybrid MBR of the base image are kept, so those images also start from a plain
+  copy on a USB stick. The GPT of the base image is not carried over. The build
+  result says which way works: plain copy, or Rufus or Ventoy. The EFI boot
+  entry of Windows media is widened to the size the FAT boot sector declares, so
+  the rewritten ISO still boots on UEFI. A build checks the free disk space and
+  that the base image matches the target, can be canceled, and records the base
+  image, its SHA-256, the versions and who built it. See
+  [ISO builder](docs/ISO_BUILDER.md) for the steps, the tested systems and
+  troubleshooting.
 - Seed ISOs are a small second drive next to the unchanged install media, with
   the label the installer looks for: `AUTOUNATTEND` (Windows), `CIDATA` (Ubuntu
   autoinstall), `OEMDRV` (Kickstart, AutoYaST, Agama), `PRESEED` (Debian) and
@@ -181,11 +186,12 @@ also as PDF in [English](docs/UniversalLocal-RMM-Showcase-EN.pdf) and
 - Base images come from pinned official download links (Ubuntu, Debian,
   Fedora, Rocky, AlmaLinux, openSUSE Leap, Arch, CachyOS, EndeavourOS,
   Batocera) through a download manager with progress, speed and ETA, resume,
-  cancel and retry; a file is released only after its SHA-256 matches the
-  distribution's sums file or a hand-entered checksum. Downloads are https only
+  cancel and retry. A file with a known checksum (the distribution's sums file
+  or one entered by hand) is released only after its SHA-256 matches; the
+  library marks the others as not compared. Downloads are https only
   and must resolve to a public address across redirects.
 - The image library at `/images` keeps base images and built ISOs as rows
-  (label, OS family, BIOS, EFI, UDF, isohybrid and MBR presence recorded).
+  (label, OS family, BIOS, EFI and UDF recorded).
   Base images can be uploaded in chunks (14 GiB cap, two-factor step-up), built
   images are never offered as a base, downloads go through a link valid for
   ten minutes served by nginx, and stale upload parts are pruned after 24 hours.
@@ -244,7 +250,7 @@ also as PDF in [English](docs/UniversalLocal-RMM-Showcase-EN.pdf) and
 | Remote access | **Remote Control** opens the desktop through MeshCentral, RustDesk or VNC. **Remote Tools** work in the background: web terminal, file browser, process manager, services, event/system logs and registry editor (Windows). ([terminal](docs/showcase/remote-terminal.png), [processes](docs/showcase/remote-processes.png), [services](docs/showcase/remote-services.png), [logs](docs/showcase/remote-logs.png)) |
 | Scripts and script library | 216 ready-made scripts (109 Windows, 74 Linux, 33 macOS) plus own scripts with a Monaco editor, typed variables, snippets and test runs, on one device or in bulk. ([manager](docs/showcase/script-manager.png), [run](docs/showcase/run-script.png), [bulk](docs/showcase/bulk-script.png)) |
 | Checks, tasks and policies | Checks watch CPU, memory, disk, ping, script, service, event log, systemd, container and metric; tasks act on schedules or failures; automation policies roll both out to clients or sites. ([checks](docs/showcase/device-checks.png), [tasks](docs/showcase/device-tasks.png), [automation](docs/showcase/automation-manager.png)) |
-| Client imaging | Review native device capabilities, assign a backup policy, request or schedule backups and authorize recovery of a selected point. [Setup](docs/CLIENT_IMAGING.md), [encrypted backups and recovery](docs/BACKUP_RECOVERY.md), [code and driver signing](docs/CODE_SIGNING.md) ([fleet](docs/showcase/backups.png), [device](docs/showcase/device-backups.png), [policies](docs/showcase/backup-policies.png), [integrity](docs/showcase/backup-integrity.png)) |
+| Client imaging | Review native device capabilities, assign a backup policy, request or schedule backups and authorize recovery of a selected point. [Restore tests](docs/BACKUP_RECOVERY.md#restore-test) start the newest point in a virtual machine on a schedule. [Setup](docs/CLIENT_IMAGING.md), [encrypted backups and recovery](docs/BACKUP_RECOVERY.md), [code and driver signing](docs/CODE_SIGNING.md) ([fleet](docs/showcase/backups.png), [device](docs/showcase/device-backups.png), [policies](docs/showcase/backup-policies.png), [integrity](docs/showcase/backup-integrity.png)) |
 | Alerts and notifications | Alert templates and exclusions collect what needs attention; notification channels and routes deliver it to the right target. ([alerts](docs/showcase/alerts-overview.png), [templates](docs/showcase/alert-templates.png), [notifications](docs/showcase/settings-notifications.png)) |
 | Patch management and app updates | Windows Update with severity approvals and reboot rules; apt, dnf, yum, zypper, pacman, apk, flatpak, snap, Homebrew and softwareupdate; third-party app updates via winget, Homebrew and the Mac App Store; maintenance windows. ([Windows](docs/showcase/device-patches.png), [Linux](docs/showcase/device-patches-linux.png), [winget](docs/showcase/device-patches-winget.png), [macOS apps](docs/showcase/device-apps-macos.png), [settings](docs/showcase/settings-app-updates.png)) |
 | Software inventory and packages | Installed software with uninstall; a package catalog rolls out own installers (exe, msi, archives with setup command, detection rules) with resumable chunked uploads and software baselines per policy or deployment. ([inventory](docs/showcase/device-software.png), [packages](docs/showcase/software-packages.png)) |
@@ -258,7 +264,7 @@ also as PDF in [English](docs/UniversalLocal-RMM-Showcase-EN.pdf) and
 | Import from another RMM | Clients, sites, devices, custom fields, scripts, snippets and key store from a compatible RMM server or NinjaOne, from a compatible RMM server also URL actions, alert templates, policies, roles, users and reports, previewed before anything is written; the installer goes to the devices through the old RMM ([Importing from another RMM](#importing-from-another-rmm)). |
 | Performance history and timeline | CPU, memory and disk samples from 1 hour to 30 days; the timeline merges history, audit log, debug log, alerts, pending actions, patches, schedules and package installs; every command and script run is kept with its output. ([performance](docs/showcase/device-performance.png), [timeline](docs/showcase/device-timeline.png), [history](docs/showcase/device-history.png)) |
 | Groups, tags and roles | Static and rule-based groups, tags and roles with fine-grained permissions; API keys and user sessions are managed too. ([groups](docs/showcase/device-groups.png), [roles](docs/showcase/roles.png)) |
-| Reporting | Report templates in Markdown or HTML with data queries, on demand or on a schedule, previewed in a sandboxed frame. ([screenshot](docs/showcase/reporting.png)) |
+| Reporting | Report templates in Markdown or HTML with data queries, on demand or on a schedule, previewed in a sandboxed frame. A ready-made [evidence report](#evidence-report) per client. ([screenshot](docs/showcase/reporting.png)) |
 | Branding and dark mode | Product name, company, support URL, logo and favicon on the sign-in page, header and agents; light or dark mode per user. ([branding](docs/showcase/settings-branding.png), [dark](docs/showcase/devices-dark.png)) |
 | Keep-awake and power schedules | Dashboard keep-awake per device; maintenance windows that wake devices (WoL), install approved updates and put them back to sleep; sleep schedules after 15 minutes idle (servers never sleep). ([screenshot](docs/showcase/maintenance-power.png)) |
 | Hardware health | Health cards on the device summary with sensor and health state per OS (firewall and WoL state included), system state, interfaces, containers and drivers. ([screenshot](docs/showcase/device-overview-linux.png)) |
@@ -271,6 +277,17 @@ In **Automation Manager → Task assignments**, select a task to change its dire
 Policy membership follows the existing device, site, client and global rules for workstations and servers, including inheritance blocks, exclusions and platform compatibility. Devices subsequently enrolled in a policy pick up its tasks on sync. The definition owns the trigger. Two separately created tasks with different times keep their schedules, including when they have the same display name. Device rows show the effective schedule in the device's time zone. Windows uses its native Task Scheduler. The POSIX scheduler evaluates wall-clock minutes and records each due occurrence before dispatch. A repeated scheduler evaluation in the same due minute cannot publish a second command. A publish interrupted after dispatch has an uncertain outcome. Check-failure actions remain tied to their originating check. The existing agent protocol supplies no event ID for deduplicating retransmitted check reports.
 
 To repeat the assignment acceptance tests, run `pytest -q autotasks/tests/test_assignments.py` from `api/ulrmm` in the backend's PostgreSQL test environment. For a rollout check in the dashboard, use a disposable device covered by two policies and add the same scheduled task through both policies and directly. Its three sources should produce one scheduled command. Remove each source and check the remaining source names on the device. Enroll a second device under the remaining policy before removing the last source.
+
+### Commands for devices that are off
+
+**Send command** and **Run script** have the option **Run when the device is online**, and the bulk versions **Also run on offline devices when they are back**. The run waits on the server and starts when the device is back, usually within a minute.
+
+- It runs **at most once**. Once it was sent, it is never sent again, also not after a restart of the server.
+- It needs an expiry: 1 hour, 1 day, 7 days or 30 days, over the API 10 minutes to 30 days. A run whose time is over never starts.
+- Runs of one device go one after another, in the order they were queued. A device can have 20 of them, and each may take up to 3600 seconds.
+- Before it is sent, the server checks again that the user still exists and may do this, that the device still belongs to the same client, and that the script is unchanged. If not, it ends as **Not run** with the reason.
+
+**Pending actions** shows and cancels waiting runs. **Unknown** means that the run was sent and no result came back: it may have run. A command that restarts the device often ends this way. **Stop waiting** closes a sent run and lets the next one start; it does not stop the command on the device. To stop many waiting runs at once, disable the user who queued them, or change the script.
 
 ### Two-factor step-up
 
@@ -434,6 +451,10 @@ its 2FA set up as under [First login](#first-login). The MeshCentral account
 `MESH_USERNAME`/`MESH_PASSWORD` is created by the `mesh` container on its first
 start.
 
+Restore tests of Windows backups need `/dev/kvm` of the host in the `celery`
+container. `compose.kvm.yml` hands it over, see
+[Windows needs KVM](docs/BACKUP_RECOVERY.md#windows-needs-kvm).
+
 Updating: set `ULRMM_VERSION` in `.env` to the new version, then
 `docker compose pull` and `docker compose up -d`; `init` runs the migrations
 and the other services wait for it. Back up before that: the database with
@@ -444,6 +465,25 @@ token peppers and the field encryption keys), `agent-ca`, `mesh-data`,
 `private`, `certs` and `images` (client system images), for example with
 `docker run --rm -v ulrmm_settings:/v:ro -v "$PWD":/b alpine tar czf /b/settings.tgz -C /v .`
 (the volume prefix is the compose project name, `docker volume ls` shows it).
+
+To load the databases back into the same volumes, set `ULRMM_VERSION` to the
+version of the dump or a newer one and run in `docker/`:
+
+```bash
+docker compose stop
+docker compose up -d --wait db
+docker compose exec -T db dropdb -U ulrmm --force ulrmm
+docker compose exec -T db createdb -U ulrmm ulrmm
+gunzip -c ulrmm.psql.gz | docker compose exec -T db psql -q -v ON_ERROR_STOP=1 -U ulrmm ulrmm
+docker compose exec -T db dropdb -U ulrmm --force meshcentral
+docker compose exec -T db createdb -U ulrmm -O meshcentral meshcentral
+gunzip -c mesh.psql.gz | docker compose exec -T db psql -q -v ON_ERROR_STOP=1 -U meshcentral meshcentral
+docker compose run --rm api python manage.py hold_queued_commands
+docker compose up -d
+```
+
+**Do not leave out `hold_queued_commands`.** A command that waited for a device
+in the dump may have run since, and would run a second time.
 
 Agents: `docker compose run --rm agents` builds the Linux, macOS, FreeBSD and
 Windows agents into the `agents-dist` volume, which nginx serves under
@@ -1366,6 +1406,11 @@ backslashes, and custom certificate paths under `/etc/ssl` or `/etc/letsencrypt`
 while loading a dump stops the restore. At the end it restores `backup.conf` and
 schedules the nightly backup like the installation does.
 
+Commands that waited for a device are set to **Unknown**, because they may have
+run since the backup. Whoever loads a database dump by hand, without
+`restore.sh`, does this before the services start:
+`cd /rmm/api/ulrmm && /rmm/api/env/bin/python manage.py migrate && /rmm/api/env/bin/python manage.py hold_queued_commands`.
+
 The agent certificate CA comes back from the backup. A backup without it gets a
 new CA: every stored agent certificate is revoked and the mTLS mode is set to
 optional, so the agents keep working with their tokens. Package files that were
@@ -1460,7 +1505,28 @@ add to `local_settings.py`:
 SSO_ALLOW_PRIVATE_ISSUER = True  # https is still required
 ```
 
-Reporting limits, also set in `local_settings.py` (defaults shown):
+### Evidence report
+
+The template **Client evidence report** lists for one client the open patches, disk encryption, antivirus and firewall, the rotation of the local administrator password, and verified backups with their restore tests. Run it with **Run Report** on the client, or create a schedule with the format PDF, for example once a month, and **enter the recipient**: a schedule without recipients goes to the default alert recipients.
+
+| Status | Meaning |
+|---|---|
+| OK | A current fact shows it |
+| Problem | A current fact shows an exception; the reason is listed |
+| Unknown | No current fact, for example a device that did not report for 14 days, or updates without a rating |
+| Not used | The feature is not set up for the device |
+
+The report is evidence for a review. It is not a statement of compliance, and it shows the state at the time of the run.
+
+- The limits are in the variables of the template, in days: `stale_days`, `signature_days`, `laps_grace_days`, `backup_days` and `boot_test_days`. `timezone` takes a name such as `Europe/Berlin`.
+- Sections need the permission of their page: view recovery keys, view credentials, view system images. Without it the section says **Not included**. A role limited to some sites gets only those.
+- A schedule runs with the rights of its owner. When the owner was deleted, no report is sent until somebody saves the schedule again.
+- All texts are at the top of the template, so a translated copy needs no code. Updates do not overwrite a changed template.
+- Antivirus is **Unknown** on Linux and FreeBSD, because it is not assessed there. On FreeBSD only packages are checked for updates, not the base system. A zypper repository without patch data shows no open security updates.
+
+### Reporting limits
+
+Set in `local_settings.py` (defaults shown):
 
 ```python
 REPORTING_MAX_ROWS = 10000       # rows per data source; a query limit can only lower it
