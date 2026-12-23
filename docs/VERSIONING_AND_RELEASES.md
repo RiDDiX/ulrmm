@@ -83,7 +83,7 @@ Same rule about line numbers as above.
 |---|---|---|---|
 | WebUI navigation rail | `v<server version>` under the product name | done | `ulrmm-web/src/layouts/MainLayout.vue` (nav rail) |
 | WebUI header | `v<server version>` next to the logo | done | `ulrmm-web/src/layouts/MainLayout.vue` (header) |
-| WebUI update chip | `v<remote version>+<sha> available` | done | `ulrmm-web/src/layouts/MainLayout.vue` (update chip) |
+| WebUI update chip | `v<release version> available` | done | `ulrmm-web/src/layouts/MainLayout.vue` (update chip) |
 | WebUI "about" / help menu | nothing — there is no about dialog, the header carries the version | done | `MainLayout.vue` (FileBar has support and issue links only) |
 | Web SPA own version | not displayed anywhere | done (deliberate) | `ulrmm-web/package.json` |
 | `GET /core/dashinfo/` | `version`, `latest_version` | done | `core/views.py` (`dashboard_info`) |
@@ -148,18 +148,10 @@ signed assets, then repeat the comparison. Never put tokens into source or logs.
    runs `riddix/agents/build_agents.sh` itself; the hourly `update_agents`
    command then rolls the fleet forward.
 
-`post_update_tasks` (run by `update.sh` after the migrations) deletes
-`ULRMM_LATEST_VER_CACHE_KEY`. Without that, the remote version read before the
-update stays cached for 1800s and the dashboard advertises the release that was
-just installed as still available, for up to half an hour after every deploy. The
-only other thing that clears that key is the manual "clear cache" button
-(`core/utils.py`, `clear_entire_cache`).
-
-The "update available" chip is driven by `git ls-remote` against the deployed
-commit (`ulrmm/utils.py`, `get_remote_update_status`), not by comparing version
-strings, so it lights up on any new commit on the branch and not only on a
-version bump. That is the wanted behaviour for an instance that deploys from a
-branch: it compares SHAs, it never reads the settings file over git.
+The "update available" chip compares the installed version with the newest
+signed release (`ulrmm/utils.py`, `get_latest_version`), the same answer the
+Updates page shows. Commits on the branch without a release do not light it up,
+and it goes out after an update from a signed release as well as from git.
 
 ## Version scheme
 

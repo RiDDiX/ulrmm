@@ -3,11 +3,10 @@
 
 import base64
 
-from django.core.cache import cache
 from django.core.management import call_command
 from django.core.management.base import BaseCommand
 
-from ulrmm.constants import ULRMM_LATEST_VER_CACHE_KEY, ScriptType
+from ulrmm.constants import ScriptType
 
 
 class Command(BaseCommand):
@@ -65,5 +64,4 @@ class Command(BaseCommand):
             )
             core_tasks.sync_mesh_perms_task()
 
-        cache.delete(ULRMM_LATEST_VER_CACHE_KEY)
         self.stdout.write("Post update tasks finished")

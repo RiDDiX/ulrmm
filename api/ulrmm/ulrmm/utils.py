@@ -24,7 +24,6 @@ from ulrmm.constants import (
     MONTH_DAYS,
     MONTHS,
     REDIS_LOCK_EXPIRE,
-    ULRMM_LATEST_VER_CACHE_KEY,
     WEEK_DAYS,
     WEEKS,
     DebugLogType,
@@ -137,72 +136,17 @@ def git_auth_env(url: str):
                 os.remove(askpass)
 
 
-def get_remote_update_status() -> str:
-    from logs.models import DebugLog
-
-    url = getattr(settings, "ULRMM_GIT_URL", "")
-    branch = getattr(settings, "ULRMM_GIT_BRANCH", "") or "main"
-    repo_dir = getattr(settings, "ULRMM_REPO_DIR", "") or "/rmm"
-
-    try:
-        with git_auth_env(url) as env:
-            remote = subprocess.run(
-                [
-                    "git",
-                    "-c",
-                    "credential.helper=",
-                    "ls-remote",
-                    url,
-                    f"refs/heads/{branch}",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=20,
-                env=env,
-            )
-        if remote.returncode != 0 or not remote.stdout.strip():
-            return "error"
-        remote_sha = remote.stdout.split()[0]
-
-        local = subprocess.run(
-            ["git", "-C", repo_dir, "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        if local.returncode != 0:
-            return "error"
-        local_sha = local.stdout.strip()
-
-        if local_sha == remote_sha:
-            return settings.ULRMM_VERSION
-        return f"{settings.ULRMM_VERSION}+{remote_sha[:8]}"
-    except Exception as e:
-        DebugLog.error(message=str(e))
-        return "error"
-
-
 def get_latest_version() -> str:
-    from django.core.cache import cache
+    """The newest signed release, or the installed version when it is not newer."""
+    from core.releases import VERSION_RE, sources_status, version_key
 
-    if not getattr(settings, "ULRMM_GIT_URL", ""):
-        return settings.ULRMM_VERSION
-
-    cached = cache.get(ULRMM_LATEST_VER_CACHE_KEY)
-    if cached:
-        return cached
-
-    # only one request at a time talks to the remote; the rest answer instantly
-    if not cache.add("ulrmm_latest_ver_inflight", 1, 60):
-        return settings.ULRMM_VERSION
-
-    try:
-        status = get_remote_update_status()
-    finally:
-        cache.delete("ulrmm_latest_ver_inflight")
-
-    cache.set(ULRMM_LATEST_VER_CACHE_KEY, status, 60 if status == "error" else 1800)
-    return status
+    current = settings.ULRMM_VERSION
+    if not getattr(settings, "ULRMM_GIT_URL", "") or not VERSION_RE.fullmatch(current):
+        return current
+    status = sources_status()
+    if not status["latest"]:
+        return "error" if status["sources"] else current
+    return max(status["latest"], current, key=version_key)
 
 
 # --- template / variable resolution ----------------------------------------

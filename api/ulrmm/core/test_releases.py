@@ -19,6 +19,7 @@ from django.core.management import call_command
 from django.test import SimpleTestCase, override_settings
 
 from deploy import tasks
+from ulrmm.utils import get_latest_version
 
 from . import releases
 
@@ -687,6 +688,41 @@ class TestSourcesStatus(ReleaseBase):
         self.assertEqual(releases.sources_status(refresh=True)["active"], "github")
         cache.set(releases.SOURCES_CACHE_KEY + "_inflight", 1, 60)
         self.assertEqual(releases.sources_status(refresh=True)["active"], "github")
+
+    def test_wait_takes_the_result_of_the_running_probe(self):
+        lock = releases.SOURCES_CACHE_KEY + "_inflight"
+        cache.set(lock, 1, 60)
+        self.assertEqual(releases.sources_status()["sources"], [])
+        done = {"active": "github", "latest": V, "key_id": "k", "sources": [{}]}
+
+        def probe_ends(_):
+            cache.set(releases.SOURCES_CACHE_KEY, done, 60)
+
+        with mock.patch.object(releases.time, "sleep", side_effect=probe_ends):
+            self.assertEqual(releases.sources_status(wait=True), done)
+
+
+class TestLatestVersion(SimpleTestCase):
+    def latest(self, found, installed=V, sources=({},), url="https://git.test/x.git"):
+        status = {"latest": found, "sources": list(sources)}
+        with (
+            override_settings(ULRMM_GIT_URL=url, ULRMM_VERSION=installed),
+            mock.patch.object(releases, "sources_status", return_value=status),
+        ):
+            return get_latest_version()
+
+    def test_only_a_newer_signed_release_counts(self):
+        self.assertEqual(self.latest("1.02.01.2027"), "1.02.01.2027")
+        self.assertEqual(self.latest(V), V)
+        self.assertEqual(self.latest("9.26.10.2026"), V)
+
+    def test_no_answer(self):
+        self.assertEqual(self.latest(None), "error")
+        self.assertEqual(self.latest(None, sources=()), V)
+
+    def test_check_is_off(self):
+        self.assertEqual(self.latest("1.02.01.2027", url=""), V)
+        self.assertEqual(self.latest("1.02.01.2027", installed="dev"), "dev")
 
 
 @override_settings(

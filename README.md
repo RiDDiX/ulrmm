@@ -1200,8 +1200,10 @@ older version to `LATEST_AGENT_VER`.
   before the nginx sites are rewritten. A CA that has to be made again revokes
   every agent certificate and sets the mTLS mode to optional, like a restore
   without one. If the new rmm site fails `nginx -t`, the previous site stays.
-- The dashboard shows `<version>+<commit>` when the remote branch has commits
-  that are not deployed (checked with `git ls-remote`, cached for 30 minutes).
+- The dashboard shows `v<version> available` at the top when a signed release is
+  newer than the installed version (cached for 10 minutes). Newer commits on the
+  branch without a release do not show there. An empty `ULRMM_GIT_URL` turns
+  this check off.
 - `REDIS_PASSWORD` is created when missing and written to redis as
   `requirepass` while the services are stopped.
 - `AGENT_TOKEN_PEPPERS` is created when missing, before `migrate`.
@@ -1248,9 +1250,8 @@ The run writes its phase to `/var/lib/ulrmm-maint/update.progress.json`
 `health`, `done`, `failed`, `rollback`), which the dashboard shows. After the
 services start, `update.sh` polls `core/health/` for about two minutes; if the new
 version does not answer, it goes back to the previous tree (a copy in
-`/var/lib/ulrmm-maint/rollback/`, or the previous commit in git mode), the
-previous dashboard and nats-api, starts the services and exits with 1. The
-database keeps the new migrations; the message names the pre-update backup
+`/var/lib/ulrmm-maint/rollback/`), the previous dashboard and nats-api, starts
+the services and exits with 1. The database keeps the new migrations; the message names the pre-update backup
 for a full restore.
 
 `ULRMM_UPDATER_HOOK` (in `local_settings.py` or the environment) names an
@@ -1683,8 +1684,8 @@ hosts for the following purposes:
 
 | What | Hosts | When |
 |---|---|---|
-| Release checks and signed releases | GitHub; `git.riddix.de`, the developer's own Gitea server, only when `ULRMM_RELEASE_GITEA_TOKEN` is set | Update Center and `update.sh`. Requests to `git.riddix.de` reach the developer's server with your server's IP address and your token. |
-| Repositories | the git URL you install from (default GitHub) | `install.sh`, `update.sh`, the script library sync, and the dashboard's update check (`git ls-remote`, cached 30 minutes) |
+| Release checks and signed releases | GitHub; `git.riddix.de`, the developer's own Gitea server, only when `ULRMM_RELEASE_GITEA_TOKEN` is set | The dashboard's update check (cached 10 minutes), Update Center and `update.sh`. Requests to `git.riddix.de` reach the developer's server with your server's IP address and your token. |
+| Repositories | the git URL you install from (default GitHub) | `install.sh`, `update.sh`, the script library sync, and the changelog in the Update Center |
 | Installer and build downloads | GitHub releases (NATS, rcodesign), go.dev and the Go module proxy (proxy.golang.org, sum.golang.org), python.org, the npm registry, PyPI, the distribution mirrors, nginx.org, apt.postgresql.org, NodeSource, the Chocolatey install script from community.chocolatey.org | install, restore, update, agent builds |
 | Container images | Docker Hub, gcr.io and ghcr.io | Docker Compose installs |
 | Code signing | the RFC 3161 timestamp service you set in `ULRMM_SIGN_TIMESTAMP_URL` | optional, when agents are signed |

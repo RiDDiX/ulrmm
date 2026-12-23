@@ -383,7 +383,7 @@ class TestBackupSettings(ServerOpsBase):
 
 class TestPendingChanges(ServerOpsBase):
     def test_entries_newer_than_installed(self):
-        text = "# Server changelog\n\n## 3.17.10.2026 (2026-10-17)\n\n- c\n\n## 2.17.10.2026 (2026-10-17)\n\n- b\n\n## 1.14.10.2026 (2026-10-14)\n\n- a\n"
+        text = "# Server changelog\n\n## Unreleased\n\n- d\n\n## 3.17.10.2026 (2026-10-17)\n\n- c\n\n## 2.17.10.2026 (2026-10-17)\n\n- b\n\n## 1.14.10.2026 (2026-10-14)\n\n- a\n"
         cache.delete(server_ops.PENDING_CACHE_KEY)
         repo = self.tmp / "repo"
         (repo / ".git").mkdir(parents=True)
@@ -407,6 +407,19 @@ class TestPendingChanges(ServerOpsBase):
         self.assertEqual(
             [r["version"] for r in result["releases"]], ["3.17.10.2026", "2.17.10.2026"]
         )
+
+    def test_web_is_measured_against_the_installed_version(self):
+        from unittest.mock import patch
+
+        # a signed release does not move the web checkout
+        cache.delete(server_ops.PENDING_CACHE_KEY)
+        with (
+            override_settings(ULRMM_VERSION="3.17.10.2026"),
+            patch.object(server_ops, "_component_changes", return_value={}) as m,
+        ):
+            server_ops.pending_changes()
+        self.assertEqual([c.args[3] for c in m.call_args_list], ["3.17.10.2026"] * 2)
+        cache.delete(server_ops.PENDING_CACHE_KEY)
 
     def test_refresh_is_throttled(self):
         from unittest.mock import patch
@@ -503,9 +516,9 @@ class TestReleaseUpdate(ServerOpsBase):
             r = self.client.get("/core/server/update/sources/")
             self.assertEqual(r.status_code, 200)
             self.assertEqual(r.json()["active"], "github")
-            m.assert_called_with(False)
+            m.assert_called_with(False, wait=True)
             self.client.get("/core/server/update/sources/?refresh=1")
-            m.assert_called_with(True)
+            m.assert_called_with(True, wait=True)
         user = self.create_user_with_roles([])
         self.login(user)
         self.assertEqual(

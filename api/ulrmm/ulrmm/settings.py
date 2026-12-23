@@ -159,7 +159,7 @@ ULRMM_POSIX_PATCH_AUTOMATION = False
 
 # git remote for update.sh and the dashboard update check.
 # update.sh writes these from --git-url/--branch/--token.
-# Empty ULRMM_GIT_URL skips the check.
+# Empty ULRMM_GIT_URL skips the check for a newer signed release.
 ULRMM_GIT_URL = ""
 ULRMM_GIT_BRANCH = ""
 ULRMM_GIT_USER = ""

@@ -28,7 +28,6 @@ from urllib3.util import connection as urllib3_connection
 from ulrmm.constants import (
     CORE_BRANDING_CACHE_KEY,
     CORESETTINGS_CACHE_KEY,
-    ULRMM_LATEST_VER_CACHE_KEY,
     ULRMM_WS_MAX_SIZE,
     AgentPlat,
     GoArch,
@@ -104,7 +103,6 @@ def clear_entire_cache() -> None:
         cache.delete_many_pattern(pattern)
     cache.delete(CORESETTINGS_CACHE_KEY)
     cache.delete(CORE_BRANDING_CACHE_KEY)
-    cache.delete(ULRMM_LATEST_VER_CACHE_KEY)
 
 
 def get_branding():

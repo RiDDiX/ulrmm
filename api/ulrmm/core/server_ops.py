@@ -25,6 +25,7 @@ from django.conf import settings
 from django.core.cache import cache
 
 from .about import parse_changelog
+from .releases import VERSION_RE, version_key
 
 ACTIONS = ("update", "backup", "schedule")
 # a run that never wrote its final state (machine rebooted mid-update)
@@ -387,22 +388,17 @@ def _component_changes(repo: str, url: str, branch: str, current: str) -> dict:
     if fetched is None:
         return {"error": "could not reach the git server"}
     text = _git(repo, "show", f"{PENDING_REF}:CHANGELOG.md") or ""
-    releases = []
-    for release in parse_changelog(text):
-        if release["version"] == current:
-            break
-        releases.append(release)
+    installed = version_key(current)
+    releases = [
+        r
+        for r in parse_changelog(text)
+        if VERSION_RE.fullmatch(r["version"]) and version_key(r["version"]) > installed
+    ]
     return {
         "current": current,
         "next": releases[0]["version"] if releases else current,
         "releases": releases[:20],
     }
-
-
-def _installed_web_version(repo: str) -> str:
-    text = _git(repo, "show", "HEAD:CHANGELOG.md") or ""
-    found = parse_changelog(text)
-    return found[0]["version"] if found else ""
 
 
 def pending_changes(refresh: bool = False) -> dict:
@@ -425,7 +421,8 @@ def pending_changes(refresh: bool = False) -> dict:
             web_repo,
             getattr(settings, "ULRMM_WEB_GIT_URL", "") or DEFAULT_WEB_GIT_URL,
             getattr(settings, "ULRMM_WEB_GIT_BRANCH", "") or "main",
-            _installed_web_version(web_repo),
+            # a signed release leaves the web checkout alone; both share a version
+            settings.ULRMM_VERSION,
         ),
     }
     result["checked"] = time.time()

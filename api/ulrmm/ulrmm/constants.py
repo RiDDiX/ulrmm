@@ -25,7 +25,6 @@ class MeshAgentIdent(Enum):
 # cache keys
 CORESETTINGS_CACHE_KEY = "core_settings"
 CORE_BRANDING_CACHE_KEY = "core_branding"
-ULRMM_LATEST_VER_CACHE_KEY = "ulrmm_latest_ver"
 ROLE_CACHE_PREFIX = "role_"
 AGENT_TBL_PEND_ACTION_CNT_CACHE_PREFIX = "agent_tbl_pendingactions_"
 AGENT_CHECKS_CACHE_PREFIX = "agent_checks_data_"

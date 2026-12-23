@@ -101,7 +101,7 @@ class ServerUpdateSources(APIView):
 
     def get(self, request):
         refresh = request.query_params.get("refresh") == "1"
-        return Response(releases.sources_status(refresh))
+        return Response(releases.sources_status(refresh, wait=True))
 
 
 REPO_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")

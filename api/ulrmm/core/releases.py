@@ -634,19 +634,22 @@ def forget_status() -> None:
     cache.delete(SOURCES_CACHE_KEY)
 
 
-def sources_status(refresh: bool = False) -> dict:
+def sources_status(refresh: bool = False, wait: bool = False) -> dict:
     cached = cache.get(SOURCES_CACHE_KEY)
     if cached and not refresh:
         return cached
-    # one request probes, the rest answer from the cache like get_latest_version
+    # one request probes, the rest answer from the cache or, with wait, take its result
     # held for the worst case of one probe, so a slow one is not doubled
-    if not cache.add(SOURCES_CACHE_KEY + "_inflight", 1, SOURCE_BUDGET + 30):
-        return cached or {
-            "active": None,
-            "latest": None,
-            "key_id": key_id(),
-            "sources": [],
-        }
+    while not cache.add(SOURCES_CACHE_KEY + "_inflight", 1, SOURCE_BUDGET + 30):
+        if cached or not wait:
+            return cached or {
+                "active": None,
+                "latest": None,
+                "key_id": key_id(),
+                "sources": [],
+            }
+        time.sleep(0.5)
+        cached = cache.get(SOURCES_CACHE_KEY)
     try:
         out = _probe()
     finally:
