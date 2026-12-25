@@ -31,10 +31,11 @@ from .models import ImportedDevice, ImportSource, RemoveState
 from .sources import SourceError, file, validate
 from .sources.base import Source
 from .sources.upstream import Upstream
-from .tasks import BUSY, fetch_task, lock_id, remove_task
+from .runs import OLD_FILE, lock_id
+from .tasks import BUSY, fetch_task, remove_task
 from .test_sources import Recorded
-from .tests import SNAPSHOT, FakeSource
-from .views import NO_INSTALL, NO_REMOVE, OLD_FILE
+from .tests import SNAPSHOT, FakeSource, import_now
+from .views import NO_INSTALL, NO_REMOVE
 
 BASE = "/importers/sources"
 SCRIPT = Path(__file__).resolve().parents[3] / "riddix/scripts/ulrmm_export.py"
@@ -119,8 +120,9 @@ class TestFile(SimpleTestCase):
         other = ex.seal({}, ORIGIN)[1]
         for blob, k, message in (
             (b"garbage", key, file.NOT_OURS),
-            (data[:8] + b"\x00" + data[9:], key, "older exporter"),
-            (data[:8] + b"\x02" + data[9:], key, "newer exporter"),
+            # the format byte is sealed as well
+            (data[:8] + b"\x01" + data[9:], key, file.BAD_KEY),
+            (data[:8] + b"\x03" + data[9:], key, "newer exporter"),
             (data, other, file.BAD_KEY),
             (data, "not base32!", file.BAD_KEY),
             (data[:15], key, file.BAD_KEY),
@@ -301,8 +303,7 @@ class TestExporter(SimpleTestCase):
 
         rec, second = gone_first()
         answers = ex.collect(exporter_get(rec))
-        listed = answers[ex.answer_key("/scripts/", {"showCommunityScripts": "false"})]
-        self.assertEqual(listed, [second])
+        self.assertEqual(answers[file.SCRIPTS], [second])
         self.assertIn(f"/scripts/{second['id']}/", answers)
         # a live read leaves it out the same way
         snapshot = live(gone_first()[0])
@@ -453,12 +454,7 @@ class TestFileViews(ULRMMTestCase):
             self.assertEqual(src.url, ORIGIN, "bound to its server")
             self.assertEqual(src.created, {"roles": [7]})
             self.assertEqual(self.client.get(f"{base}/plan/").status_code, 200)
-            r = self.client.post(
-                f"{base}/import/",
-                {"parts": ["custom_fields", "clients", "devices", "scripts"]},
-                format="json",
-            )
-            self.assertEqual(r.status_code, 200)
+            import_now(self, src, ["custom_fields", "clients", "devices", "scripts"])
         self.assertEqual(src.devices.count(), 6)
 
         ImportSource.objects.filter(pk=src.pk).update(snapshot={"version": 0})

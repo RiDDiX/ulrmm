@@ -30,9 +30,9 @@ from ulrmm.test import LOCMEM_CACHE, ULRMMTestCase
 from . import engine, link, migrate
 from .models import ImportedDevice, ImportSource, MigrateState
 from .sources import SourceError, validate
+from .runs import OLD_SNAPSHOT, lock_id
 from .sources.base import SNAPSHOT_VERSION, Source
-from .views import OLD_SNAPSHOT
-from .tasks import BUSY, fetch, fetch_task, lock_id, migrate_task
+from .tasks import BUSY, fetch, fetch_task, import_task, migrate_task
 
 BASE = "/importers/sources"
 
@@ -104,6 +104,18 @@ def _source(**kw) -> ImportSource:
     )
 
 
+def import_now(case, src, parts, **body) -> dict:
+    """Asks for an import, does it like the worker would and returns its
+    report."""
+    base = f"{BASE}/{src.pk}"
+    with patch("importers.views.import_task.delay", import_task):
+        r = case.client.post(f"{base}/import/", {"parts": parts, **body}, format="json")
+    case.assertEqual(r.status_code, 202, r.data)
+    r = case.client.get(f"{base}/runs/{r.data['run']}/")
+    case.assertEqual((r.status_code, r.data["state"]), (200, "done"), r.data["error"])
+    return r.data["result"]
+
+
 class TestValidate(ULRMMTestCase):
     def test_cuts_and_drops(self):
         data = validate(
@@ -130,7 +142,14 @@ class TestValidate(ULRMMTestCase):
         self.assertEqual(data["scripts"][0]["shell"], "powershell")
         self.assertEqual(data["scripts"][0]["timeout"], 90)
         self.assertEqual(
-            data["keystore"][0], {"name": "k" * 25, "value": "5", "too_long": False}
+            data["keystore"][0],
+            {
+                "ref": "",
+                "stamp": "",
+                "name": "k" * 25,
+                "value": "5",
+                "too_long": False,
+            },
         )
 
     def test_rejects_non_lists(self):
@@ -439,11 +458,7 @@ class TestViews(ULRMMTestCase):
         for path in ("import", "migrate"):
             r = self.client.post(f"{BASE}/{src.pk}/{path}/", ["x"], format="json")
             self.assertEqual(r.status_code, 400)
-        r = self.client.post(
-            f"{BASE}/{src.pk}/import/", {"parts": list(engine.PARTS)}, format="json"
-        )
-        self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.data["devices"], 4)
+        self.assertEqual(import_now(self, src, engine.PARTS)["devices"], 4)
         r = self.client.get(f"{BASE}/{src.pk}/devices/")
         self.assertEqual(len(r.data), 4)
         with patch("importers.views.migrate_task.delay") as delay:
@@ -565,8 +580,7 @@ class TestViews(ULRMMTestCase):
             self.assertEqual(r.status_code, 202)
             delay.assert_called_once()
         self.assertEqual(ImportSource.objects.get(pk=src.pk).last_error, "")
-        r = self.client.post(f"{base}/import/", {"parts": ["clients"]}, format="json")
-        self.assertEqual(r.status_code, 200)
+        import_now(self, src, ["clients"])
         self.assertIsNone(cache.get(lock_id(src.pk)), "the lock is released")
 
         engine.run(src, ["custom_fields", "clients", "devices"])
@@ -653,8 +667,17 @@ LIBRARY_LOST = [
 ]
 
 
+# a recorded script sets a variable no script gets from here
+ENV_DROPPED = [
+    {"name": "Show Temp Dir: PYTHONUNBUFFERED", "reason": engine.ENV_DROPPED}
+]
+
+
 def _filled(*slots) -> list:
-    return [{"name": n, "reason": engine.SLOT_FILLED.format(v)} for n, v in slots]
+    text = engine.SLOT_FILLED
+    return [
+        {"name": n, "reason": text.format(v, "once you switch it on")} for n, v in slots
+    ]
 
 
 class TestMoreParts(ULRMMTestCase):
@@ -699,7 +722,9 @@ class TestMoreParts(ULRMMTestCase):
             self.assertEqual(plan[part]["skipped"], want, part)
 
         done = engine.run(src, engine.PARTS)
-        self.assertEqual(done["skipped"], {"alert_templates": LIBRARY_LOST})
+        self.assertEqual(
+            done["skipped"], {"scripts": ENV_DROPPED, "alert_templates": LIBRARY_LOST}
+        )
         # each slot the import filled is listed, apart from what it left out
         self.assertEqual(
             done["filled"],
@@ -1306,7 +1331,7 @@ class TestLinkDeviceData(ULRMMTestCase):
             snapshot=_recorded(),
             last_fetch=djangotime.now(),
         )
-        engine.run(self.src, engine.PARTS)
+        engine.run(self.src, engine.PARTS, activate=True)
         self.hq = Site.objects.get(name="Berlin HQ")
 
     def enroll(self, hostname, site, patch_policy=None, plat="windows", **kw):
@@ -1463,22 +1488,15 @@ class TestMoreViews(ULRMMTestCase):
         r = self.client.get(f"{BASE}/{src.pk}/plan/")
         self.assertEqual(r.data["users"]["new_count"], 3)
         self.assertNotIn("MASKED", json.dumps(r.data))
-        r = self.client.post(
-            f"{BASE}/{src.pk}/import/", {"parts": ["url_actions"]}, format="json"
-        )
-        self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.data["url_actions"], 2)
-        self.assertNotIn("MASKED", json.dumps(r.data))
+        done = import_now(self, src, ["url_actions"])
+        self.assertEqual(done["url_actions"], 2)
+        self.assertNotIn("MASKED", json.dumps(done))
         self.assertTrue(
             AuditLog.objects.filter(object_type="urlaction", action="add").exists()
         )
 
         # one entry for the run, next to the entries per object
-        r = self.client.post(
-            f"{BASE}/{src.pk}/import/",
-            {"parts": ["roles", "url_actions", "clients"]},
-            format="json",
-        )
+        import_now(self, src, ["roles", "url_actions", "clients"])
         entry = AuditLog.objects.filter(object_type="bulk").latest("pk")
         self.assertEqual(entry.username, "john")
         self.assertIn("john imported from old", entry.message)
@@ -1487,6 +1505,7 @@ class TestMoreViews(ULRMMTestCase):
             {
                 "source": "old",
                 "parts": ["clients", "url_actions", "roles"],
+                "switched_on": False,
                 "added": {"clients": 2, "url_actions": 0, "roles": 2, "sites": 3},
                 "left_out": {"clients": 0, "url_actions": 0, "roles": 0},
                 "completed": {"policies": 0},
@@ -1814,7 +1833,7 @@ class TestRemoval(ULRMMTestCase):
         nats = "agents.models.Agent.nats_cmd"
         with patch(nats, return_value="timeout") as cmd:
             self.assertEqual(recover_task(self.device.pk), "failed: timeout")
-        self.assertEqual(cmd.call_args.kwargs["timeout"], 700)
+        self.assertEqual(cmd.call_args.kwargs["timeout"], 1000)
         self.assertEqual(self.recovery()[0], "failed: timeout")
         # a failed attempt waits for its retry, each one can be a full reinstall
         remove_task()

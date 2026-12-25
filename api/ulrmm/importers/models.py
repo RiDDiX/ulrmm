@@ -12,6 +12,7 @@ from logs.models import BaseAuditModel, hmac_marker
 SECRET_INFO = b"importers.ImportSource.secret"
 SNAPSHOT_INFO = b"importers.ImportSource.snapshot"
 DEVICE_DATA_INFO = b"importers.ImportedDevice.data"
+RUN_RESULT_INFO = b"importers.ImportRun.result"
 
 
 class EncryptedJSONField(EncryptedTextField):
@@ -48,6 +49,14 @@ class RemoveState(models.TextChoices):
     NOT_REMOVED = "not_removed", "Old agent not removed"
 
 
+class RunState(models.TextChoices):
+    QUEUED = "queued", "Queued"
+    RUNNING = "running", "Running"
+    DONE = "done", "Done"
+    FAILED = "failed", "Failed"
+    CUT_OFF = "cut_off", "Cut off"
+
+
 class ImportSource(BaseAuditModel):
     kind = models.CharField(max_length=20, choices=SourceKind.choices)
     name = models.CharField(max_length=100)
@@ -66,8 +75,9 @@ class ImportSource(BaseAuditModel):
     last_fetch = models.DateTimeField(null=True, blank=True)
     last_import = models.DateTimeField(null=True, blank=True)
     last_error = models.CharField(max_length=500, blank=True, default="")
-    # pks of the roles and policies this source created, by part: only those
-    # are handed to imported users or completed later
+    # pks of the roles, policies and alert templates this source created, by
+    # part: only those are handed to imported users, completed later or exclude
+    # a device
     created = models.JSONField(default=dict, blank=True)
 
     def __str__(self) -> str:
@@ -86,6 +96,65 @@ class ImportSource(BaseAuditModel):
             # the log shows that a secret changed, never the secret
             "secret": hmac_marker(source.secret),
         }
+
+
+class ImportedObject(models.Model):
+    """The object here that a row of the source is, by the id over there, so
+    that a rename on either side makes no second one, see known.py."""
+
+    source = models.ForeignKey(
+        ImportSource, related_name="known", on_delete=models.CASCADE
+    )
+    # one of known.KINDS
+    kind = models.CharField(max_length=20)
+    # the id over there
+    ref = models.CharField(max_length=255)
+    # its name over there in lower case, as the stored devices refer to it: a
+    # list, a site's also holds its client, a script's its shell
+    key = models.JSONField(default=list)
+    # pk of the object here, which can be deleted
+    local_id = models.BigIntegerField()
+    # when it was created over there, in UTC; "" where the source does not say
+    stamp = models.CharField(max_length=40, blank=True, default="")
+
+    class Meta:
+        unique_together = (("source", "kind", "ref"),)
+
+    def __str__(self) -> str:
+        return f"{self.kind} {self.ref}"
+
+
+class ImportRun(models.Model):
+    """One import of a source and its report."""
+
+    source = models.ForeignKey(
+        ImportSource, related_name="runs", on_delete=models.CASCADE
+    )
+    # who asked for it; the name outlives the user
+    username = models.CharField(max_length=255)
+    parts = models.JSONField(default=list)
+    activate = models.BooleanField(default=False)
+    state = models.CharField(
+        max_length=20, choices=RunState.choices, default=RunState.QUEUED
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    # last_fetch of the source when the import was asked for
+    snapshot_at = models.DateTimeField(null=True, blank=True)
+    error = models.CharField(max_length=500, blank=True, default="")
+    # the parts that are committed, written together with each of them
+    finished = models.JSONField(default=list)
+    # how many entries, for the list of runs
+    added = models.PositiveIntegerField(default=0)
+    left_out = models.PositiveIntegerField(default=0)
+    # what engine.run returned; of a run that failed, its finished parts
+    result = EncryptedJSONField(
+        hkdf_info=RUN_RESULT_INFO, unreadable="{}", blank=True, default=dict
+    )
+
+    def __str__(self) -> str:
+        return f"{self.source_id}: {self.state}"
 
 
 class ImportedDevice(models.Model):

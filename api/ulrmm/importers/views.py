@@ -5,9 +5,9 @@
 sites, scripts, keystore entries, policies, roles and users for everyone."""
 
 import json
+from contextlib import contextmanager
 
 from django.conf import settings
-from django.core.cache import cache
 from django.shortcuts import get_object_or_404
 from django.utils import timezone as djangotime
 from rest_framework import permissions, serializers
@@ -18,20 +18,20 @@ from rest_framework.views import APIView
 
 from accounts.utils import DELETE_NEEDS_TOTP, has_superuser_rights, verify_fresh_totp
 from accounts.views import _body
-from logs.models import DebugLog
-from ulrmm.constants import REDIS_LOCK_EXPIRE
+from logs.models import AuditLog, DebugLog
+from ulrmm.constants import REDIS_LOCK_EXPIRE, AuditActionType, AuditObjType
 from ulrmm.helpers import notify_error
 from ulrmm.utils import redis_lock
 
-from . import engine, link, removal
-from .models import ImportedDevice, ImportSource, MigrateState, SourceKind
+from . import engine, link, removal, runs
+from .models import ImportedDevice, ImportRun, ImportSource, MigrateState, SourceKind
+from .runs import lock_id
 from .sources import SourceError, file, reach, source_class
-from .sources.base import SNAPSHOT_VERSION, URL_RE
-from .tasks import BUSY, fetch_task, lock_id, migrate_task
+from .sources.base import URL_RE
+from .tasks import BUSY, fetch_task, import_task, migrate_task
 
 MAX_DEVICES = 20000
-OLD_SNAPSHOT = "Read the source again; it was read by an older version."
-OLD_FILE = "Upload the file again; it was read by an older version."
+REFUSED = "was refused an export file for"
 NO_SERVER = "A source read from a file has no server behind it."
 NO_INSTALL = (
     f"{NO_SERVER} Install the agent with a deployment link or by hand; "
@@ -49,6 +49,25 @@ REQUEST_LOCK = HARAKIRI + 30 if HARAKIRI > 0 else REDIS_LOCK_EXPIRE
 class ImportPerms(permissions.BasePermission):
     def has_permission(self, r, view) -> bool:
         return has_superuser_rights(r.user)
+
+
+@contextmanager
+def _locked(pk: int, what: str):
+    """The source as it is once nothing else writes to it; None while a read,
+    an import or a send still does, or an import waits to start."""
+    with redis_lock(lock_id(pk), what, ttl=REQUEST_LOCK) as acquired:
+        free = acquired and runs.open_run(pk) is None
+        yield get_object_or_404(ImportSource, pk=pk) if free else None
+
+
+def _audit(request, source, message: str, **counts) -> None:
+    AuditLog.objects.create(
+        username=request.user.username,
+        object_type=AuditObjType.BULK,
+        action=AuditActionType.MODIFY,
+        message=f"{request.user.username} {message} {source.name}"[:255],
+        after_value={"source": source.name, **counts},
+    )
 
 
 def _secrets(source) -> dict:
@@ -108,6 +127,8 @@ class SourceSerializer(serializers.ModelSerializer):
         ret["push_plats"] = list(plats)
         ret["parts"] = list(cls.PARTS)
         ret["removes_agent"] = removes
+        # the import that waits or runs, so a page that was reloaded finds it
+        ret["run"] = runs.open_run(instance.pk)
         return ret
 
     def validate_kind(self, value):
@@ -180,13 +201,21 @@ class SourceSerializer(serializers.ModelSerializer):
         attrs["secret"] = json.dumps(stored) if stored else ""
         return attrs
 
+    def update(self, instance, validated_data):
+        if validated_data.get("created") == {}:
+            # the address changed: ids of the old server
+            instance.known.all().delete()
+        return super().update(instance, validated_data)
+
 
 class Sources(APIView):
     permission_classes = [IsAuthenticated, ImportPerms]
 
     def get(self, request):
         return Response(
-            SourceSerializer(ImportSource.objects.order_by("pk"), many=True).data
+            SourceSerializer(
+                ImportSource.objects.defer("snapshot").order_by("pk"), many=True
+            ).data
         )
 
     def post(self, request):
@@ -202,19 +231,18 @@ class SourceDetail(APIView):
         return Response(SourceSerializer(get_object_or_404(ImportSource, pk=pk)).data)
 
     def put(self, request, pk):
-        source = get_object_or_404(ImportSource, pk=pk)
         # a save during a fetch or import would write stale rows back
-        if cache.get(lock_id(source.pk)):
-            return Response(BUSY, status=409)
-        s = SourceSerializer(source, data=request.data, partial=True)
-        s.is_valid(raise_exception=True)
-        return Response(SourceSerializer(s.save()).data)
+        with _locked(pk, "edit") as source:
+            if source is None:
+                return Response(BUSY, status=409)
+            s = SourceSerializer(source, data=request.data, partial=True)
+            s.is_valid(raise_exception=True)
+            return Response(SourceSerializer(s.save()).data)
 
     def delete(self, request, pk):
-        source = get_object_or_404(ImportSource, pk=pk)
         # its rows would go away under a running fetch, import or link
-        with redis_lock(lock_id(source.pk), "delete", ttl=REQUEST_LOCK) as acquired:
-            if not acquired:
+        with _locked(pk, "delete") as source:
+            if source is None:
                 return Response(BUSY, status=409)
             source.delete()
         return Response("The source was deleted")
@@ -231,7 +259,7 @@ class Fetch(APIView):
             return notify_error(
                 "This source has no server to read. Upload the export file instead."
             )
-        if cache.get(lock_id(source.pk)):
+        if runs.busy(source.pk):
             return Response(BUSY, status=409)
         # the page polls right away: an old error is not this run's
         ImportSource.objects.filter(pk=source.pk).update(last_error="")
@@ -254,14 +282,16 @@ class Upload(APIView):
         if upload.size > file.MAX_FILE:
             return notify_error(f"The file is larger than {file.MAX_FILE // 2**20} MB.")
         with redis_lock(lock_id(source.pk), "upload", ttl=REQUEST_LOCK) as acquired:
-            if not acquired:
+            if not acquired or runs.open_run(source.pk):
                 return Response(BUSY, status=409)
             try:
                 snapshot, origin = file.read(upload.read(), key, source.kind)
             except SourceError as e:
+                _audit(request, source, REFUSED, reason=str(e)[:500])
                 return notify_error(str(e))
             except Exception as e:
                 # the type only: a message could quote the file
+                _audit(request, source, REFUSED, reason=type(e).__name__)
                 DebugLog.error(
                     message=f"export file for {source.name}: {type(e).__name__}"
                 )
@@ -269,6 +299,7 @@ class Upload(APIView):
             source = get_object_or_404(ImportSource, pk=pk)
             # what was created from one server is never completed from another
             if source.url and source.url.rstrip("/") != origin.rstrip("/"):
+                _audit(request, source, REFUSED, reason=f"it is of {origin}")
                 return notify_error(
                     f"This file is an export of {origin}. This source holds "
                     f"{source.url}. For another server add a new source; for the "
@@ -279,6 +310,14 @@ class Upload(APIView):
                 snapshot=snapshot,
                 last_fetch=djangotime.now(),
                 last_error="",
+            )
+            _audit(
+                request,
+                source,
+                "uploaded an export file to",
+                origin=origin,
+                clients=len(snapshot["clients"]),
+                devices=len(snapshot["devices"]),
             )
         return Response(SourceSerializer(get_object_or_404(ImportSource, pk=pk)).data)
 
@@ -294,25 +333,80 @@ class Plan(APIView):
 
 
 class Import(APIView):
+    """Starts an import in the background; poll its run, see RunDetail."""
+
     permission_classes = [IsAuthenticated, ImportPerms]
 
     def post(self, request, pk):
         source = get_object_or_404(ImportSource, pk=pk)
         parts = _body(request).get("parts")
+        activate = _body(request).get("activate", False)
         if (
             not isinstance(parts, list)
             or not parts
             or any(p not in engine.PARTS for p in parts)
         ):
             return notify_error(f"parts: a list of {', '.join(engine.PARTS)}")
-        if refused := _unread(source):
-            return refused
-        # shortcut: the import runs in the request, so a very large installation
-        # can outlast the request time; move it into a celery task when it does
-        with redis_lock(lock_id(source.pk), "import", ttl=REQUEST_LOCK) as acquired:
-            if not acquired:
+        if not isinstance(activate, bool):
+            return notify_error("activate: true or false")
+        with _locked(source.pk, "import") as source:
+            if source is None:
                 return Response(BUSY, status=409)
-            return Response(engine.run(source, parts, request.user.username))
+            if refused := _unread(source):
+                return refused
+            parts = [p for p in engine.PARTS if p in parts]
+            run = runs.queue(source, request.user.username, parts, activate)
+            # one cut off by a restart writes no entry with its result
+            _audit(request, source, "started an import from", parts=parts)
+        import_task.delay(run.pk)
+        return Response({"run": run.pk}, status=202)
+
+
+class RunSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ImportRun
+        fields = (
+            "id",
+            "username",
+            "parts",
+            "activate",
+            "state",
+            "created_at",
+            "started_at",
+            "finished_at",
+            "error",
+            "added",
+            "left_out",
+        )
+
+
+class Runs(APIView):
+    """The last imports of a source, the newest first."""
+
+    permission_classes = [IsAuthenticated, ImportPerms]
+
+    def get(self, request, pk):
+        source = get_object_or_404(ImportSource.objects.defer("snapshot"), pk=pk)
+        runs.open_run(source.pk)
+        rows = source.runs.defer("result").order_by("-pk")
+        return Response(RunSerializer(rows, many=True).data)
+
+
+class RunDetail(APIView):
+    """One import with its progress and, once it ended, its report."""
+
+    permission_classes = [IsAuthenticated, ImportPerms]
+
+    def get(self, request, pk, run):
+        runs.open_run(pk)
+        row = get_object_or_404(ImportRun.objects.defer("result"), source=pk, pk=run)
+        return Response(
+            {
+                **RunSerializer(row).data,
+                "progress": runs.progress(row),
+                "result": None if row.state in runs.OPEN else row.result or None,
+            }
+        )
 
 
 class Devices(APIView):
@@ -320,9 +414,9 @@ class Devices(APIView):
 
     def get(self, request, pk):
         source = get_object_or_404(ImportSource, pk=pk)
-        rows = source.devices.select_related("site__client", "agent").order_by(
-            "site__client__name", "site__name", "hostname"
-        )[:MAX_DEVICES]
+        rows = source.devices.select_related(
+            "site__client", "agent__alert_template"
+        ).order_by("site__client__name", "site__name", "hostname")[:MAX_DEVICES]
         return Response(
             [
                 {
@@ -334,6 +428,7 @@ class Devices(APIView):
                     "client": d.site.client.name if d.site else "",
                     "site": d.site.name if d.site else "",
                     "agent_id": d.agent.agent_id if d.agent else None,
+                    "agent_status": d.agent.status if d.agent else None,
                     "migrate_state": d.migrate_state,
                     "migrate_error": d.migrate_error,
                     "sent_at": d.sent_at,
@@ -344,6 +439,8 @@ class Devices(APIView):
                     "recovery": d.recovery,
                     # device-level objects the link step could not take
                     "link_skipped": (d.data or {}).get("link_skipped", []),
+                    # checks, tasks and patch policy that wait for Release
+                    "held": link.held(d),
                 }
                 for d in rows
             ]
@@ -354,24 +451,44 @@ class Link(APIView):
     permission_classes = [IsAuthenticated, ImportPerms]
 
     def post(self, request, pk):
-        source = get_object_or_404(ImportSource, pk=pk)
-        with redis_lock(lock_id(source.pk), "link", ttl=REQUEST_LOCK) as acquired:
-            if not acquired:
+        with _locked(pk, "link") as source:
+            if source is None:
                 return Response(BUSY, status=409)
-            return Response({"linked": link.link_source(source)})
+            linked = link.link_source(source)
+            _audit(request, source, "linked devices of", linked=linked)
+            return Response({"linked": linked})
+
+
+class Release(APIView):
+    """Hands the given devices the checks, tasks and patch policies the import
+    held back for a review, see link.release."""
+
+    permission_classes = [IsAuthenticated, ImportPerms]
+
+    def post(self, request, pk):
+        ids = _ids(request)
+        if ids is None:
+            return notify_error("devices: a list of device ids")
+        with _locked(pk, "release") as source:
+            if source is None:
+                return Response(BUSY, status=409)
+            devices = source.devices.filter(pk__in=ids)
+            waiting = [d for d in devices if link.held(d)]
+            for device in waiting:
+                link.release(device)
+            _audit(
+                request,
+                source,
+                "released checks, tasks and patch policies of devices of",
+                released=len(waiting),
+                devices=[d.hostname for d in waiting],
+            )
+        return Response({"released": len(waiting)})
 
 
 def _unread(source):
-    if not source.last_fetch:
-        return notify_error(
-            "Upload the export file first."
-            if source.from_file
-            else "Read the source first."
-        )
-    # an older snapshot lacks marks the import relies on (lost references)
-    if (source.snapshot or {}).get("version", 0) < SNAPSHOT_VERSION:
-        return notify_error(OLD_FILE if source.from_file else OLD_SNAPSHOT)
-    return None
+    why = runs.unread(source)
+    return notify_error(why) if why else None
 
 
 def _ids(request):
@@ -428,7 +545,7 @@ class Migrate(APIView):
                 "Install the agent with a deployment; it links on enrollment."
             )
         # before the code: a refusal here must not use it up
-        if cache.get(lock_id(source.pk)):
+        if runs.busy(source.pk):
             return Response(BUSY, status=409)
         # single use, so checked after every other refusal
         if remove_old and not verify_fresh_totp(

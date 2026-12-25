@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
 import threading
+from contextlib import contextmanager
 
 from django.conf import settings
 
@@ -38,6 +39,18 @@ def _clear_request_local() -> None:
     # worker threads are reused; never carry a previous request's context over
     for attr in list(vars(request_local)):
         delattr(request_local, attr)
+
+
+@contextmanager
+def acting_as(username: str):
+    """A background task that a user asked for: what it saves carries the name
+    as it would in a request."""
+    _clear_request_local()
+    request_local.username = username
+    try:
+        yield
+    finally:
+        _clear_request_local()
 
 
 class AuditMiddleware:

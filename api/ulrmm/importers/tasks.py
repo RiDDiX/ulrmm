@@ -6,28 +6,31 @@ import time
 
 from django.utils import timezone as djangotime
 
+from accounts.models import User
+from accounts.utils import has_superuser_rights
 from logs.models import DebugLog
 from ulrmm.celery import app
+from ulrmm.middleware import acting_as
 from ulrmm.utils import redis_lock
 
-from . import migrate, removal
-from .models import ImportedDevice, ImportSource
+from . import engine, migrate, removal, runs
+from .models import ImportedDevice, ImportRun, ImportSource, RunState
+from .runs import lock_id
 from .sources import SourceError, for_source, validate
 from .sources.base import FETCH_SECONDS
 
-# the views answer it, the tasks store it when they find the lock held
+# the views answer it, the tasks store it when they find the source in use
 BUSY = (
     "The source is being read, imported or its installers are being sent. "
-    "Try again when that is done."
+    "Try again when that is done. After a restart of the server that takes "
+    "about 2 minutes for an import, 10 for one that had not started yet, up to 6 "
+    "for a link, a release, an upload or an edit, and up to 2 hours for a read from "
+    "a server or a send of installers."
 )
 
 
 REMOVE_LOCK = "importers-remove"
 RECOVER_LOCK = "importers-recover"
-
-
-def lock_id(pk: int) -> str:
-    return f"importers-source-{pk}"
 
 
 def _busy(pk: int) -> str:
@@ -61,7 +64,7 @@ def fetch(source) -> None:
 @app.task(bind=True)
 def fetch_task(self, pk: int) -> str:
     with redis_lock(lock_id(pk), self.app.oid) as acquired:
-        if not acquired:
+        if not acquired or runs.open_run(pk):
             return _busy(pk)
         # a file source has no server: it is read by the upload
         if source := ImportSource.objects.filter(pk=pk, from_file=False).first():
@@ -69,10 +72,57 @@ def fetch_task(self, pk: int) -> str:
     return "ok"
 
 
+@app.task
+def import_task(run_id: int) -> str:
+    """The import a request asked for; once, however often it is delivered."""
+    run = ImportRun.objects.filter(pk=run_id, state=RunState.QUEUED).first()
+    if run is None:
+        return "not queued"
+    with runs.held(run) as acquired:
+        if not acquired:
+            runs.end(run, RunState.QUEUED, RunState.FAILED, BUSY)
+            return "busy"
+        if not runs.claim(run):
+            return "not queued"
+        user = User.objects.filter(username=run.username, is_active=True).first()
+        if not (user and has_superuser_rights(user)):
+            runs.end(run, RunState.RUNNING, RunState.FAILED, runs.NOT_ALLOWED)
+            return "refused"
+        # read only now that nothing else writes to it
+        source = run.source
+        changed = runs.CHANGED if source.last_fetch != run.snapshot_at else ""
+        if why := changed or runs.unread(source):
+            runs.end(run, RunState.RUNNING, RunState.FAILED, why)
+            return "refused"
+        try:
+            with acting_as(run.username):
+                result = engine.run(
+                    source, run.parts, run.username, run.activate, runs.Watch(run)
+                )
+        except Exception as e:
+            # the type only: a message can quote what is imported
+            why = type(e).__name__
+            run.refresh_from_db(fields=["finished"])
+            DebugLog.error(
+                message=f"import from {source.name}: {why}, finished before it: "
+                f"{', '.join(run.finished) or 'nothing'}"
+            )
+            runs.end(run, RunState.RUNNING, RunState.FAILED, f"unexpected error: {why}")
+            return "failed"
+        runs.end(
+            run,
+            RunState.RUNNING,
+            RunState.DONE,
+            result=result,
+            **runs.numbers(result),
+        )
+    return "ok"
+
+
 @app.task(bind=True)
 def migrate_task(self, pk: int, device_ids: list[int]) -> dict | str:
     with redis_lock(lock_id(pk), self.app.oid) as acquired:
-        if not acquired:
+        if not acquired or runs.open_run(pk):
             return _busy(pk)
         source = ImportSource.objects.filter(pk=pk).first()
         if source is None:

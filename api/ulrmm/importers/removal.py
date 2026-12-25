@@ -42,8 +42,8 @@ from .sources.base import NoAnswer, NotFound
 REMOVE_DAYS = 7
 # the old uninstaller can take the remote-control agent along
 RECOVERY_DELAY = 300
-# a Windows reinstall of the remote-control agent answers after up to ~10.5 min
-RECOVER_TIMEOUT = 700
+# a Windows reinstall of the remote-control agent answers after up to ~16.5 min
+RECOVER_TIMEOUT = 1000
 # a recovery claim this old is due again: a worker that stopped, or the wait
 # after an attempt that failed (each one can be a full reinstall)
 RECOVERY_RETRY = dt.timedelta(hours=1)

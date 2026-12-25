@@ -8,6 +8,7 @@ from django.test import override_settings
 from django.utils import timezone as djangotime
 from model_bakery import baker
 
+from accounts.models import Role, User
 from agents.models import Note
 from alerts.models import AlertTemplate
 from automation.models import Policy
@@ -20,13 +21,15 @@ from scripts.models import Script
 from ulrmm.test import LOCMEM_CACHE, ULRMMTestCase
 
 from . import build, engine, link, removal
+from .known import Names
 from .models import ImportedDevice, ImportSource
 from .sources import validate
 from .sources.base import LONG, MAX_BODY
 from .tasks import remove_task
-from .tests import SNAPSHOT, FakeRemote, _recorded
+from .tests import ENV_DROPPED, SNAPSHOT, FakeRemote, _recorded
 
 SERIAL = "CZC1234567"
+OVER = "it runs once at a time that has passed, or it has expired"
 
 
 def _src(snap) -> ImportSource:
@@ -220,7 +223,7 @@ class TestImportRules(ULRMMTestCase):
         }
         self.assertEqual(
             build.missing(row, "tasks", lambda r: True),
-            "it runs once at a time that has passed",
+            OVER,
         )
         row["fields"]["run_time_date"] = djangotime.now().isoformat()
         self.assertEqual(build.missing(row, "tasks", lambda r: True), "")
@@ -234,7 +237,7 @@ class TestImportRules(ULRMMTestCase):
         task = {"fields": fields, "actions": [{"type": "cmd", "command": "x"}]}
         self.snap["policies"] = [{"name": "P", "tasks": [task]}]
         src = _src(self.snap)
-        passed = {"name": "P: Once", "reason": "it runs once at a time that has passed"}
+        passed = {"name": "P: Once", "reason": OVER}
         self.assertEqual(engine.plan(src)["policies"]["skipped"], [passed])
         self.assertEqual(engine.run(src, ["policies"])["skipped"]["policies"], [passed])
         # the policy is here now: completing it lists nothing
@@ -248,7 +251,8 @@ class TestImportRules(ULRMMTestCase):
         )
         flag = CustomField.objects.create(model="client", name="Flag", type="multiple")
         client = baker.make(Client, name="Acme")
-        link.fill(client, "client", {"Roles": ["Berlin, DE", "X"], "Flag": True})
+        values = {"Roles": ["Berlin, DE", "X"], "Flag": True}
+        link.fill(client, "client", values, Names())
         value = ClientCustomField.objects.get(client=client, field=roles)
         self.assertEqual(value.multiple_value, ["Berlin, DE", "X"])
         value = ClientCustomField.objects.get(client=client, field=flag)
@@ -264,81 +268,104 @@ class TestImportRules(ULRMMTestCase):
         )
         self.assertEqual(tasks, [])
 
-    def test_repeated_script_is_left_out(self):
-        self.snap["scripts"].append({"name": "uptime", "shell": "shell", "body": "x"})
-        src = _src(self.snap)
-        plan = engine.plan(src)
-        repeated = [
-            {"name": name, "reason": engine.REPEATED_SCRIPT}
-            for name in ("Uptime", "uptime")
-        ]
-        self.assertEqual(plan["scripts"]["skipped"], repeated)
-        self.assertEqual(plan["scripts"]["new_count"], 1)
-        self.assertEqual(plan["scripts"]["existing_count"], 0)
-        done = engine.run(src, ["scripts"])
-        self.assertEqual(done["skipped"]["scripts"], repeated)
-        self.assertFalse(Script.objects.filter(name__iexact="uptime").exists())
-        # one of that name here: still both left out while the name repeats
-        baker.make(Script, name="Uptime", shell="shell")
-        self.assertEqual(engine.plan(src)["scripts"]["skipped"], repeated)
-        self.assertEqual(engine.run(src, ["scripts"])["skipped"]["scripts"], repeated)
-
-    def test_repeated_script_never_resolves_here(self):
+    def test_repeated_scripts_come_with_their_ids(self):
         mine = baker.make(Script, name="Disk Usage Report", shell="powershell")
         src = _src({})
         src.snapshot = _recorded(_twin)
         src.save()
-        repeated = {"name": "Disk Usage Report", "reason": engine.REPEATED_SCRIPT}
-        self.assertEqual(engine.plan(src)["scripts"]["skipped"], [repeated, repeated])
+        self.assertEqual(engine.plan(src)["scripts"]["skipped"], ENV_DROPPED)
         done = engine.run(src, engine.PARTS)
-        self.assertEqual(done["skipped"]["scripts"], [repeated, repeated])
+        self.assertEqual(done["skipped"]["scripts"], ENV_DROPPED)
+        first = Script.objects.get(name="Disk Usage Report (id 2)")
+        second = Script.objects.get(name="Disk Usage Report (id 6)")
+        self.assertTrue(first.script_body.startswith("param("))
+        self.assertEqual(second.script_body, "Write-Output B")
+        # what points at one of them finds that one, never the one here
+        ws = Policy.objects.get(name="Workstations baseline")
+        self.assertEqual(ws.policychecks.get(check_type="script").script, first)
         self.assertFalse(Check.objects.filter(script=mine).exists())
         actions = AutomatedTask.objects.values_list("actions", flat=True)
         used = {a.get("script") for row in actions for a in row}
         self.assertNotIn(mine.pk, used)
-        self.assertEqual(Script.objects.filter(name="Disk Usage Report").count(), 1)
-        # what a linked device brings resolves through Refs
-        ref = {"name": "Disk Usage Report", "shell": "powershell"}
-        self.assertIsNone(build.Refs(src.snapshot["scripts"]).script(ref))
-        self.assertEqual(build.Refs().script(ref), mine.pk)
-
-    def test_renamed_twin_keeps_its_references(self):
-        def renamed(answers):
-            _twin(answers)
-            for row in (answers["/scripts/2/"], *answers["/scripts/"]):
-                if row["id"] == 2:
-                    row["name"] = "Disk Usage v2"
-
-        src = _src({})
+        # read again: nothing new
         src.snapshot = _recorded(_twin)
         src.save()
-        repeated = {"name": "Disk Usage Report", "reason": engine.REPEATED_SCRIPT}
-        done = engine.run(src, engine.PARTS)
-        self.assertEqual(done["skipped"]["scripts"], [repeated, repeated])
-        self.assertFalse(Script.objects.filter(name="Disk Usage Report").exists())
-        ws = Policy.objects.get(name="Workstations baseline")
-        self.assertFalse(ws.policychecks.filter(check_type="script").exists())
+        self.assertEqual(engine.run(src, ["scripts"])["scripts"], 0)
 
-        src.snapshot = _recorded(renamed)
-        src.save()
-        engine.run(src, engine.PARTS)
-        first = Script.objects.get(name="Disk Usage v2")
-        self.assertTrue(first.script_body.startswith("param("))
-        self.assertEqual(
-            Script.objects.get(name="Disk Usage Report").script_body, "Write-Output B"
-        )
-        self.assertEqual(ws.policychecks.get(check_type="script").script, first)
-
-    def test_repeated_names_over_there(self):
+    def test_names_that_differ_only_in_case_stay_apart(self):
         def edit(answers):
+            clients = answers["/clients/"]
+            twin = {**clients[1], "id": 9, "name": clients[1]["name"].upper()}
+            twin["sites"] = [
+                {"id": 91, "name": "Main", "custom_fields": []},
+                {"id": 92, "name": "MAIN", "custom_fields": []},
+            ]
+            clients.append(twin)
+            answers["/agents/?site=91"] = []
+            answers["/agents/?site=92"] = [
+                {"agent_id": "A92", "hostname": "small-dc", "plat": "windows"}
+            ]
             policies = answers["/automation/policies/"]
-            templates = answers["/alerts/templates/"]
-            # differ from policy 2 and template 1 only in case and spaces
             policies.append({**policies[1], "id": 9, "name": " servers  BASELINE "})
-            templates.append({**templates[0], "id": 9, "name": "contoso  SERVERS"})
-            answers["/clients/"][1]["server_policy"] = 9
+            policies[0]["excluded_clients"] = [9]
+            twin["server_policy"] = 9
+            roles = answers["/accounts/roles/"]
+            roles[0].update(can_view_clients=[9], can_view_sites=[])
+            roles.append({**roles[1], "id": 9, "name": roles[1]["name"].upper()})
+            answers["/accounts/users/"][1]["role"] = 9
 
-        src = _src(_recorded(edit))
+        src = _src({})
+        src.snapshot = _recorded(edit)
+        src.save()
+        username = src.snapshot["users"][1]["username"]
+        engine.run(src, engine.PARTS)
+        twin = Client.objects.get(name="FABRIKAM AG (id 9)")
+        self.assertTrue(Client.objects.filter(name="Fabrikam AG (id 2)").exists())
+        self.assertEqual(
+            sorted(twin.sites.values_list("name", flat=True)),
+            ["MAIN (id 92)", "Main (id 91)"],
+        )
+        self.assertEqual(twin.server_policy.name, "servers BASELINE (id 9)")
+        self.assertEqual(
+            ImportedDevice.objects.get(ref="A92").site.name, "MAIN (id 92)"
+        )
+        excluded = Policy.objects.get(name="Contoso Server Baseline").excluded_clients
+        self.assertEqual(list(excluded.all()), [twin])
+        role = Role.objects.get(name=src.snapshot["roles"][0]["name"])
+        self.assertEqual(list(role.can_view_clients.all()), [twin])
+        self.assertTrue(
+            User.objects.get(username=username).role.name.endswith("(id 9)")
+        )
+
+    def test_repeats_without_an_id_are_listed(self):
+        self.snap["scripts"].append({"name": "uptime", "shell": "shell", "body": "x"})
+        self.snap["custom_fields"].append({"model": "agent", "name": "OWNER"})
+        self.snap["users"] = [{"username": "ann"}, {"username": "Ann"}]
+        # placeholders tell these apart, so does the import
+        self.snap["keystore"].append({"name": "license", "value": "other"})
+        src = _src(self.snap)
+        plan = engine.plan(src)
+        done = engine.run(src, engine.PARTS)
+        for part, name in (
+            ("scripts", "uptime"),
+            ("custom_fields", "agent: OWNER"),
+            ("users", "Ann"),
+        ):
+            want = [{"name": name, "reason": engine.REPEATED}]
+            self.assertEqual(plan[part]["skipped"], want)
+            self.assertEqual(done["skipped"][part], want)
+        self.assertEqual(GlobalKVStore.objects.get(name="license").value, "other")
+        self.assertEqual(GlobalKVStore.objects.count(), 2)
+
+    def test_slots_the_source_did_not_list(self):
+        def edit(answers):
+            answers["/clients/"][0]["alert_template"] = 77
+            answers["/clients/"][1]["server_policy"] = 77
+            answers["/automation/policies/"][0]["alert_template"] = 77
+
+        src = _src({})
+        src.snapshot = _recorded(edit)
+        src.save()
         tlost = {"name": "Contoso GmbH: alert template", "reason": engine.TEMPLATE_LOST}
         plost = {"name": "Fabrikam AG: server policy", "reason": build.POLICY_LOST}
         own = {
@@ -483,7 +510,7 @@ class TestRelink(ULRMMTestCase):
             snapshot=self.snap,
             last_fetch=djangotime.now(),
         )
-        engine.run(src, engine.PARTS)
+        engine.run(src, engine.PARTS, activate=True)
         return src
 
     def test_source_added_again_adds_nothing_twice(self, delay):
@@ -536,13 +563,10 @@ class TestRelink(ULRMMTestCase):
             row.data["link_skipped"],
         )
 
-    def test_repeated_policy_name_is_listed(self, delay):
+    def test_policy_the_source_did_not_list(self, delay):
         def edit(answers):
-            policies = answers["/automation/policies/"]
-            # differs from policy 2 only in case and spaces
-            policies.append({**policies[1], "id": 9, "name": " servers  BASELINE "})
             dc01 = next(k for k in answers if k.endswith("CONTOSO-DC01/"))
-            answers[dc01]["policy"] = 9
+            answers[dc01]["policy"] = 77
 
         self.snap = _recorded(edit)
         self.source()

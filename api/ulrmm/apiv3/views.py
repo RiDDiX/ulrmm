@@ -1278,12 +1278,13 @@ class NewAgent(InstallerView):
         reload_nats()
         if agent.plat == AgentPlat.WINDOWS:
             sync_mesh_perms_task.delay()
-        cache_agents_alert_template.delay()
         try:
             importers_link.on_enroll(agent)
         except Exception as e:
             # an imported device that fails to link never blocks the install
             logger.warning(f"newagent {agent.agent_id}: import link failed: {e!r}")
+        # after the link: it can exclude the agent from a template
+        cache_agents_alert_template.delay()
         body = {"pk": agent.pk, "token": token}
         if sign:
             # without a CA the agent asks for its certificate later

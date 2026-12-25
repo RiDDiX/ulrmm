@@ -3,11 +3,14 @@
 
 """Preview and import of a source's snapshot.
 
-Nothing that exists is overwritten: clients and sites are matched by name,
-custom fields by model and name, scripts by name and shell, users by user
-name, everything else by name. Matched rows keep their values; only empty
-custom field values are filled in, and empty policy and alert template slots
-of clients and sites, with a policy or template the same run created. A
+Nothing that exists is overwritten. A row of the source keeps the object it
+was matched with or that was created for it, by its id over there, also when
+either side is renamed (known.py). The first time the name decides: clients
+and sites by name, custom fields by model and name, scripts by name and shell,
+users by user name, everything else by name. A row whose name belongs here to
+another object of the source is left out. Matched rows keep their values; only
+empty custom field values are filled in, and empty policy and alert template
+slots of clients and sites, with a policy or template the same run created. A
 policy this source created gets the checks, tasks and alert template it was
 created without once their scripts, custom fields or checks are here; what
 this source created there once is never added again, so a check or task
@@ -15,35 +18,47 @@ deleted or renamed here stays so. Apart from that, running an import twice
 adds nothing. Imported users only get a role this source created
 (ImportSource.created).
 
-Objects point at each other by name in the snapshot and are resolved through
-what this import created or matched. An object whose reference does not
-resolve, or that this installation refuses, is left out with the reason."""
+What would act on devices arrives switched off unless the import is told to
+activate it: policies, alert templates, and the devices' own checks, tasks
+and patch policies, which link.py holds back until they are released.
+
+Objects point at each other by name in the snapshot and are resolved the same
+way. An object whose reference does not resolve, or that this installation
+refuses, is left out with the reason."""
 
 from collections import Counter, defaultdict
+from functools import partial
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.utils import timezone as djangotime
 
-from accounts.models import Role, User
+from accounts.models import User
+from agents.models import Agent
 from alerts.models import AlertTemplate
 from alerts.serializers import AlertTemplateSerializer
+from alerts.tasks import cache_agents_alert_template
 from automation.models import Policy
 from automation.serializers import PolicySerializer
-from clients.models import Client, Site
-from core.models import CoreSettings, CustomField, GlobalKVStore, URLAction
+from clients.models import Client, ClientCustomField, Site, SiteCustomField
+from core.models import CoreSettings, CustomField, GlobalKVStore
 from core.serializers import URLActionSerializer
 from logs.models import AuditLog
-from reporting.models import ReportDataQuery, ReportHTMLTemplate, ReportTemplate
 from reporting.serializers import (
     ReportDataQuerySerializer,
     ReportHTMLTemplateSerializer,
     ReportTemplateSerializer,
 )
 from scripts.models import Script, ScriptSnippet
-from ulrmm.constants import AuditActionType, AuditObjType
+from ulrmm.constants import (
+    AuditActionType,
+    AuditObjType,
+    CustomFieldModel,
+    CustomFieldType,
+)
 
 from . import build, link
+from .known import KINDS, Known
 from .models import ImportedDevice
 
 PARTS = (
@@ -81,21 +96,60 @@ BLOCK_LEFT_OUT = (
     "it blocks policy inheritance over there; the import does not change what "
     "is here, set it by hand"
 )
-REPEATED_SCRIPT = (
-    "another script over there has the same name and shell; references to "
-    "either cannot be told apart, rename one there and read the source again"
+REPEATED = (
+    "another one over there has the same name in other letters, here they would "
+    "be one; take it over by hand"
 )
 TEMPLATE_LOST = (
-    "its alert template over there is not in the source's list or its name "
-    "repeats there, set one here"
+    "its alert template over there is not in the source's list, set one here"
 )
+SERVER_ACTION = (
+    "it runs a script on this server, so the template always comes switched off; "
+    "switch it on in the Alerts Manager, and allow server scripts in the Global "
+    "Settings"
+)
+# one permission over there, more than one here
+SPLIT_PERMS = (
+    (
+        "can_manage_winupdates",
+        ("can_approve_patches", "can_install_patches_now"),
+        "approve and install Windows updates",
+    ),
+    (
+        "can_manage_automation_policies",
+        ("can_manage_patch_policies",),
+        "edit patch policies",
+    ),
+)
+ENV_DROPPED = "no script gets a variable of that name from here"
+NO_SITE = (
+    "its client or site is not here; import the clients and then the devices "
+    "again, or it never links on its own"
+)
+LINKED_ALREADY = (
+    "the device is managed here already and got its data when it linked; add it "
+    "by hand if you want it"
+)
+# the other types keep any value as text
+STRICT_TYPES = (
+    CustomFieldType.NUMBER,
+    CustomFieldType.DATETIME,
+    CustomFieldType.CHECKBOX,
+)
+SPLIT_PERM = "a permission of its own here, set it if the role needs it"
+# what a row is known by, no field of the object
+IDENT = ("ref", "stamp")
 POLICY_SLOTS = ("server_policy", "workstation_policy")
 EXCLUSION_LOST = (
     "it excludes a client or site the source did not list, so the import "
     "assigns it nowhere; assign it here by hand"
 )
 # a client, site or default slot the import filled, listed under "filled"
-SLOT_FILLED = "set to {}, which this import created; it takes effect at once"
+SLOT_FILLED = "set to {}, which this import created; it takes effect {}"
+ACTIVE_HERE = (
+    "it is switched on here, so what it still lacks would run at once; import "
+    "with everything switched on, or switch it off first"
+)
 # in ImportSource.created["policy <pk>"] once this source set that template
 TEMPLATE = "alert template"
 
@@ -104,59 +158,67 @@ def _key(*names) -> tuple:
     return tuple(n.lower() for n in names)
 
 
-def _existing():
-    sites = {
-        _key(client, site)
-        for client, site in Site.objects.values_list("client__name", "name")
-    }
-    return {
-        "clients": {_key(n) for n in Client.objects.values_list("name", flat=True)},
-        "sites": sites,
-        "custom_fields": {
-            _key(m, n) for m, n in CustomField.objects.values_list("model", "name")
-        },
-        "scripts": {_key(n, s) for n, s in Script.objects.values_list("name", "shell")},
-        "snippets": {
-            _key(n) for n in ScriptSnippet.objects.values_list("name", flat=True)
-        },
-        "keystore": {
-            _key(n) for n in GlobalKVStore.objects.values_list("name", flat=True)
-        },
-    }
-
-
-def _site_names(snapshot) -> dict:
+def _site_names(known) -> dict:
     # site ref -> (client name, site name)
+    return {s["ref"]: names for names, s in known.listed("site") if s["ref"]}
+
+
+def _default_template(snap) -> dict:
+    # {slot of the global settings: name over there}
+    rows = snap.get("alert_templates", [])
+    return {"alert_template": t["name"] for t in rows if t["default"]}
+
+
+def _default_policies(snap) -> dict:
     return {
-        s["ref"]: (c["name"], s["name"])
-        for c in snapshot.get("clients", [])
-        for s in c["sites"]
-        if s["ref"]
+        k.removeprefix("default_"): p["name"]
+        for p in snap.get("policies", [])
+        for k in p["defaults"]
     }
 
 
-def _part(names: list[str], new: list[str], skipped=(), left_out: int = 0) -> dict:
-    """left_out: objects left out as a whole, neither new nor existing; the
-    other skipped entries are parts of objects counted as usual."""
-    skipped = list(skipped)
+def _part(new: list[str], existing: list[str], gone: list, skipped=()) -> dict:
+    """gone: objects left out as a whole, neither new nor existing; the other
+    skipped entries are parts of objects counted as usual."""
+    skipped = [*gone, *skipped]
     return {
-        "total": len(names),
+        "total": len(new) + len(existing) + len(gone),
         "new_count": len(new),
         "new": new[:SHOWN],
-        "existing_count": len(names) - len(new) - left_out,
+        "existing_count": len(existing),
+        "existing": existing[:SHOWN],
         "skipped_count": len(skipped),
         "skipped": skipped[:SHOWN],
     }
 
 
-def _named(model, field: str = "name") -> set:
-    return {_key(n) for n in model.objects.values_list(field, flat=True)}
+def _name(kind: str, names) -> str:
+    """How the lists show a row."""
+    if kind in REPORT_NAMES:
+        return f"{REPORT_NAMES[kind]}: {names[0]}"
+    if kind == "script":
+        return names[0]
+    return (": " if kind == "custom_field" else " / ").join(names)
 
 
-def _sites_here() -> dict:
-    return {
-        _key(s.client.name, s.name): s for s in Site.objects.select_related("client")
-    }
+def _split(known, kinds) -> tuple[list, list, list]:
+    """The rows of these kinds as the preview lists them: new, here, left out"""
+    new, existing, gone = [], [], []
+    for kind in kinds:
+        for names, _ in known.listed(kind):
+            name = _name(kind, names)
+            if why := known.why(kind, *names):
+                gone.append(_skip(name, why))
+            elif known.new(kind, *names):
+                new.append(name)
+            else:
+                mine = known.renamed(kind, *names)
+                existing.append(f"{name} (here: {mine})" if mine else name)
+    return new, existing, gone
+
+
+def _counted(known, kinds, skipped=()) -> dict:
+    return _part(*_split(known, kinds), skipped)
 
 
 def _skip(name: str, reason: str) -> dict:
@@ -194,24 +256,11 @@ def _template_open(source, policy) -> bool:
     )
 
 
-def _own_by_name(source, model, part: str) -> dict:
-    return {o.name.lower(): o for o in model.objects.filter(pk__in=_own(source, part))}
-
-
-def _listed(snap) -> tuple[set, set]:
-    # the clients and sites of the snapshot; validate drops repeated names
-    clients = snap.get("clients", [])
-    return {_key(c["name"]) for c in clients}, {
-        _key(c["name"], s["name"]) for c in clients for s in c["sites"]
-    }
-
-
-def _exclusion_lost(row, snap) -> bool:
-    clients, sites = _listed(snap)
+def _exclusion_lost(row, known) -> bool:
     return (
         any(k in row.get("lost", ()) for k in ("excluded_clients", "excluded_sites"))
-        or any(_key(n) not in clients for n in row["excluded_clients"])
-        or any(_key(c, s) not in sites for c, s in row["excluded_sites"])
+        or any(not known.lists("client", n) for n in row["excluded_clients"])
+        or any(not known.lists("site", c, s) for c, s in row["excluded_sites"])
     )
 
 
@@ -219,13 +268,13 @@ def _assignment(row) -> str:
     return f"{row['name']}: clients and sites"
 
 
-def _blocked(snap) -> set:
+def _blocked(known) -> set:
     # templates with a lost exclusion reach no client or site, not even
     # through a policy
     return {
         t["name"].lower()
-        for t in snap.get("alert_templates", [])
-        if _exclusion_lost(t, snap)
+        for _, t in known.listed("alert_template")
+        if _exclusion_lost(t, known)
     }
 
 
@@ -233,84 +282,81 @@ def _policy_template(p) -> str:
     return f"{p['name']}: alert template {p['alert_template']}"
 
 
-class _Have:
-    """What the snapshot would resolve against: the names here plus the
-    names the import would add."""
+def _owned(known, prefix: str, checks, tasks, present=()) -> list[dict]:
+    """What of the checks and tasks of a policy or device is left out.
+    present: refs of checks that are here already"""
 
-    def __init__(self, snap):
-        here = {_key(n, s) for n, s in Script.objects.values_list("name", "shell")}
-        scripts = snap.get("scripts", [])
-        left_out = _scripts_left_out(scripts, here)
-        self.scripts = (here - build.repeated(scripts)) | {
-            _key(s["name"], s["shell"])
-            for i, s in enumerate(scripts)
-            if i not in left_out
-        }
-        self.fields = {
-            _key(n)
-            for n in CustomField.objects.filter(model="agent").values_list(
-                "name", flat=True
-            )
-        } | {
-            _key(f["name"])
-            for f in snap.get("custom_fields", [])
-            if f["model"] == "agent"
-        }
-        self.clients = _named(Client) | {
-            _key(c["name"]) for c in snap.get("clients", [])
-        }
-        self.sites = set(_sites_here()) | {
-            _key(c["name"], s["name"])
-            for c in snap.get("clients", [])
-            for s in c["sites"]
-        }
-        self.hooks = _named(URLAction) | {
-            _key(u["name"]) for u in snap.get("url_actions", [])
-        }
+    def script(ref) -> bool:
+        return bool(ref) and known.has("script", ref["name"], ref["shell"])
 
-    def script(self, ref) -> bool:
-        return bool(ref) and _key(ref["name"], ref["shell"]) in self.scripts
-
-    def owned(self, prefix: str, checks, tasks, present=()) -> list[dict]:
-        """present: refs of checks that are here already"""
-        skipped = []
-        for row in checks:
-            if why := build.missing(row, "checks", self.script):
-                skipped.append(_skip(f"{prefix}{row['desc']}", why))
-        refs = {
-            c["ref"] for c in checks if not build.missing(c, "checks", self.script)
-        } | set(present)
-        for row in tasks:
-            why = build.missing(row, "tasks", self.script)
-            if not why and row["assigned_check"] and row["assigned_check"] not in refs:
-                why = "its check was not imported"
-            if (
-                not why
-                and row["custom_field"]
-                and _key(row["custom_field"]) not in self.fields
-            ):
-                why = f"custom field {row['custom_field']} is not here"
-            if why:
-                skipped.append(_skip(f"{prefix}{row['name']}", why))
-        return skipped
+    skipped = []
+    for row in checks:
+        if why := build.missing(row, "checks", script):
+            skipped.append(_skip(f"{prefix}{row['desc']}", why))
+    refs = {c["ref"] for c in checks if not build.missing(c, "checks", script)} | set(
+        present
+    )
+    for row in tasks:
+        why = build.missing(row, "tasks", script)
+        if not why and row["assigned_check"] and row["assigned_check"] not in refs:
+            why = "its check was not imported"
+        if (
+            not why
+            and row["custom_field"]
+            and not known.has("custom_field", "agent", row["custom_field"])
+        ):
+            why = f"custom field {row['custom_field']} is not here"
+        if not why and build.is_onboarding(row):
+            why = build.ONBOARDING
+        if why:
+            skipped.append(_skip(f"{prefix}{row['name']}", why))
+    return skipped
 
 
-def _template_missing(t, have: _Have) -> str:
+def _too_long(row, known) -> str:
+    return build.TOO_LONG if row["too_long"] else ""
+
+
+def _template_missing(t, known) -> str:
     for prefix in ("", "resolved_"):
-        hook = t[f"{prefix}action_rest"]
+        script, hook = t[f"{prefix}action"], t[f"{prefix}action_rest"]
         rest = t["fields"].get(f"{prefix}action_type") == "rest"
-        if rest and hook and _key(hook) not in have.hooks:
+        if rest and hook and not known.has("url_action", hook):
             return f"URL action {hook} is not here"
-        if not rest and t[f"{prefix}action"] and not have.script(t[f"{prefix}action"]):
-            return f"script {t[f'{prefix}action']['name']} is not here"
-    return ""
+        if (
+            not rest
+            and script
+            and not known.has("script", script["name"], script["shell"])
+        ):
+            return f"script {script['name']} is not here"
+        if denied := build.denied_env(t["fields"].get(f"{prefix}action_env_vars")):
+            return build.env_text(denied)
+    return _unplaced(t, known)
+
+
+def _unplaced(row, known) -> str:
+    """Why a new policy or template waits: an excluded client or site of the
+    snapshot that is not here yet; created without it, it would apply there.
+    Another name never comes, see _exclusion_lost."""
+    lost = [
+        n
+        for n in row["excluded_clients"]
+        if known.lists("client", n) and not known.has("client", n)
+    ] + [
+        f"{c} / {s}"
+        for c, s in row["excluded_sites"]
+        if known.lists("site", c, s) and not known.has("site", c, s)
+    ]
+    return f"it excludes {lost[0]}, which is not here yet" if lost else ""
 
 
 def _lost_actions(t) -> list[dict]:
     """Actions set over there whose script or URL action the source did not
-    list; the template comes without them."""
+    list; the template comes without them. Also those that run on the server."""
     ret = []
     for prefix, shown in (("", "failure action"), ("resolved_", "resolved action")):
+        if t["fields"].get(f"{prefix}action_type") == "server":
+            ret.append(_skip(f"{t['name']}: {shown}", SERVER_ACTION))
         rest = t["fields"].get(f"{prefix}action_type") == "rest"
         slot = f"{prefix}action_rest" if rest else f"{prefix}action"
         if slot in t.get("lost", ()):
@@ -324,340 +370,464 @@ def _lost_actions(t) -> list[dict]:
     return ret
 
 
-def _role_missing(r, have: _Have) -> str:
+def _split_perms(r) -> list[dict]:
+    return [
+        _skip(f"{r['name']}: {what}", SPLIT_PERM)
+        for theirs, mine, what in SPLIT_PERMS
+        if r["perms"].get(theirs) and any(p not in r["perms"] for p in mine)
+    ]
+
+
+def _role_missing(r, known) -> str:
     if r["superuser"]:
         return "a superuser role, give these rights here by hand"
     if r.get("lost"):
         return LIMIT_LOST
+    # a restriction that does not resolve would let the role see more
     for name in r["clients"]:
-        if _key(name) not in have.clients:
+        if not known.has("client", name):
             return f"client {name} is not here"
     for c, s in r["sites"]:
-        if _key(c, s) not in have.sites:
+        if not known.has("site", c, s):
             return f"site {c} / {s} is not here"
     return ""
 
 
-# snapshot key, model, serializer and shown name of the reporting rows
-REPORTS = (
-    ("report_html", ReportHTMLTemplate, ReportHTMLTemplateSerializer, "HTML template"),
-    ("report_queries", ReportDataQuery, ReportDataQuerySerializer, "Data query"),
-    ("report_templates", ReportTemplate, ReportTemplateSerializer, "Report"),
-)
+# kind: shown name of the reporting rows
+REPORT_NAMES = {
+    "report_html": "HTML template",
+    "report_query": "Data query",
+    "report_template": "Report",
+}
 
 
-def _report_rows(snap) -> list[tuple]:
-    # (shown name, model, row)
-    return [
-        (f"{shown}: {r['name']}", model, r)
-        for rows, model, _, shown in REPORTS
-        for r in snap.get(rows, [])
-    ]
+def _report_missing(row, known) -> str:
+    linked = row["template_html"]
+    if not row["too_long"] and linked and not known.has("report_html", linked):
+        return f"HTML template {linked} is not here"
+    return _too_long(row, known)
 
 
-def _plan_more(source, snap) -> dict:
-    have = _Have(snap)
-    actions = snap.get("url_actions", [])
+def _role_lost(u, known, own: list) -> str:
+    """Why an imported user comes without its role. own: pks of the roles this
+    source created"""
+    if (pk := known.pk("role", u["role"])) is not None:
+        return "" if pk in own else FOREIGN_ROLE
+    return "" if known.has("role", u["role"]) else NO_ROLE
+
+
+# kind: (row, known) -> why a new row is left out, in the order of the import
+MISSING = {
+    "script": _too_long,
+    "snippet": _too_long,
+    "keystore": _too_long,
+    "url_action": _too_long,
+    "alert_template": _template_missing,
+    "policy": _unplaced,
+    "role": _role_missing,
+    "report_html": _too_long,
+    "report_query": _too_long,
+    "report_template": _report_missing,
+}
+
+
+def _left_out(known, kind: str, names, row) -> str:
+    return known.why(kind, *names) or (
+        MISSING[kind](row, known) if kind in MISSING else ""
+    )
+
+
+def _fresh(known, kind: str, skip):
+    """The rows of a kind to create now; the ones left out go to skip."""
+    for names, row in known.each(known.listed(kind)):
+        if known.pk(kind, *names) is not None:
+            continue
+        if why := _left_out(known, kind, names, row):
+            skip(_name(kind, names), why)
+        else:
+            yield names, row
+
+
+def _plan_more(source, known) -> dict:
+    snap = known.snap
     templates = snap.get("alert_templates", [])
     policies = snap.get("policies", [])
     roles = snap.get("roles", [])
-    users = snap.get("users", [])
-    hooks_here, templates_here = _named(URLAction), _named(AlertTemplate)
-    policies_here, roles_here = _named(Policy), _named(Role)
-    users_here = _named(User, "username")
-    # the roles imported users would get: new ones and those it created before
-    role_names = {
-        _key(r["name"])
-        for r in roles
-        if _key(r["name"]) not in roles_here and not _role_missing(r, have)
-    } | {_key(n) for n in _own_by_name(source, Role, "roles")}
-    templates_left_out = {
-        _key(t["name"])
-        for t in templates
-        if _key(t["name"]) not in templates_here and _template_missing(t, have)
-    }
-
-    def new(rows, here, field="name", missing=lambda r: ""):
-        return [r[field] for r in rows if _key(r[field]) not in here and not missing(r)]
-
+    new_users = [u for u in snap.get("users", []) if known.new("user", u["username"])]
+    blocked = _blocked(known)
     t_skip = [
-        _skip(t["name"], why)
-        for t in templates
-        if _key(t["name"]) not in templates_here and (why := _template_missing(t, have))
-    ]
-    t_left_out = len(t_skip)
-    t_skip += [
         lost
         for t in templates
-        if _key(t["name"]) not in templates_here and not _template_missing(t, have)
+        if known.new("alert_template", t["name"])
         for lost in _lost_actions(t)
     ]
     t_skip += [
         _skip(_assignment(t), EXCLUSION_LOST)
         for t in templates
-        if _exclusion_lost(t, snap) and _key(t["name"]) not in templates_left_out
-    ] + _slots_lost(snap, ("alert_template",))
+        if t["name"].lower() in blocked and known.has("alert_template", t["name"])
+    ] + _slots_lost(known, ("alert_template",))
     p_skip, to_complete = [], []
-    own_policies = _own_by_name(source, Policy, "policies")
-    blocked = {_key(n) for n in _blocked(snap)}
-    template_names = (
-        templates_here | ({_key(t["name"]) for t in templates} - templates_left_out)
-    ) - blocked
+    own_policies = Policy.objects.in_bulk(_own(source, "policies"))
     for p in policies:
+        if known.why("policy", p["name"]):
+            continue
         prefix = f"{p['name']}: "
         slot_empty = True
-        if _key(p["name"]) not in policies_here:
-            p_skip += have.owned(prefix, p["checks"], p["tasks"])
-        elif policy := own_policies.get(p["name"].lower()):
+        new = known.new("policy", p["name"])
+        gets = (
+            known.has("alert_template", p["alert_template"])
+            and p["alert_template"].lower() not in blocked
+        )
+        if new:
+            p_skip += _owned(known, prefix, p["checks"], p["tasks"])
+        elif (
+            policy := own_policies.get(known.pk("policy", p["name"]))
+        ) and policy.active:
+            slot_empty = False
+            if _incomplete(source, policy, p):
+                p_skip.append(_skip(p["name"], ACTIVE_HERE))
+        elif policy:
             checks, tasks, present = _still_missing(source, policy, p)
-            skipped = have.owned(prefix, checks, tasks, present)
+            skipped = _owned(known, prefix, checks, tasks, present)
             slot_empty = _template_open(source, policy)
-            template = (
-                p["alert_template"]
-                and slot_empty
-                and _key(p["alert_template"]) in template_names
-            )
-            if template or len(checks) + len(tasks) > len(skipped):
+            missing = [s for s in skipped if s["reason"] != build.ONBOARDING]
+            if (slot_empty and gets) or len(checks) + len(tasks) > len(missing):
                 to_complete.append(p["name"])
             p_skip += skipped
         else:
             slot_empty = False
-        if slot_empty and _key(p["alert_template"]) in blocked:
+        if slot_empty and p["alert_template"].lower() in blocked:
             p_skip.append(_skip(_policy_template(p), EXCLUSION_LOST))
-        if slot_empty and "alert_template" in p["lost"]:
+        elif slot_empty and "alert_template" in p["lost"]:
             p_skip.append(_skip(f"{p['name']}: alert template", TEMPLATE_LOST))
-        if _exclusion_lost(p, snap):
+        elif new and p["alert_template"] and not gets:
+            p_skip.append(_skip(_policy_template(p), "it is not here"))
+        if _exclusion_lost(p, known):
             p_skip.append(_skip(_assignment(p), EXCLUSION_LOST))
-    p_skip += _slots_lost(snap, POLICY_SLOTS)
-    r_skip = [
-        _skip(r["name"], why)
-        for r in roles
-        if _key(r["name"]) not in roles_here and (why := _role_missing(r, have))
-    ]
-    u_skip = [
-        _skip(
-            f"{u['username']}: role {u['role']}",
-            FOREIGN_ROLE if _key(u["role"]) in roles_here else NO_ROLE,
-        )
-        for u in users
-        if _key(u["username"]) not in users_here
-        and u["role"]
-        and _key(u["role"]) not in role_names
-    ]
-    reports = _report_rows(snap)
-    report_names = {
-        model: _named(model)
-        for model in (ReportHTMLTemplate, ReportDataQuery, ReportTemplate)
+    p_skip += _slots_lost(known, POLICY_SLOTS)
+    own_roles = _own(source, "roles")
+    # what the new ones would be assigned to, and what is switched on over
+    # there but not here: the import leaves it off for a review
+    new_templates = {
+        t["name"].lower() for t in templates if known.new("alert_template", t["name"])
     }
-    html_names = report_names[ReportHTMLTemplate] | {
-        _key(r["name"]) for r in snap.get("report_html", [])
+    new_policies = {
+        p["name"].lower()
+        for p in policies
+        if known.new("policy", p["name"]) and not _exclusion_lost(p, known)
     }
-    rep_skip = [
-        _skip(shown, f"HTML template {row['template_html']} is not here")
-        for shown, model, row in reports
-        if model is ReportTemplate
-        and _key(row["name"]) not in report_names[model]
-        and row["template_html"]
-        and _key(row["template_html"]) not in html_names
-    ]
+
+    def off(kind: str, model, rows, on, **active) -> list[str]:
+        here = set(model.objects.filter(**active).values_list("pk", flat=True))
+        return [
+            r["name"]
+            for r in rows
+            if on(r)
+            and not known.why(kind, r["name"])
+            and known.pk(kind, r["name"]) not in here
+        ]
+
     return {
-        "url_actions": _part([a["name"] for a in actions], new(actions, hooks_here)),
-        "alert_templates": _part(
-            [t["name"] for t in templates],
-            new(
-                templates, templates_here, missing=lambda t: _template_missing(t, have)
+        "url_actions": _counted(known, ["url_action"]),
+        "alert_templates": {
+            **_counted(known, ["alert_template"], t_skip),
+            **_shown(
+                "assigned",
+                _slots_planned(
+                    known,
+                    ("alert_template",),
+                    _default_template(snap),
+                    new_templates - blocked,
+                ),
             ),
-            t_skip,
-            t_left_out,
-        ),
+            **_shown(
+                "review",
+                off(
+                    "alert_template",
+                    AlertTemplate,
+                    templates,
+                    lambda t: t["fields"].get("is_active", True),
+                    is_active=True,
+                ),
+            ),
+        },
         "policies": {
-            **_part(
-                [p["name"] for p in policies], new(policies, policies_here), p_skip
-            ),
+            **_counted(known, ["policy"], p_skip),
             # created by this source earlier, now gets what it still lacked
-            "to_complete_count": len(to_complete),
-            "to_complete": to_complete[:SHOWN],
+            **_shown("to_complete", to_complete),
+            **_shown(
+                "assigned",
+                _slots_planned(
+                    known, POLICY_SLOTS, _default_policies(snap), new_policies
+                ),
+            ),
+            **_shown(
+                "review",
+                off("policy", Policy, policies, lambda p: p["active"], active=True),
+            ),
         },
         "roles": {
-            **_part(
-                [r["name"] for r in roles],
-                new(roles, roles_here, missing=lambda r: _role_missing(r, have)),
-                r_skip,
-                len(r_skip),
+            **_counted(
+                known,
+                ["role"],
+                [
+                    split
+                    for r in roles
+                    if known.new("role", r["name"])
+                    for split in _split_perms(r)
+                ],
             ),
             "unknown_permissions": sum(r["unknown"] for r in roles),
         },
         "users": {
-            **_part(
-                [u["username"] for u in users],
-                new(users, users_here, "username"),
-                u_skip,
+            **_counted(
+                known,
+                ["user"],
+                [
+                    _skip(f"{u['username']}: role {u['role']}", why)
+                    for u in new_users
+                    if u["role"] and (why := _role_lost(u, known, own_roles))
+                ],
             ),
             "note": USERS_NOTE,
+            **{
+                k: v
+                for mark in ("disabled", "sso")
+                for k, v in _shown(
+                    mark, [u["username"] for u in new_users if u[mark]]
+                ).items()
+            },
         },
-        "reports": _part(
-            [shown for shown, _, _ in reports],
-            [
-                shown
-                for shown, model, row in reports
-                if _key(row["name"]) not in report_names[model]
-                and not any(s["name"] == shown for s in rep_skip)
-            ],
-            rep_skip,
-            len(rep_skip),
-        ),
+        "reports": _counted(known, REPORT_NAMES),
     }
 
 
 def plan(source) -> dict:
-    snap, have = source.snapshot or {}, _existing()
-    clients = snap.get("clients", [])
-    sites = [(c["name"], s["name"]) for c in clients for s in c["sites"]]
-    fields = snap.get("custom_fields", [])
-    scripts = snap.get("scripts", [])
-    snippets = snap.get("snippets", [])
-    keystore = snap.get("keystore", [])
+    known = Known(source, planned=True)
+    snap = known.snap
+    # in the order of the import: what is left out takes others with it
+    for kind, missing in MISSING.items():
+        for names, row in known.listed(kind):
+            if known.new(kind, *names) and (why := missing(row, known)):
+                known.leave(why, kind, *names)
     devices = snap.get("devices", [])
-    known = set(source.devices.values_list("ref", flat=True))
-    site_names = _site_names(snap)
-    resolve = _Have(snap)
-    scripts_left_out = _scripts_left_out(scripts, have["scripts"])
-    keystore_left_out = [
-        k
-        for k in keystore
-        if k.get("too_long") and _key(k["name"]) not in have["keystore"]
-    ]
-    return {
-        "clients": _part(
-            [c["name"] for c in clients],
-            [c["name"] for c in clients if _key(c["name"]) not in have["clients"]],
-            _blocks_left_out(snap) + _values_left_out(snap),
+    imported = _stored(source.devices)
+    released = _released(source)
+    site_names = _site_names(known)
+    placed = _placing(known, site_names, imported)
+    # the sites left out are listed with the clients, as after the import
+    new_sites, sites_here, sites_gone = _split(known, ["site"])
+    ret = {
+        "clients": {
+            **_counted(
+                known,
+                ["client"],
+                sites_gone + _blocks_left_out(known) + _values_left_out(known),
+            ),
+            **_shown("to_complete", _values_to_fill(known)),
+        },
+        "sites": _part(new_sites, sites_here, []),
+        "custom_fields": _counted(
+            known,
+            ["custom_field"],
+            _fields_left_out(known, *CustomFieldModel.values),
         ),
-        "sites": _part(
-            [f"{c} / {s}" for c, s in sites],
-            [f"{c} / {s}" for c, s in sites if _key(c, s) not in have["sites"]],
-        ),
-        "custom_fields": _part(
-            [f"{f['model']}: {f['name']}" for f in fields],
+        "scripts": _counted(
+            known,
+            ["script"],
             [
-                f"{f['model']}: {f['name']}"
-                for f in fields
-                if _key(f["model"], f["name"]) not in have["custom_fields"]
+                skip
+                for (name, shell), s in known.listed("script")
+                if known.new("script", name, shell)
+                for skip in _env_dropped(s)
             ],
         ),
-        "scripts": _part(
-            [s["name"] for s in scripts],
-            [
-                s["name"]
-                for i, s in enumerate(scripts)
-                if _key(s["name"], s["shell"]) not in have["scripts"]
-                and i not in scripts_left_out
-            ],
-            [_skip(scripts[i]["name"], why) for i, why in scripts_left_out.items()],
-            len(scripts_left_out),
-        ),
-        "snippets": _part(
-            [s["name"] for s in snippets],
-            [s["name"] for s in snippets if _key(s["name"]) not in have["snippets"]],
-        ),
-        "keystore": _part(
-            [k["name"] for k in keystore],
-            [
-                k["name"]
-                for k in keystore
-                if _key(k["name"]) not in have["keystore"] and not k.get("too_long")
-            ],
-            [_skip(k["name"], build.TOO_LONG) for k in keystore_left_out],
-            len(keystore_left_out),
-        ),
+        "snippets": _counted(known, ["snippet"]),
+        "keystore": _counted(known, ["keystore"]),
         "devices": {
             **_part(
-                [d["hostname"] for d in devices],
-                [d["hostname"] for d in devices if d["ref"] not in known],
+                [d["hostname"] for d in devices if d["ref"] not in imported],
+                [d["hostname"] for d in devices if d["ref"] in imported],
+                [],
                 [
                     skip
                     for d in devices
-                    if d["ref"] not in known
-                    for skip in resolve.owned(
-                        f"{d['hostname']}: ", d.get("checks", []), d.get("tasks", [])
+                    if d["ref"] not in imported
+                    for skip in _owned(
+                        known,
+                        f"{d['hostname']}: ",
+                        d.get("checks", []),
+                        d.get("tasks", []),
                     )
                     + [
                         _skip(f"{d['hostname']}: {name}", build.TOO_LONG)
                         for name in d.get("too_long", [])
                     ]
-                ],
+                ]
+                + [_skip(d["hostname"], NO_SITE) for d in devices if placed(d)[1]]
+                + [skip for d in devices for skip in _too_late(d, released)],
             ),
             # devices whose site is not in the snapshot cannot be placed
             "without_site": sum(1 for d in devices if d["site_ref"] not in site_names),
             # policy, patch policy, settings, checks or tasks of their own
-            "with_device_data": sum(1 for d in devices if _device_data(d)),
+            "with_device_data": sum(1 for d in devices if _brings_more(d)),
         },
-        **_plan_more(source, snap),
+        **_plan_more(source, known),
     }
+    for part, names in snap.get("repeated", {}).items():
+        row, gone = ret[part], [_skip(n, REPEATED) for n in names]
+        row["skipped"] = (gone + row["skipped"])[:SHOWN]
+        row["skipped_count"] += len(gone)
+    return ret
 
 
-def _client_rows(snap) -> list[tuple]:
-    # (shown name, key, row) of the clients and sites
-    return [(c["name"], _key(c["name"]), c) for c in snap.get("clients", [])] + [
-        (f"{c['name']} / {s['name']}", _key(c["name"], s["name"]), s)
-        for c in snap.get("clients", [])
-        for s in c["sites"]
+def _env_dropped(script) -> list[dict]:
+    denied = build.denied_env(script["env_vars"])
+    return [_skip(f"{script['name']}: {', '.join(denied)}", ENV_DROPPED)] * bool(denied)
+
+
+def _client_rows(known) -> list[tuple]:
+    """(shown name, kind, object here or None, row) of the clients and sites
+    that are not left out"""
+    clients = Client.objects.in_bulk()
+    sites = Site.objects.select_related("client").in_bulk()
+    return [
+        (_name(kind, names), kind, here.get(known.pk(kind, *names)), row)
+        for c in known.snap.get("clients", [])
+        for kind, here, names, row in [("client", clients, (c["name"],), c)]
+        + [("site", sites, (c["name"], s["name"]), s) for s in c["sites"]]
+        if not known.why(kind, *names)
     ]
 
 
-def _blocks_left_out(snap) -> list[dict]:
+def _blocks_left_out(known) -> list[dict]:
     """Clients and sites here that do not block policy inheritance while they
     do over there; the import never changes what exists."""
-    here = {_key(c.name): c.block_policy_inheritance for c in Client.objects.all()}
-    here |= {k: s.block_policy_inheritance for k, s in _sites_here().items()}
     return [
         _skip(f"{name}: block policy inheritance", BLOCK_LEFT_OUT)
-        for name, key, row in _client_rows(snap)
-        if row["block_policy_inheritance"] and here.get(key) is False
+        for name, _, obj, row in _client_rows(known)
+        if row["block_policy_inheritance"] and obj and not obj.block_policy_inheritance
     ]
 
 
-def _values_left_out(snap) -> list[dict]:
+def _values_left_out(known) -> list[dict]:
     """Custom field values of clients and sites over the import's caps."""
     return [
         _skip(f"{name}: {value}", build.TOO_LONG)
-        for name, _, row in _client_rows(snap)
+        for name, _, _, row in _client_rows(known)
         for value in row.get("too_long", ())
     ]
 
 
-def _slots_lost(snap, slots: tuple) -> list[dict]:
-    """The lost slots of clients and sites that are still empty here."""
-    here = {_key(c.name): c for c in Client.objects.all()} | _sites_here()
+def _other_type(known) -> dict:
+    """{key: reason} of the custom fields here whose type cannot hold the
+    values of the source's field."""
+    types = dict(CustomField.objects.values_list("pk", "type"))
+    ret = {}
+    for names, f in known.listed("custom_field"):
+        here = types.get(known.pk("custom_field", *names), f["type"])
+        if here != f["type"] and here in STRICT_TYPES:
+            ret[_key(*names)] = (
+                f"a {here} field here, a {f['type']} field over there; its "
+                "values are not taken over"
+            )
+    return ret
+
+
+def _fields_left_out(known, *models) -> list[dict]:
+    other = _other_type(known)
     return [
-        _skip(
-            f"{name}: {slot.replace('_', ' ')}",
-            TEMPLATE_LOST if slot == "alert_template" else build.POLICY_LOST,
-        )
-        for name, key, row in _client_rows(snap)
-        for slot in slots
-        if slot in row.get("lost", ())
-        and getattr(here.get(key), f"{slot}_id", None) is None
+        _skip(_name("custom_field", names), other[_key(*names)])
+        for names, _ in known.listed("custom_field")
+        if _key(*names) in other and names[0] in models
     ]
 
 
-def _import_clients(snap, done, skip):
-    for row in _blocks_left_out(snap) + _values_left_out(snap):
+def _taken(model: str, values: dict, other: dict) -> dict:
+    return {k: v for k, v in values.items() if _key(model, k) not in other}
+
+
+def _values_to_fill(known) -> list[str]:
+    """Clients and sites already here that lack a custom field value the source
+    has; the import fills these too."""
+    other = _other_type(known)
+    set_here = {
+        (kind, getattr(v, f"{kind}_id"), v.field_id)
+        for kind, model in (("client", ClientCustomField), ("site", SiteCustomField))
+        for v in model.objects.select_related("field")
+        if v.value not in link.EMPTY
+    }
+    return [
+        name
+        for name, kind, obj, row in _client_rows(known)
+        if obj
+        and any(
+            value not in link.EMPTY
+            and known.has("custom_field", kind, field)
+            and (kind, obj.pk, known.pk("custom_field", kind, field)) not in set_here
+            for field, value in _taken(kind, row["custom_fields"], other).items()
+        )
+    ]
+
+
+def _slots_lost(known, slots: tuple) -> list[dict]:
+    """The lost slots of clients and sites that are still empty here."""
+    return [
+        _skip(
+            _slot(name, slot),
+            TEMPLATE_LOST if slot == "alert_template" else build.POLICY_LOST,
+        )
+        for name, _, obj, row in _client_rows(known)
+        for slot in slots
+        if slot in row.get("lost", ()) and getattr(obj, f"{slot}_id", None) is None
+    ]
+
+
+def _slots_planned(known, slots: tuple, defaults: dict, names: set) -> list[dict]:
+    """The empty slots of clients, sites and the global settings the import
+    would fill with one of names, its new policies or templates."""
+    core = CoreSettings.objects.first()
+    return [
+        _skip(f"default {slot.replace('_', ' ')}", name)
+        for slot, name in defaults.items()
+        if name.lower() in names and core and getattr(core, f"{slot}_id") is None
+    ] + [
+        _skip(_slot(name, slot), row[slot])
+        for name, _, obj, row in _client_rows(known)
+        for slot in slots
+        if row[slot].lower() in names and getattr(obj, f"{slot}_id", None) is None
+    ]
+
+
+def _shown(key: str, rows: list) -> dict:
+    return {f"{key}_count": len(rows), key: rows[:SHOWN]}
+
+
+def _import_clients(known, done, skip):
+    for row in _blocks_left_out(known) + _values_left_out(known):
         skip(row["name"], row["reason"])
-    clients = {c.name.lower(): c for c in Client.objects.all()}
-    for c in snap.get("clients", []):
-        client = clients.get(c["name"].lower())
-        if client is None:
+    other = _other_type(known)
+    clients, sites = Client.objects.in_bulk(), Site.objects.in_bulk()
+    for c in known.each(known.snap.get("clients", [])):
+        client = clients.get(known.pk("client", c["name"]))
+        if why := known.why("client", c["name"]):
+            skip(c["name"], why)
+        elif client is None:
             client = Client(
                 name=c["name"], block_policy_inheritance=c["block_policy_inheritance"]
             )
             client.save()
-            clients[client.name.lower()] = client
+            known.add(client, "client", c["name"])
             done["clients"] += 1
-        link.fill(client, "client", c["custom_fields"])
-        sites = {s.name.lower(): s for s in client.sites.all()}
+        if client:
+            values = _taken("client", c["custom_fields"], other)
+            link.fill(client, "client", values, known)
         for s in c["sites"]:
-            site = sites.get(s["name"].lower())
+            names = c["name"], s["name"]
+            if why := known.why("site", *names):
+                skip(_name("site", names), why)
+                continue
+            site = sites.get(known.pk("site", *names))
             if site is None:
                 site = Site(
                     client=client,
@@ -665,48 +835,25 @@ def _import_clients(snap, done, skip):
                     block_policy_inheritance=s["block_policy_inheritance"],
                 )
                 site.save()
+                known.add(site, "site", *names)
                 done["sites"] += 1
-            link.fill(site, "site", s["custom_fields"])
+            values = _taken("site", s["custom_fields"], other)
+            link.fill(site, "site", values, known)
 
 
-def _import_fields(snap, done):
-    have = {_key(m, n) for m, n in CustomField.objects.values_list("model", "name")}
-    for f in snap.get("custom_fields", []):
-        if _key(f["model"], f["name"]) in have:
-            continue
-        CustomField(
-            model=f["model"], name=f["name"], type=f["type"], options=f["options"]
-        ).save()
-        have.add(_key(f["model"], f["name"]))
+def _import_fields(known, done, skip):
+    for row in _fields_left_out(known, *CustomFieldModel.values):
+        skip(row["name"], row["reason"])
+    for names, f in _fresh(known, "custom_field", skip):
+        field = CustomField(**{k: v for k, v in f.items() if k not in IDENT})
+        field.save()
+        known.add(field, "custom_field", *names)
         done["custom_fields"] += 1
 
 
-def _scripts_left_out(scripts, have: set) -> dict:
-    """{index: reason} of the snapshot scripts the import leaves out; one
-    that exists here and does not repeat there counts as existing. Every
-    copy of a repeated name is left out, even with one of that name here:
-    once one is renamed there, the other must not find a twin here."""
-    twins = build.repeated(scripts)
-    ret = {}
-    for i, s in enumerate(scripts):
-        key = _key(s["name"], s["shell"])
-        if key in twins:
-            ret[i] = REPEATED_SCRIPT
-        elif key not in have and s.get("too_long"):
-            ret[i] = build.TOO_LONG
-    return ret
-
-
-def _import_scripts(snap, done, skip):
-    have = {_key(n, s) for n, s in Script.objects.values_list("name", "shell")}
-    left_out = _scripts_left_out(snap.get("scripts", []), have)
-    for i, s in enumerate(snap.get("scripts", [])):
-        if i in left_out:
-            skip(s["name"], left_out[i])
-            continue
-        if _key(s["name"], s["shell"]) in have:
-            continue
-        Script(
+def _import_scripts(known, done, skip):
+    for names, s in _fresh(known, "script", skip):
+        script = Script(
             name=s["name"],
             description=s["description"],
             shell=s["shell"],
@@ -718,33 +865,31 @@ def _import_scripts(snap, done, skip):
             supported_platforms=s["platforms"],
             run_as_user=s["run_as_user"],
             syntax=s["syntax"] or None,
-        ).save()
-        have.add(_key(s["name"], s["shell"]))
+            favorite=s["favorite"],
+            hidden=s["hidden"],
+        )
+        script.save()
+        for dropped in _env_dropped(s):
+            skip(dropped["name"], dropped["reason"])
+        known.add(script, "script", *names)
         done["scripts"] += 1
 
 
-def _import_snippets(snap, done):
-    have = {_key(n) for n in ScriptSnippet.objects.values_list("name", flat=True)}
-    for s in snap.get("snippets", []):
-        if _key(s["name"]) in have:
-            continue
-        ScriptSnippet(
+def _import_snippets(known, done, skip):
+    for names, s in _fresh(known, "snippet", skip):
+        snippet = ScriptSnippet(
             name=s["name"], desc=s["desc"], code=s["code"], shell=s["shell"]
-        ).save()
-        have.add(_key(s["name"]))
+        )
+        snippet.save()
+        known.add(snippet, "snippet", *names)
         done["snippets"] += 1
 
 
-def _import_keystore(snap, done, skip):
-    have = {_key(n) for n in GlobalKVStore.objects.values_list("name", flat=True)}
-    for k in snap.get("keystore", []):
-        if _key(k["name"]) in have:
-            continue
-        if k.get("too_long"):
-            skip(k["name"], build.TOO_LONG)
-            continue
-        GlobalKVStore(name=k["name"], value=k["value"]).save()
-        have.add(_key(k["name"]))
+def _import_keystore(known, done, skip):
+    for names, k in _fresh(known, "keystore", skip):
+        entry = GlobalKVStore(name=k["name"], value=k["value"])
+        entry.save()
+        known.add(entry, "keystore", *names)
         done["keystore"] += 1
 
 
@@ -755,27 +900,106 @@ def _device_data(d) -> dict:
     return {k: d[k] for k in DEVICE_KEYS if d.get(k)}
 
 
-def _import_devices(source, snap, done, skip):
-    site_names = _site_names(snap)
-    sites = _sites_here()
-    old = dict(source.devices.values_list("ref", "data"))
-    for d in snap.get("devices", []):
+def _released(source) -> dict:
+    """{ref: data} of the linked devices nothing is held back for."""
+    rows = source.devices.exclude(agent=None).values_list("ref", "data")
+    return {ref: data for ref, data in rows if not data.get("held")}
+
+
+def _too_late(d, released: dict) -> list[dict]:
+    """What acts on the device over there only since it was linked here."""
+    if d["ref"] not in released:
+        return []
+    there, had = _device_data(d), released[d["ref"]]
+    new = Counter(link.acts(there)) - Counter(link.acts(had))
+    return [
+        _skip(f"{d['hostname']}: {name}", LINKED_ALREADY) for name in new.elements()
+    ]
+
+
+def _brings_more(d) -> bool:
+    """Whether linking changes more than what every new agent has anyway."""
+    data = _device_data(d)
+    return (
+        bool(link.acts(data))
+        or any(
+            value != Agent._meta.get_field(name).get_default()
+            for name, value in data.pop("settings", {}).items()
+        )
+        or bool(set(data) - {"patch_policy"})
+    )
+
+
+def _stored(rows) -> dict:
+    """{ref: (agent, data, site)} of the imported devices"""
+    return {ref: row for ref, *row in rows.values_list("ref", "agent", "data", "site")}
+
+
+def _placing(known, site_names: dict, stored: dict):
+    """A function: device of the snapshot -> (pk of its site here, whether the
+    source names a site that is not here)"""
+    here = {known.pk("site", *names) for names in site_names.values()}
+
+    def placed(d) -> tuple:
         names = site_names.get(d["site_ref"])
-        site = sites.get(_key(*names)) if names else None
+        _, before, site_id = stored.get(d["ref"]) or (None, {}, None)
+        # a site given to the row here stays until the device moves over there
+        if "site_ref" in before:
+            moved = before["site_ref"] != d["site_ref"]
+        else:
+            # a row of an older release: not when its site was renamed here
+            moved = site_id in here
+        if names and (moved or not site_id):
+            site_id = known.pk("site", *names)
+        lost = names and not site_id and not known.has("site", *names)
+        return site_id, bool(lost)
+
+    return placed
+
+
+def _import_devices(source, known, done, skip, activate):
+    other = _other_type(known)
+    # locked until the part is written: an agent that enrolls now waits in
+    # link.apply and links to the new state
+    stored = _stored(source.devices.select_for_update())
+    placed = _placing(known, _site_names(known), stored)
+    released = _released(source)
+    for d in known.each(known.snap.get("devices", [])):
+        agent, before, _ = stored.get(d["ref"]) or (None, {}, None)
+        site_id, lost = placed(d)
+        if lost:
+            skip(d["hostname"], NO_SITE)
         data = {
             "description": d["description"],
             "notes": d["notes"],
-            "custom_fields": d["custom_fields"],
+            "custom_fields": _taken("agent", d["custom_fields"], other),
+            "site_ref": d["site_ref"],
             **_device_data(d),
         }
         # what the link step left out stays listed
-        if "link_skipped" in (old.get(d["ref"]) or {}):
-            data["link_skipped"] = old[d["ref"]]["link_skipped"]
+        if "link_skipped" in before:
+            data["link_skipped"] = before["link_skipped"]
+        if d["ref"] in released:
+            # its data was applied: what is new is listed, not kept, or it would
+            # act unseen should the device ever link again
+            for late in _too_late(d, released):
+                skip(late["name"], late["reason"])
+            data |= {k: before.get(k) for k in link.HELD_KEYS}
+            hold = False
+        elif agent:
+            hold = True
+        else:
+            # a release holds for what was reviewed, not for what is new
+            hold = not activate and (
+                before.get("held") is not False
+                or any(data.get(k) != before.get(k) for k in link.HELD_KEYS)
+            )
+        data["held"] = hold and bool(link.acts(data))
         _, created = ImportedDevice.objects.update_or_create(
             source=source,
             ref=d["ref"],
             defaults={
-                "site": site,
+                "site_id": site_id,
                 "hostname": d["hostname"],
                 "serial": d["serial"],
                 "plat": d["plat"],
@@ -788,146 +1012,119 @@ def _import_devices(source, snap, done, skip):
         done["devices"] += int(created)
 
 
-def _by_name(model, field: str = "name") -> dict:
-    # the oldest row wins when names repeat
-    return {getattr(o, field).lower(): o for o in model.objects.order_by("-pk")}
+def _client_pks(names, known) -> list[int]:
+    return [pk for n in names if (pk := known.pk("client", n))]
 
 
-def _pks(keys, rows: dict) -> list[int]:
-    return [rows[k].pk for k in keys if k in rows]
+def _site_pks(pairs, known) -> list[int]:
+    return [pk for c, s in pairs if (pk := known.pk("site", c, s))]
 
 
-def _client_pks(names, clients: dict) -> list[int]:
-    return _pks((n.lower() for n in names), clients)
-
-
-def _site_pks(pairs, sites: dict) -> list[int]:
-    return _pks((_key(c, s) for c, s in pairs), sites)
-
-
-def _unplaced(row, clients: dict, sites: dict, snap) -> str:
-    """Why a new policy or template waits: an excluded client or site of the
-    snapshot that is not here yet; created without it, it would apply there.
-    Another name never comes, see _exclusion_lost."""
-    listed_clients, listed_sites = _listed(snap)
-    lost = [
-        n
-        for n in row["excluded_clients"]
-        if n.lower() not in clients and _key(n) in listed_clients
-    ] + [
-        f"{c} / {s}"
-        for c, s in row["excluded_sites"]
-        if _key(c, s) not in sites and _key(c, s) in listed_sites
-    ]
-    return f"it excludes {lost[0]}, which is not here yet" if lost else ""
-
-
-def _import_url_actions(snap, done, skip):
-    have = _named(URLAction)
-    for u in snap.get("url_actions", []):
-        if _key(u["name"]) in have:
-            continue
+def _import_url_actions(known, done, skip):
+    for names, u in _fresh(known, "url_action", skip):
         action, why = build.save(URLActionSerializer(data=u))
         if action is None:
             skip(u["name"], why)
             continue
-        have.add(_key(u["name"]))
+        known.add(action, "url_action", *names)
         done["url_actions"] += 1
 
 
-def _fill_slots(snap, slots: tuple, rows: dict, filled) -> None:
+def _slot(name: str, slot: str) -> str:
+    return f"{name}: {slot.replace('_', ' ')}"
+
+
+def _set_to(found) -> str:
+    on = found.active if isinstance(found, Policy) else found.is_active
+    return SLOT_FILLED.format(found.name, "at once" if on else "once you switch it on")
+
+
+def _fill_defaults(names: dict, rows: dict, filled) -> None:
+    """The same for the empty default slots of the global settings."""
+    core = CoreSettings.objects.first()
+    found = {
+        slot: rows[name.lower()]
+        for slot, name in names.items()
+        if name.lower() in rows and core and getattr(core, f"{slot}_id") is None
+    }
+    for slot, obj in found.items():
+        setattr(core, slot, obj)
+        filled(_skip(f"default {slot.replace('_', ' ')}", _set_to(obj)))
+    if found:
+        core.save()
+
+
+def _fill_slots(known, slots: tuple, rows: dict, filled) -> None:
     """Gives clients and sites here the policy or template they had over
     there, where that slot is still empty, and lists each through filled.
     rows holds only what this run created: a name here may be another
     object, and a slot emptied here on purpose stays empty on later runs."""
-    clients, sites = _by_name(Client), _sites_here()
-    for c in snap.get("clients", []):
-        pairs = [(c["name"], clients.get(c["name"].lower()), c)] + [
-            (f"{c['name']} / {s['name']}", sites.get(_key(c["name"], s["name"])), s)
-            for s in c["sites"]
-        ]
-        for name, obj, row in pairs:
-            if obj is None:
-                continue
-            changed = False
-            for slot in slots:
-                found = rows.get((row.get(slot) or "").lower())
-                if found and getattr(obj, f"{slot}_id") is None:
-                    setattr(obj, slot, found)
-                    changed = True
-                    shown = f"{name}: {slot.replace('_', ' ')}"
-                    filled(_skip(shown, SLOT_FILLED.format(found.name)))
-            if changed:
-                obj.save()
-
-
-def _import_templates(source, snap, done, skip, filled):
-    templates, refs = _by_name(AlertTemplate), build.Refs(snap.get("scripts", []))
-    hooks = _by_name(URLAction)
-    clients, sites = _by_name(Client), _sites_here()
-    made = set()
-    for t in snap.get("alert_templates", []):
-        if t["name"].lower() in templates:
+    for name, _, obj, row in _client_rows(known):
+        if obj is None:
             continue
+        changed = False
+        for slot in slots:
+            found = rows.get((row.get(slot) or "").lower())
+            if found and getattr(obj, f"{slot}_id") is None:
+                setattr(obj, slot, found)
+                changed = True
+                filled(_skip(_slot(name, slot), _set_to(found)))
+        if changed:
+            obj.save()
+
+
+def _import_templates(source, known, done, skip, filled, activate):
+    made = {}
+    for names, t in _fresh(known, "alert_template", skip):
         data = {**t["fields"], "name": t["name"]}
-        why = ""
+        # its page asks for a second factor before such a template is saved
+        kinds = data.get("action_type"), data.get("resolved_action_type")
+        if not activate or "server" in kinds:
+            data["is_active"] = False
         for prefix in ("", "resolved_"):
-            script, hook = t[f"{prefix}action"], t[f"{prefix}action_rest"]
-            rest = t["fields"].get(f"{prefix}action_type") == "rest"
-            data[f"{prefix}action"] = refs.script(script)
-            data[f"{prefix}action_rest"] = (
-                hooks[hook.lower()].pk if hook.lower() in hooks else None
+            data[f"{prefix}action"] = known.script(t[f"{prefix}action"])
+            data[f"{prefix}action_rest"] = known.pk(
+                "url_action", t[f"{prefix}action_rest"]
             )
-            if rest and hook and data[f"{prefix}action_rest"] is None:
-                why = f"URL action {hook} is not here"
-            elif not rest and script and data[f"{prefix}action"] is None:
-                why = f"script {script['name']} is not here"
-        why = why or _unplaced(t, clients, sites, snap)
-        if why:
-            skip(t["name"], why)
-            continue
-        data["excluded_clients"] = _client_pks(t["excluded_clients"], clients)
-        data["excluded_sites"] = _site_pks(t["excluded_sites"], sites)
+        data["excluded_clients"] = _client_pks(t["excluded_clients"], known)
+        data["excluded_sites"] = _site_pks(t["excluded_sites"], known)
         template, why = build.save(AlertTemplateSerializer(data=data))
         if template is None:
             skip(t["name"], why)
             continue
-        templates[t["name"].lower()] = template
-        made.add(t["name"].lower())
+        known.add(template, "alert_template", *names)
+        made[t["name"].lower()] = template
+        if "alert_templates" in (source.created or {}):
+            _remember(source, "alert_templates", template.pk)
         done["alert_templates"] += 1
         for lost in _lost_actions(t):
             skip(lost["name"], lost["reason"])
-    for t in snap.get("alert_templates", []):
-        if _exclusion_lost(t, snap) and templates.pop(t["name"].lower(), None):
+    for names, t in known.listed("alert_template"):
+        if _exclusion_lost(t, known) and known.pk("alert_template", *names):
+            made.pop(t["name"].lower(), None)
             skip(_assignment(t), EXCLUSION_LOST)
-    for lost in _slots_lost(snap, ("alert_template",)):
+    for lost in _slots_lost(known, ("alert_template",)):
         skip(lost["name"], lost["reason"])
-    new = {k: v for k, v in templates.items() if k in made}
-    _fill_slots(snap, ("alert_template",), new, filled)
-    default = next((t for t in snap.get("alert_templates", []) if t["default"]), None)
-    core = CoreSettings.objects.first()
-    if default and core and core.alert_template_id is None:
-        if found := new.get(default["name"].lower()):
-            core.alert_template = found
-            core.save()
-            filled(_skip("default alert template", SLOT_FILLED.format(found.name)))
+    _fill_slots(known, ("alert_template",), made, filled)
+    _fill_defaults(_default_template(known.snap), made, filled)
 
 
-def _import_policies(source, snap, done, skip, filled):
-    policies, templates = _by_name(Policy), _by_name(AlertTemplate)
-    refs = build.Refs(snap.get("scripts", []))
-    clients, sites = _by_name(Client), _sites_here()
-    own = _own_by_name(source, Policy, "policies")
-    blocked, new = _blocked(snap), set()
-    for p in snap.get("policies", []):
+def _import_policies(source, known, done, skip, filled, activate):
+    own = Policy.objects.in_bulk(_own(source, "policies"))
+    blocked, made = _blocked(known), {}
+    for names, p in known.each(known.listed("policy")):
         prefix = f"{p['name']}: "
-        if p["name"].lower() in policies:
+        if pk := known.pk("policy", *names):
             # never one this source did not create
-            if policy := own.get(p["name"].lower()):
-                completed = _complete(source, policy, p, templates, blocked, refs, skip)
+            policy = own.get(pk)
+            if policy and policy.active and not activate:
+                if _incomplete(source, policy, p):
+                    skip(p["name"], ACTIVE_HERE)
+            elif policy:
+                completed = _complete(source, policy, p, known, blocked, skip)
                 done["completed"]["policies"] += int(completed)
             continue
-        if why := _unplaced(p, clients, sites, snap):
+        if why := _left_out(known, "policy", names, p):
             skip(p["name"], why)
             continue
         template = None
@@ -936,29 +1133,29 @@ def _import_policies(source, snap, done, skip, filled):
         elif p["alert_template"].lower() in blocked:
             skip(_policy_template(p), EXCLUSION_LOST)
         elif p["alert_template"]:
-            template = templates.get(p["alert_template"].lower())
+            template = known.pk("alert_template", p["alert_template"])
             if template is None:
                 skip(_policy_template(p), "it is not here")
         data = {
             "name": p["name"],
             "desc": p["desc"],
-            "active": p["active"],
+            "active": p["active"] and activate,
             "enforced": p["enforced"],
-            "alert_template": template.pk if template else None,
-            "excluded_clients": _client_pks(p["excluded_clients"], clients),
-            "excluded_sites": _site_pks(p["excluded_sites"], sites),
+            "alert_template": template,
+            "excluded_clients": _client_pks(p["excluded_clients"], known),
+            "excluded_sites": _site_pks(p["excluded_sites"], known),
         }
         policy, why = build.save(PolicySerializer(data=data))
         if policy is None:
             skip(p["name"], why)
             continue
-        policies[p["name"].lower()] = policy
-        new.add(p["name"].lower())
+        known.add(policy, "policy", *names)
+        made[p["name"].lower()] = policy
         _remember(source, "policies", policy.pk)
         done["policies"] += 1
         owner, taken = {"policy": policy.pk}, []
-        made = build.checks(owner, p["checks"], refs, skip, prefix, taken=taken)
-        build.tasks(owner, p["tasks"], refs, made, skip, prefix, taken=taken)
+        checks = build.checks(owner, p["checks"], known, skip, prefix, taken=taken)
+        build.tasks(owner, p["tasks"], known, checks, skip, prefix, taken=taken)
         # what a later run must not add again, see _still_missing
         mine = [_child(row) for row in taken] + ([TEMPLATE] if template else [])
         _remember(source, f"policy {policy.pk}", *mine)
@@ -966,13 +1163,14 @@ def _import_policies(source, snap, done, skip, filled):
             build.patch_policy(
                 p["patch_policy"], skip, f"{prefix}patch policy", policy=policy
             )
-    for p in snap.get("policies", []):
-        if _exclusion_lost(p, snap) and policies.pop(p["name"].lower(), None):
+    for names, p in known.listed("policy"):
+        if _exclusion_lost(p, known) and known.pk("policy", *names):
+            made.pop(p["name"].lower(), None)
             skip(_assignment(p), EXCLUSION_LOST)
-    for lost in _slots_lost(snap, POLICY_SLOTS):
+    for lost in _slots_lost(known, POLICY_SLOTS):
         skip(lost["name"], lost["reason"])
-    rows = {k: v for k, v in policies.items() if k in new}
-    _fill_slots(snap, POLICY_SLOTS, rows, filled)
+    _fill_slots(known, POLICY_SLOTS, made, filled)
+    _fill_defaults(_default_policies(known.snap), made, filled)
 
 
 def _still_missing(source, policy, p) -> tuple[list, list, dict]:
@@ -992,27 +1190,33 @@ def _still_missing(source, policy, p) -> tuple[list, list, dict]:
 
     checks = [c for c in checks if never_created(c)]
     # listed when the policy was created; never one to add later
-    tasks = [t for t in tasks if not build.ran_once(t) and never_created(t)]
+    tasks = [t for t in tasks if not build.over(t) and never_created(t)]
     return checks, tasks, present
 
 
-def _complete(source, policy, p, templates, blocked, refs, skip) -> bool:
+def _incomplete(source, policy, p) -> bool:
+    checks, tasks, _ = _still_missing(source, policy, p)
+    return bool(
+        checks or tasks or (p["alert_template"] and _template_open(source, policy))
+    )
+
+
+def _complete(source, policy, p, known, blocked, skip) -> bool:
     """Adds what a policy this source created was created without: its
     checks, its tasks and its alert template. Returns whether it added any."""
     prefix = f"{p['name']}: "
     checks, tasks, present = _still_missing(source, policy, p)
     owner, taken = {"policy": policy.pk}, []
-    new = build.checks(owner, checks, refs, skip, prefix, taken=taken)
-    build.tasks(owner, tasks, refs, {**present, **new}, skip, prefix, taken=taken)
+    new = build.checks(owner, checks, known, skip, prefix, taken=taken)
+    build.tasks(owner, tasks, known, {**present, **new}, skip, prefix, taken=taken)
     added = [_child(row) for row in taken]
-    template = templates.get(p["alert_template"].lower())
     if _template_open(source, policy):
         if "alert_template" in p["lost"]:
             skip(f"{p['name']}: alert template", TEMPLATE_LOST)
         elif p["alert_template"].lower() in blocked:
             skip(_policy_template(p), EXCLUSION_LOST)
-        elif template:
-            policy.alert_template = template
+        elif template := known.pk("alert_template", p["alert_template"]):
+            policy.alert_template_id = template
             policy.save()
             added.append(TEMPLATE)
     if added:
@@ -1020,56 +1224,39 @@ def _complete(source, policy, p, templates, blocked, refs, skip) -> bool:
     return bool(added)
 
 
-def _import_roles(source, snap, done, skip):
+def _import_roles(source, known, done, skip):
     from accounts.serializers import RoleSerializer
 
-    have, clients, sites = _named(Role), _by_name(Client), _sites_here()
-    for r in snap.get("roles", []):
-        if _key(r["name"]) in have:
-            continue
-        why = (
-            "a superuser role, give these rights here by hand" if r["superuser"] else ""
-        )
-        if not why and r.get("lost"):
-            why = LIMIT_LOST
-        # a restriction that does not resolve would let the role see more
-        lost = [n for n in r["clients"] if n.lower() not in clients] + [
-            f"{c} / {s}" for c, s in r["sites"] if _key(c, s) not in sites
-        ]
-        if not why and lost:
-            why = f"{lost[0]} is not here"
-        if why:
-            skip(r["name"], why)
-            continue
+    for names, r in _fresh(known, "role", skip):
         data = {
             "name": r["name"],
             **r["perms"],
-            "can_view_clients": _client_pks(r["clients"], clients),
-            "can_view_sites": _site_pks(r["sites"], sites),
+            "can_view_clients": _client_pks(r["clients"], known),
+            "can_view_sites": _site_pks(r["sites"], known),
         }
         role, why = build.save(RoleSerializer(data=data))
         if role is None:
             skip(r["name"], why)
             continue
-        have.add(_key(r["name"]))
+        known.add(role, "role", *names)
         _remember(source, "roles", role.pk)
         done["roles"] += 1
+        for split in _split_perms(r):
+            skip(split["name"], split["reason"])
 
 
-def _import_users(source, snap, done, skip):
-    have, roles = _named(User, "username"), _own_by_name(source, Role, "roles")
-    roles_here = _named(Role)
-    for u in snap.get("users", []):
-        if _key(u["username"]) in have:
-            continue
-        role = roles.get(u["role"].lower()) if u["role"] else None
+def _import_users(source, known, done, skip):
+    own = _own(source, "roles")
+    for names, u in _fresh(known, "user", skip):
+        lost = _role_lost(u, known, own) if u["role"] else ""
         # passwords and second factors never come along, see USERS_NOTE
         user = User(
             username=u["username"],
             email=u["email"],
             first_name=u["first_name"],
             last_name=u["last_name"],
-            role=role,
+            role_id=known.pk("role", u["role"]) if u["role"] and not lost else None,
+            block_dashboard_login=u["block_dashboard_login"],
             is_active=False,
         )
         user.set_unusable_password()
@@ -1080,43 +1267,48 @@ def _import_users(source, snap, done, skip):
             continue
         with transaction.atomic():
             user.save()
-        if u["role"] and role is None:
-            why = FOREIGN_ROLE if _key(u["role"]) in roles_here else NO_ROLE
-            skip(f"{u['username']}: role {u['role']}", why)
-        have.add(_key(u["username"]))
+        if lost:
+            skip(f"{u['username']}: role {u['role']}", lost)
+        known.add(user, "user", *names)
         done["users"] += 1
 
 
-def _import_reports(snap, done, skip):
-    html = _by_name(ReportHTMLTemplate)
-    for rows, model, serializer, kind in REPORTS:
-        have = _named(model)
-        for row in snap.get(rows, []):
-            shown = f"{kind}: {row['name']}"
-            if _key(row["name"]) in have:
-                continue
+def _import_reports(known, done, skip):
+    for kind, serializer in (
+        ("report_html", ReportHTMLTemplateSerializer),
+        ("report_query", ReportDataQuerySerializer),
+        ("report_template", ReportTemplateSerializer),
+    ):
+        for names, row in _fresh(known, kind, skip):
             data = dict(row)
-            if model is ReportTemplate:
-                linked = html.get(row["template_html"].lower())
-                if row["template_html"] and linked is None:
-                    skip(shown, f"HTML template {row['template_html']} is not here")
-                    continue
-                data["template_html"] = linked.pk if linked else None
+            if kind == "report_template":
+                data["template_html"] = known.pk("report_html", row["template_html"])
             obj, why = build.save(serializer(data=data))
             if obj is None:
-                skip(shown, why)
+                skip(_name(kind, names), why)
                 continue
-            if model is ReportHTMLTemplate:
-                html[obj.name.lower()] = obj
-            have.add(_key(row["name"]))
+            known.add(obj, kind, *names)
             done["reports"] += 1
 
 
-def run(source, parts, username: str = "importer") -> dict:
+def _size(known, part: str) -> int:
+    # the sites come with their client
+    if part in ("clients", "devices"):
+        return len(known.snap.get(part, []))
+    return sum(len(known.listed(k)) for k, (its, *_) in KINDS.items() if its == part)
+
+
+def run(
+    source, parts, username: str = "importer", activate: bool = False, watch=None
+) -> dict:
     """Imports the chosen parts of the snapshot, each part in a transaction
     of its own, and links the devices to agents that are already enrolled.
+    activate switches policies, alert templates and the devices' own checks and
+    tasks on as they are over there; without it they wait for a review.
     Left out objects come back under "skipped" by part, the client, site
-    and default slots it filled under "filled", in the same shape."""
+    and default slots it filled under "filled", in the same shape.
+    watch is told how far it is and gets the report so far with each part, see
+    runs.Watch."""
     snap = source.snapshot or {}
     done = dict.fromkeys((*PARTS, "sites", "linked"), 0)
     # own policies a re-run added checks, tasks or the template to
@@ -1124,50 +1316,90 @@ def run(source, parts, username: str = "importer") -> dict:
     skipped, filled = defaultdict(list), defaultdict(list)
     steps = (
         # fields first: client, site and device values need them
-        ("custom_fields", lambda skip: _import_fields(snap, done)),
-        ("clients", lambda skip: _import_clients(snap, done, skip)),
-        ("scripts", lambda skip: _import_scripts(snap, done, skip)),
-        ("snippets", lambda skip: _import_snippets(snap, done)),
-        ("keystore", lambda skip: _import_keystore(snap, done, skip)),
-        ("url_actions", lambda skip: _import_url_actions(snap, done, skip)),
+        ("custom_fields", lambda known, skip: _import_fields(known, done, skip)),
+        ("clients", lambda known, skip: _import_clients(known, done, skip)),
+        ("scripts", lambda known, skip: _import_scripts(known, done, skip)),
+        ("snippets", lambda known, skip: _import_snippets(known, done, skip)),
+        ("keystore", lambda known, skip: _import_keystore(known, done, skip)),
+        ("url_actions", lambda known, skip: _import_url_actions(known, done, skip)),
         (
             "alert_templates",
-            lambda skip: _import_templates(
-                source, snap, done, skip, filled["alert_templates"].append
+            lambda known, skip: _import_templates(
+                source, known, done, skip, filled["alert_templates"].append, activate
             ),
         ),
         (
             "policies",
-            lambda skip: _import_policies(
-                source, snap, done, skip, filled["policies"].append
+            lambda known, skip: _import_policies(
+                source, known, done, skip, filled["policies"].append, activate
             ),
         ),
-        ("roles", lambda skip: _import_roles(source, snap, done, skip)),
-        ("users", lambda skip: _import_users(source, snap, done, skip)),
-        ("reports", lambda skip: _import_reports(snap, done, skip)),
-        ("devices", lambda skip: _import_devices(source, snap, done, skip)),
+        ("roles", lambda known, skip: _import_roles(source, known, done, skip)),
+        ("users", lambda known, skip: _import_users(source, known, done, skip)),
+        ("reports", lambda known, skip: _import_reports(known, done, skip)),
+        (
+            "devices",
+            lambda known, skip: _import_devices(source, known, done, skip, activate),
+        ),
     )
+    if source.last_import is None and "alert_templates" not in (source.created or {}):
+        # a source without this entry imported templates before they were
+        # recorded; its devices keep matching them by name, see link.py
+        _remember(source, "alert_templates")
+    if "custom_fields" not in parts:
+        # their own part lists them otherwise
+        for part, models in (("clients", ("client", "site")), ("devices", ("agent",))):
+            if part in parts and (rows := _fields_left_out(Known(source), *models)):
+                skipped[part] += rows
     committed, running = [], None
+
+    def report(finished) -> dict:
+        ret = dict(done)
+        for key, by in (("skipped", skipped), ("filled", filled)):
+            rows = {k: v for k, v in by.items() if v and k in finished}
+            ret |= {key: rows, f"{key}_total": {k: len(v) for k, v in rows.items()}}
+        return ret
+
     try:
         for part, step in steps:
             if part not in parts:
                 continue
             running = part
+            if watch:
+                watch.at(part, 0, 0)
+            for name in snap.get("repeated", {}).get(part, ()):
+                skipped[part].append(_skip(name, REPEATED))
             with transaction.atomic():
+                known = Known(source)
+                if watch:
+                    known.tell = partial(watch.at, part, total=_size(known, part))
+                    known.tell(0)
                 step(
-                    lambda name, why, part=part: skipped[part].append(_skip(name, why))
+                    known,
+                    lambda name, why, part=part: skipped[part].append(_skip(name, why)),
                 )
+                known.record(part)
+                if watch:
+                    watch.finish(part, report([*committed, part]))
             committed.append(part)
+        running = None
+        if watch:
+            watch.check()
         source.last_import = djangotime.now()
         type(source).objects.filter(pk=source.pk).update(last_import=source.last_import)
         if "devices" in parts:
             # after the devices part committed: its own step in the audit
             running = "linking"
+            if watch:
+                watch.at(running, 0, 0)
             done["linked"] = link.link_source(source)
         running = None
     finally:
         # also after a failure: the parts before it are committed
         chosen = [p for p in PARTS if p in committed]
+        if "alert_templates" in chosen or "policies" in chosen:
+            # what the saves queued may have run before the part was committed
+            cache_agents_alert_template.delay()
         message = f"{username} imported from {source.name}: {', '.join(chosen)}"
         added = {p: done[p] for p in chosen}
         if "clients" in committed:
@@ -1180,6 +1412,7 @@ def run(source, parts, username: str = "importer") -> dict:
             after_value={
                 "source": source.name,
                 "parts": chosen,
+                "switched_on": activate,
                 "added": added,
                 "left_out": {p: len(skipped.get(p, ())) for p in chosen},
                 "completed": done["completed"],
@@ -1187,8 +1420,4 @@ def run(source, parts, username: str = "importer") -> dict:
                 **({"failed": running} if running else {}),
             },
         )
-    done["skipped"] = {k: v[:SHOWN] for k, v in skipped.items()}
-    done["skipped_total"] = {k: len(v) for k, v in skipped.items()}
-    done["filled"] = {k: v[:SHOWN] for k, v in filled.items() if v}
-    done["filled_total"] = {k: len(v) for k, v in filled.items() if v}
-    return done
+    return report(committed)

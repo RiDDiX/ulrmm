@@ -97,15 +97,10 @@ class TestViews(ULRMMTestCase):
         self.assertIn("plain ASCII", str(r.data["secrets"]))
         self.assertFalse(ImportSource.objects.exists())
 
-    def test_import_lock_outlives_the_request_only_briefly(self):
+    def test_request_lock_outlives_the_request_only_briefly(self):
         src = _source()
-        with (
-            patch("importers.views.redis_lock", wraps=redis_lock) as lock,
-            patch("importers.views.engine.run", return_value={}),
-        ):
-            r = self.client.post(
-                f"{BASE}/{src.pk}/import/", {"parts": ["clients"]}, format="json"
-            )
+        with patch("importers.views.redis_lock", wraps=redis_lock) as lock:
+            r = self.client.post(f"{BASE}/{src.pk}/link/")
         self.assertEqual(r.status_code, 200, r.data)
         self.assertEqual(lock.call_args.kwargs["ttl"], 330)
 

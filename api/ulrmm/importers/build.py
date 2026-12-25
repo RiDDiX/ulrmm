@@ -14,21 +14,23 @@ from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import ValidationError
 
 from checks.serializers import CheckSerializer
-from core.models import CustomField
-from scripts.models import Script
+from scripts.models import ENV_DENIED, ENV_NAME
 from ulrmm.constants import AgentPlat, CheckType, TaskType
 from winupdate.models import WinUpdatePolicy
 from winupdate.serializers import WinUpdatePolicySerializer
+
+from .known import Names
 
 WINDOWS_ONLY = (CheckType.WINSVC, CheckType.EVENT_LOG)
 SERVICE_PLATS = (AgentPlat.LINUX, AgentPlat.FREEBSD)
 # a value over the import's caps: the row is left out, never cut
 TOO_LONG = "a value is longer than the import takes, take it over by hand"
-POLICY_LOST = "its policy over there has a name that repeats there, set one here"
-
-
-def key(*names) -> tuple:
-    return tuple((n or "").lower() for n in names)
+POLICY_LOST = "its policy over there is not in the source's list, set one here"
+# taken over, but off: every device that moves here enrolls as a new one
+ONBOARDING = (
+    "an onboarding task would run again on every device that moves here; it "
+    "arrives disabled, enable it once they are here"
+)
 
 
 def reason(errors) -> str:
@@ -56,33 +58,14 @@ def save(serializer, **extra):
         return None, "it does not fit into this installation"
 
 
-def repeated(scripts) -> set:
-    """Name and shell of the snapshot scripts that repeat over there."""
-    count = Counter(key(s["name"], s["shell"]) for s in scripts)
-    return {k for k, n in count.items() if n > 1}
+def denied_env(env_vars) -> list[str]:
+    """The names of env_vars no script gets from here, see check_env_vars."""
+    names = [e.partition("=")[0] for e in env_vars or []]
+    return [n for n in names if not ENV_NAME.fullmatch(n) or ENV_DENIED.fullmatch(n)]
 
 
-class Refs:
-    """Scripts and agent custom fields here, by name; loaded once per run,
-    after the scripts part has written. A name that repeats over there
-    resolves to none of them."""
-
-    def __init__(self, scripts=()):
-        left_out = repeated(scripts)
-        self.scripts = {
-            key(n, s): pk
-            for pk, n, s in Script.objects.values_list("pk", "name", "shell")
-            if key(n, s) not in left_out
-        }
-        self.fields = {
-            n.lower(): pk
-            for pk, n in CustomField.objects.filter(model="agent").values_list(
-                "pk", "name"
-            )
-        }
-
-    def script(self, ref):
-        return self.scripts.get(key(ref["name"], ref["shell"])) if ref else None
+def env_text(names: list[str]) -> str:
+    return f"{', '.join(names)} cannot be set as an environment variable here"
 
 
 def missing(row, kind: str, available) -> str:
@@ -93,25 +76,35 @@ def missing(row, kind: str, available) -> str:
             row["script"]
         ):
             return _no_script(row["script"])
-        return ""
+        denied = denied_env(row["fields"].get("env_vars"))
+        return env_text(denied) if denied else ""
     if row.get("too_long"):
         return TOO_LONG
     for action in row["actions"]:
-        if action["type"] == "script" and not available(action["script"]):
-            return _no_script(action["script"])
+        if action["type"] != "script":
+            continue
+        if not available(action["script"]):
+            return _no_script(action["script"], action["name"])
+        if denied := denied_env(action["env_vars"]):
+            return env_text(denied)
     if not row["actions"]:
         return "it has no actions"
-    if ran_once(row):
-        return "it runs once at a time that has passed"
+    if over(row):
+        return "it runs once at a time that has passed, or it has expired"
     return ""
 
 
-def ran_once(task) -> bool:
-    """A run-once task whose time has passed."""
+def over(task) -> bool:
+    """A run-once task whose time has passed, or an expired one."""
     fields = task["fields"]
-    return fields.get("task_type") == TaskType.RUN_ONCE and _past(
-        fields.get("run_time_date")
+    return _past(fields.get("expire_date")) or (
+        fields.get("task_type") == TaskType.RUN_ONCE
+        and _past(fields.get("run_time_date"))
     )
+
+
+def is_onboarding(task) -> bool:
+    return task["fields"].get("task_type") == TaskType.ONBOARDING
 
 
 def _past(value) -> bool:
@@ -127,9 +120,10 @@ def _past(value) -> bool:
     return when < timezone.now() - dt.timedelta(days=1)
 
 
-def _no_script(ref) -> str:
+def _no_script(ref, name: str = "") -> str:
     if not ref:
-        return "its script is not in the source's list"
+        # name: what the task calls it, all that is known of a library script
+        return f"its script {name} is not in the source's list".replace("  ", " ")
     return f"script {ref['name']} is not here"
 
 
@@ -177,7 +171,7 @@ def check_fields(row) -> dict:
 
 
 def checks(
-    owner: dict, rows, refs: Refs, skip, prefix: str = "", plat: str = "", taken=None
+    owner: dict, rows, refs: Names, skip, prefix: str = "", plat: str = "", taken=None
 ):
     """Creates the checks of a policy or agent; returns {ref: check}. The rows
     it created are appended to taken, when given."""
@@ -206,7 +200,7 @@ def checks(
 
 
 def tasks(
-    owner: dict, rows, refs: Refs, made_checks: dict, skip, prefix: str = "", taken=None
+    owner: dict, rows, refs: Names, made_checks: dict, skip, prefix="", taken=None
 ):
     """Creates the tasks of a policy or agent; returns the new tasks. The rows
     it created are appended to taken, when given."""
@@ -219,7 +213,7 @@ def tasks(
         check = made_checks.get(row["assigned_check"])
         if not why and row["assigned_check"] and check is None:
             why = "its check was not imported"
-        field = refs.fields.get(row["custom_field"].lower())
+        field = refs.pk("custom_field", "agent", row["custom_field"])
         if not why and row["custom_field"] and field is None:
             why = f"custom field {row['custom_field']} is not here"
         if why:
@@ -240,10 +234,14 @@ def tasks(
             "assigned_check": check.pk if check else None,
             "custom_field": field,
         }
+        if is_onboarding(row):
+            data["enabled"] = False
         task, why = save(TaskSerializer(data=data))
         if task is None:
             skip(name, why)
             continue
+        if is_onboarding(row):
+            skip(name, ONBOARDING)
         if taken is not None:
             taken.append(row)
         done.append(task)
@@ -279,4 +277,4 @@ def is_default(row: WinUpdatePolicy) -> bool:
             "run_time_frequency",
             "reboot_after_install",
         )
-    )
+    ) and bool(row.reprocess_failed_inherit)
