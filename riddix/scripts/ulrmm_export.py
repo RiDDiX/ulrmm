@@ -39,7 +39,8 @@ try:
 except ImportError:
     AESGCM = None
 
-FORMAT = 1
+# 2: the script list includes the hidden scripts
+FORMAT = 2
 MAGIC = b"ULRMMEXP"
 INFO = b"ulrmm export file"
 TIMEOUT = 30
@@ -127,7 +128,9 @@ def collect(get, say=lambda msg: None) -> dict:
     say(f"{len(devices)} devices")
 
     scripts = 0
-    listed = read("/scripts/", {"showCommunityScripts": "false"})
+    listed = read(
+        "/scripts/", {"showCommunityScripts": "false", "showHiddenScripts": "true"}
+    )
     for s in _rows(listed):
         if s.get("script_type") == "userdefined":
             try:
@@ -346,7 +349,11 @@ def main(argv=None) -> int:
         "old server's secrets (key store values, script bodies, web hook\n"
         "headers, user e-mail addresses), encrypted with that key. Keep file\n"
         "and key apart. Keep the file until every part you want is imported,\n"
-        "then delete it.\n"
+        "then delete it.\n\n"
+        "Not in the file, note it down before you shut the old server down:\n"
+        "global settings (mail, SMS, remote control), schedules, scheduled\n"
+        "reports, report images, single sign-on providers, API keys, passwords\n"
+        "and second factors, deployments, alerts, history.\n\n"
         "In ulrmm: Global Settings -> Import, upload the file and enter the key."
     )
     return 0

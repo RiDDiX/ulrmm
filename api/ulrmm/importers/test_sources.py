@@ -63,8 +63,8 @@ class TestUpstream(SimpleTestCase):
         self.assertEqual(
             dc["notes"],
             [
-                "Primary DC, do not reboot during business hours.",
-                "Backup job runs 02:00.",
+                "2026-11-02 admin: " "Primary DC, do not reboot during business hours.",
+                "2026-11-02 admin: Backup job runs 02:00.",
             ],
         )
         self.assertIn(["DNS", "DHCP"], dc["custom_fields"].values())

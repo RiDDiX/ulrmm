@@ -18,10 +18,11 @@ agent: 200 "<hostname> will now be uninstalled.", sent without waiting for
 the device, and the row is gone at once."""
 
 import re
-from collections import Counter, defaultdict
+from collections import defaultdict
 
 from .base import (
     AGENT_SETTINGS,
+    DEFAULTS,
     TASK_FIELDS,
     NoAnswer,
     NotFound,
@@ -51,12 +52,35 @@ def _ids(value) -> list:
     return value if isinstance(value, list) else []
 
 
-def _named_once(names: dict, key) -> dict:
-    """{id: name} with None for the ids whose name repeats over there (key
-    normalizes like validate does): a reference to one of them cannot be
-    told apart here and is reported as lost."""
-    seen = Counter(key(v) for v in names.values() if v)
-    return {i: v if v and seen[key(v)] == 1 else None for i, v in names.items()}
+def _distinct(rows: list, limit: int, *more: str) -> list:
+    """Appends its id over there to each name that repeats there in any case
+    (with the fields of more, where given). The snapshot refers to objects by
+    name, and the first import finds them here by name, so two of one name
+    would become one. Every copy gets its id: which of them is the one here is
+    not known."""
+    keys = [
+        (_name(r.get("name"), limit).lower(), *(_str(r.get(m), 30) for m in more))
+        for r in rows
+    ]
+    ids = defaultdict(set)
+    for key, r in zip(keys, rows):
+        ids[key].add(r.get("id"))
+    for key, r in zip(keys, rows):
+        if key[0] and len(ids[key]) > 1:
+            end = f" (id {r.get('id')})"
+            r["name"] = _name(r["name"], limit - len(end)) + end
+    return rows
+
+
+def _note(row) -> str | None:
+    # the author and the day are part of the text: a note here takes neither
+    text = row.get("note")
+    who = " ".join(
+        s
+        for s in (_str(row.get("entry_time"), 10), _str(row.get("username"), 150))
+        if s
+    )
+    return f"{who}: {text}" if who and isinstance(text, str) else text
 
 
 def _lost(row, refs, slots) -> list[str]:
@@ -101,7 +125,12 @@ class Upstream(Source):
             return []
         if not isinstance(data, list):
             raise SourceError(f"{path} gave an unexpected answer")
-        return [d for d in data if isinstance(d, dict)]
+        # clients, sites, scripts, snippets and users come without a time
+        return [
+            {**d, "ref": d.get("id"), "stamp": d.get("created_time")}
+            for d in data
+            if isinstance(d, dict)
+        ]
 
     def fetch(self) -> dict:
         if not self.secrets.get("api_key"):
@@ -109,12 +138,11 @@ class Upstream(Source):
         fields = self._get("/core/customfields/")
         names = {f.get("id"): f.get("name") for f in fields}
 
-        clients, found = [], self._get("/clients/")
+        clients, found = [], _distinct(self._get("/clients/"), 255)
         for c in found:
             sites = []
-            for s in c.get("sites") or []:
-                if not isinstance(s, dict):
-                    continue
+            rows = [s for s in c.get("sites") or [] if isinstance(s, dict)]
+            for s in _distinct(rows, 255):
                 sites.append(
                     {
                         "ref": str(s.get("id")),
@@ -133,7 +161,7 @@ class Upstream(Source):
 
         notes = defaultdict(list)
         for n in self._get("/agents/notes/"):
-            notes[n.get("agent_id")].append(n.get("note"))
+            notes[n.get("agent_id")].append(_note(n))
 
         devices = [
             {
@@ -155,8 +183,10 @@ class Upstream(Source):
         ]
 
         scripts = []
-        listed = self._get("/scripts/", showCommunityScripts="false")
-        for s in list(listed):
+        listed = self._get(
+            "/scripts/", showCommunityScripts="false", showHiddenScripts="true"
+        )
+        for s in list(_distinct(listed, 255, "shell")):
             if s.get("script_type") != "userdefined":
                 continue
             try:
@@ -170,7 +200,8 @@ class Upstream(Source):
                 continue
             scripts.append(
                 {
-                    "name": full.get("name"),
+                    "ref": s["ref"],
+                    "name": s.get("name"),
                     "description": full.get("description"),
                     "shell": full.get("shell"),
                     "category": full.get("category"),
@@ -181,17 +212,16 @@ class Upstream(Source):
                     "platforms": full.get("supported_platforms"),
                     "run_as_user": full.get("run_as_user"),
                     "syntax": full.get("syntax"),
+                    "favorite": full.get("favorite"),
+                    "hidden": full.get("hidden"),
                 }
             )
 
         refs = {
-            "scripts": _named_once(
-                {
-                    s.get("id"): {"name": s.get("name"), "shell": s.get("shell")}
-                    for s in listed
-                },
-                lambda v: (_name(v["name"], 255).lower(), _str(v["shell"], 30).lower()),
-            ),
+            "scripts": {
+                s.get("id"): {"name": s.get("name"), "shell": s.get("shell")}
+                for s in listed
+            },
             "fields": names,
             "clients": {c.get("id"): c.get("name") for c in found},
             "sites": {
@@ -272,16 +302,10 @@ class Upstream(Source):
                 ret[kind].append(row)
             return ret
 
-        actions = self._get("/core/urlaction/")
-        hooks = _named_once(
-            {u.get("id"): u.get("name") for u in actions},
-            lambda v: _name(v, 255).lower(),
-        )
-        found = self._get("/alerts/templates/")
-        template_names = _named_once(
-            {t.get("id"): t.get("name") for t in found},
-            lambda v: _name(v, 100).lower(),
-        )
+        actions = _distinct(self._get("/core/urlaction/"), 255)
+        hooks = {u.get("id"): u.get("name") for u in actions}
+        found = _distinct(self._get("/alerts/templates/"), 100)
+        template_names = {t.get("id"): t.get("name") for t in found}
         templates, excluded = [], defaultdict(set)
         for t in found:
             for pk in _ids(t.get("excluded_agents")):
@@ -294,6 +318,8 @@ class Upstream(Source):
             }
             templates.append(
                 {
+                    "ref": t["ref"],
+                    "stamp": t["stamp"],
                     "name": t.get("name"),
                     "default": t.get("default_template") is True,
                     "fields": t,
@@ -308,21 +334,21 @@ class Upstream(Source):
             )
             templates[-1]["lost"] += _lost(t, refs, EXCLUDED)
 
-        policies, found = [], self._get("/automation/policies/")
-        policy_names = _named_once(
-            {p.get("id"): p.get("name") for p in found},
-            lambda v: _name(v, 255).lower(),
-        )
+        policies, found = [], _distinct(self._get("/automation/policies/"), 255)
+        policy_names = {p.get("id"): p.get("name") for p in found}
         for p in found:
             for pk in _ids(p.get("excluded_agents")):
                 excluded[("policy", pk)].add(p.get("name"))
             patch = [w for w in _ids(p.get("winupdatepolicy")) if isinstance(w, dict)]
             policies.append(
                 {
+                    "ref": p["ref"],
+                    "stamp": p["stamp"],
                     "name": p.get("name"),
                     "desc": p.get("desc"),
                     "active": p.get("active"),
                     "enforced": p.get("enforced"),
+                    "defaults": [k for k in DEFAULTS if p.get(k) is True],
                     # absent from the list when the policy has none
                     "alert_template": template_names.get(p.get("alert_template")),
                     "patch_policy": patch[0] if patch else None,
@@ -340,6 +366,8 @@ class Upstream(Source):
 
         roles = [
             {
+                "ref": r["ref"],
+                "stamp": r["stamp"],
                 "name": r.get("name"),
                 "fields": r,
                 "clients": [
@@ -355,7 +383,7 @@ class Upstream(Source):
                     ),
                 ),
             }
-            for r in self._get("/accounts/roles/")
+            for r in _distinct(self._get("/accounts/roles/"), 255)
         ]
         role_names = {r["fields"].get("id"): r["name"] for r in roles}
         users = [
@@ -363,11 +391,11 @@ class Upstream(Source):
             for u in self._get("/accounts/users/")
         ]
 
-        html = self._optional("/reporting/htmltemplates/")
+        html = _distinct(self._optional("/reporting/htmltemplates/"), 200)
         html_names = {h.get("id"): h.get("name") for h in html}
         reports = [
             {**t, "template_html": html_names.get(t.get("template_html"))}
-            for t in self._optional("/reporting/templates/")
+            for t in _distinct(self._optional("/reporting/templates/"), 200)
         ]
         return {
             "url_actions": actions,
@@ -376,7 +404,7 @@ class Upstream(Source):
             "roles": roles,
             "users": users,
             "report_html": html,
-            "report_queries": self._optional("/reporting/dataqueries/"),
+            "report_queries": _distinct(self._optional("/reporting/dataqueries/"), 50),
             "report_templates": reports,
         }, {
             "policies": policy_names,

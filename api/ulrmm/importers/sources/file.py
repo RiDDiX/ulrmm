@@ -29,12 +29,15 @@ from ..models import SourceKind
 from . import source_class
 from .base import URL_RE, NotFound, SourceError, validate
 
-FORMAT = 1
+# files of format 1 still read: their server is gone, nobody can make them again
+FORMAT = 2
 MAGIC = b"ULRMMEXP"
 INFO = b"ulrmm export file"
 MAX_FILE = 64 * 1024 * 1024
 MAX_PLAIN = 256 * 1024 * 1024
 HEADER = len(MAGIC) + 1
+SCRIPTS_1 = "/scripts/?showCommunityScripts=false"
+SCRIPTS = f"{SCRIPTS_1}&showHiddenScripts=true"
 NOT_OURS = "This is not a ulrmm export file."
 BAD_KEY = "The file key does not fit, or the file is damaged."
 
@@ -57,11 +60,6 @@ def _plain(data: bytes, key: str) -> bytes:
         raise SourceError(f"The file is larger than {MAX_FILE // 2**20} MB.")
     if len(data) < HEADER or data[: len(MAGIC)] != MAGIC:
         raise SourceError(NOT_OURS)
-    if data[len(MAGIC)] < FORMAT:
-        raise SourceError(
-            "This file was made by an older exporter. "
-            "Make it again with the current one."
-        )
     if data[len(MAGIC)] > FORMAT:
         raise SourceError(
             "This file was made by a newer exporter. Update this installation first."
@@ -92,6 +90,9 @@ def _replay(cls, answers: dict) -> dict:
         "https://export.file.invalid", True, {}, dict.fromkeys(cls.SECRETS, "-")
     )
     client.session = None
+    # format 1 asked for the script list without the hidden ones
+    if SCRIPTS_1 in answers:
+        answers.setdefault(SCRIPTS, answers.pop(SCRIPTS_1))
 
     def call(method, path, timeout=None, **kwargs):
         params = kwargs.get("params")

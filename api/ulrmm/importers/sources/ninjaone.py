@@ -113,6 +113,8 @@ class NinjaOne(Source):
                 if scope in SCOPES:
                     fields.append(
                         {
+                            # the name stays when the label is changed
+                            "ref": f"{SCOPES[scope]}:{d['name']}",
                             "model": SCOPES[scope],
                             "name": label,
                             "type": kinds[d["name"]],
