@@ -112,6 +112,8 @@ _KB_VERSION_RE = re.compile(r"\((?:Version|Versão)\s+([^)]+)\)")
 _SHELL_TOKENS = frozenset({"cmd", "powershell", "bash", "sh"})
 _TEMPLATE_KEYS = ("site_policy", "client_policy")
 _MIN_RUN_INTERVAL = 15
+# Windows reinstalls the mesh agent first; below the 300 s of uwsgi and nginx
+MESH_RECOVERY_TIMEOUT = 240
 # what get_agent_policies reads, for querysets that resolve many agents
 AGENT_POLICY_PATHS = (
     "policy",
@@ -1139,7 +1141,7 @@ class Agent(BaseAuditModel):
             if not wait:
                 asyncio.run(self.nats_cmd(data, timeout=20, wait=False))
                 return "ok", False
-            reply = asyncio.run(self.nats_cmd(data, timeout=60))
+            reply = asyncio.run(self.nats_cmd(data, timeout=MESH_RECOVERY_TIMEOUT))
             if reply == "ok":
                 return "ok", False
             return str(reply), True

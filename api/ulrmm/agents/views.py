@@ -104,7 +104,7 @@ from winupdate.tasks import bulk_check_for_updates_task, bulk_install_updates_ta
 
 from . import queued
 from .models import UNINSTALL_CODE_INFO, Agent, AgentCustomField, AgentHistory, Note
-from .models import _MAX_CHECK_INTERVAL, _MIN_RUN_INTERVAL
+from .models import _MAX_CHECK_INTERVAL, _MIN_RUN_INTERVAL, MESH_RECOVERY_TIMEOUT
 from .perf import parse_perf, perf_command
 from .permissions import AgentHistoryPerms, AgentMaintenancePerms, AgentNotesPerms
 from .permissions import AgentPerms, AgentRegistryPerms, AgentTerminalPerms
@@ -1250,7 +1250,7 @@ class AgentMeshCentral(APIView):
             request.user.username, agent, "recover mesh", debug_info=_ip(request)
         )
         data = {"func": "recover", "payload": {"mode": "mesh"}}
-        reply = _ask(agent, data, 90)
+        reply = _ask(agent, data, MESH_RECOVERY_TIMEOUT)
         if not isinstance(reply, str) or reply in UNREACHABLE:
             return notify_error(NO_CONTACT)
         # the agent answers with the reason when the repair failed

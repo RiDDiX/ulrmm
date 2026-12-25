@@ -387,3 +387,13 @@ class TestMeshRepair(ULRMMTestCase):
             ):
                 r = self.client.post(self.url)
                 self.assertEqual((r.status_code, r.data), (status, text))
+
+    def test_waits_for_a_reinstall(self):
+        recover = f"{base_url}/{self.agent.agent_id}/recover/"
+        for url in (self.url, recover):
+            with self.subTest(url), patch.object(
+                Agent, "nats_cmd", return_value="ok"
+            ) as cmd:
+                r = self.client.post(url, {"mode": "mesh"}, format="json")
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(cmd.call_args.kwargs["timeout"], 240)
