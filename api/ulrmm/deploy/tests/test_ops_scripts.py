@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 from datetime import timedelta
 from importlib.util import module_from_spec, spec_from_file_location
@@ -81,7 +82,8 @@ def test_rmm_site_asks_for_agent_certificates():
     ):
         assert f"    {line}\n" in head, line
     # only the 443 server of the API name
-    assert "ssl_" not in conf.split("listen 443 ssl reuseport;", 1)[0]
+    before = conf.split("listen 443 ssl reuseport;", 1)[0]
+    assert not re.search(r"^\s*ssl_", before, re.M)
 
     params = (
         "        uwsgi_param SSL_CLIENT_VERIFY $ssl_client_verify;\n"
@@ -104,10 +106,64 @@ def test_rmm_site_asks_for_agent_certificates():
         + "        uwsgi_param ULRMM_NATS_URI $request_uri;\n"
         + "        uwsgi_pass_request_body off;\n"
         '        uwsgi_param CONTENT_LENGTH "";\n'
+        '        # only 204: the mTLS mode "required" is in force after about 10 s\n'
+        "        uwsgi_cache natsauth;\n"
+        "        uwsgi_cache_key $host$request_uri;\n"
+        "        uwsgi_cache_valid 204 10s;\n"
+        "        uwsgi_cache_bypass $natsauth_uncached;\n"
+        "        uwsgi_no_cache $natsauth_uncached;\n"
     ), auth
     # the other locations stay without the variables
     for head in ("location /static/", "location ~ ^/ws/", "location /agentdist/"):
         assert "SSL_CLIENT" not in _block(conf, head), head
+
+
+def test_natsauth_is_cached_for_the_plain_path_without_certificate_only():
+    conf = _sites()["rmm_nginx_conf"]
+    source, default, pattern = re.search(
+        r'^map "(.*)" \$natsauth_uncached \{\n'
+        r'    default (\d);\n    "~(.*)" 0;\n\}\n',
+        conf,
+        re.M,
+    ).groups()
+    assert (source, default) == ("$request_method $ssl_client_verify $request_uri", "1")
+    assert re.search(pattern, "GET NONE /natsws")
+    for request in (
+        "GET SUCCESS /natsws",
+        "GET FAILED:unable to verify the first certificate /natsws",
+        f"GET NONE /natsws/{'aB3_-' * 8}",
+        "GET NONE /natsws/",
+        "GET NONE /natsws?x=1",
+        "GET NONE /x/../natsws",
+        "GET NONE /NATSWS",
+        "POST NONE /natsws",
+    ):
+        assert not re.search(pattern, request), request
+    # the zone is outside of the server blocks, /ws/ and /natsws are not logged
+    assert conf.index("\nuwsgi_cache_path ") < conf.index("\nserver {")
+    for head in ("location ~ ^/ws/", "location ~ ^/natsws"):
+        assert "        access_log off;\n" in _block(conf, head), head
+
+
+def test_wsgi_loads_the_urls_before_the_workers_fork():
+    # neither a database connection nor a thread may be shared by the workers
+    out = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os, ulrmm.wsgi\n"
+            "from django.db import connections\n"
+            "from django.urls import get_resolver\n"
+            "print('url_patterns' in vars(get_resolver()),"
+            " [c.connection for c in connections.all()],"
+            " len(os.listdir('/proc/self/task')))",
+        ],
+        cwd=settings.BASE_DIR,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert out.stdout.splitlines()[-1:] == ["True [None] 1"], out
 
 
 def test_natsws_bound_path_reaches_nats_server_as_natsws():

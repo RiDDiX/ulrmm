@@ -251,7 +251,7 @@ case "${LANG:-}" in
 *) lib_die "the locale is '${LANG:-}', not UTF-8. Run sudo dpkg-reconfigure locales, choose an .UTF-8 one, log in again." ;;
 esac
 [ "$(systemd-detect-virt 2>/dev/null)" != lxc ] || lib_die "LXC is not supported, use a VM instead."
-[ ! -d /rmm/api ] || lib_die "/rmm/api exists: UniversalLocal RMM is installed here, or an earlier install.sh run stopped part-way. install.sh needs a fresh server: restore a VM snapshot or reinstall the OS."
+[ ! -d /rmm/api ] || lib_die "/rmm/api exists: UniversalLocal RMM or another RMM server is installed here, or an earlier install.sh run stopped part-way. install.sh needs a fresh server: restore a VM snapshot or reinstall the OS. To move from another RMM server, export it first and install on another machine or a wiped one (README: Importing from a file)."
 arch=$(uname -m)
 case "$arch" in
 x86_64 | aarch64) ;;

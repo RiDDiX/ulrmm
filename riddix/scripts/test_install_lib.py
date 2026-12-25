@@ -849,8 +849,8 @@ class TestIpMode(Base):
 
     def test_default_output_is_unchanged(self):
         # sha256 of these renders before IP mode existed, plus the recovery and
-        # signing locations; any change to a default install's nginx sites or
-        # MeshCentral config shows up here
+        # signing locations and the natsauth cache; any change to a default
+        # install's nginx sites or MeshCentral config shows up here
         sites = (
             # the curve list follows the host's OpenSSL
             "nginx_ecdh_curve() { echo X25519:prime256v1:secp384r1; }\n"
@@ -862,7 +862,7 @@ class TestIpMode(Base):
         r = self.lib(sites)
         self.assertEqual(
             hashlib.sha256(r.stdout.encode()).hexdigest(),
-            "47f4ba69a0e73a41affa253ced3a78047975cd08ca0f9f33ebbd9ca2ed991154",
+            "26a6449601b1ff4ef3d396baa7dcc415c0bb0e1de05f89abc9be78a14e7ec99c",
         )
         jq = re.search(r"^jq -n --arg mesh .*?^}'", INSTALL.read_text(), re.S | re.M)
         r = self.bash(

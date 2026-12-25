@@ -825,6 +825,14 @@ map \$http_user_agent \$ignore_ua {
     "~python-requests.*" 0;
 }
 
+# natsauth answers a plain /natsws without a client certificate the same for
+# everybody, and refused old agents ask every few seconds. 0: may be cached
+map "\$request_method \$ssl_client_verify \$request_uri" \$natsauth_uncached {
+    default 1;
+    "~^GET NONE /natsws\$" 0;
+}
+uwsgi_cache_path /run/nginx-natsauth keys_zone=natsauth:1m use_temp_path=off;
+
 $(log_format_text ulrmm_api)
 
 ${to_https}
@@ -898,6 +906,12 @@ $(nginx_uwsgi_api)
         uwsgi_param ULRMM_NATS_URI \$request_uri;
         uwsgi_pass_request_body off;
         uwsgi_param CONTENT_LENGTH "";
+        # only 204: the mTLS mode "required" is in force after about 10 s
+        uwsgi_cache natsauth;
+        uwsgi_cache_key \$host\$request_uri;
+        uwsgi_cache_valid 204 10s;
+        uwsgi_cache_bypass \$natsauth_uncached;
+        uwsgi_no_cache \$natsauth_uncached;
     }
 
     # the agents ask us for their public ip instead of a third party
@@ -955,6 +969,7 @@ $(nginx_upgrade_proxy http://unix:/rmm/daphne.sock)
     }
 
     location ~ ^/natsws {
+        access_log off;
         # required mode: only with a valid agent certificate
         auth_request /api/v3/natsauth/;
         # /natsws/<agent id>: natsauth checks the id, nats-server gets /natsws
