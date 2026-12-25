@@ -981,7 +981,7 @@
  },
  "apiv3-winupdate-services-186": {
   "status": 400,
-  "body_masked": "\"Old installer detected (version 1.26.10.2026 ). Latest version is 1.23.12.2026 Please generate a new installer from the RMM\""
+  "body_masked": "\"Old installer detected (version 1.26.10.2026 ). Latest version is 1.25.12.2026 Please generate a new installer from the RMM\""
  },
  "apiv3-winupdate-services-187": {
   "status": 200,
@@ -989,7 +989,7 @@
  },
  "apiv3-winupdate-services-188": {
   "status": 400,
-  "body_masked": "\"Old installer detected (version 1.0.0 ). Latest version is 1.23.12.2026 Please generate a new installer from the RMM\""
+  "body_masked": "\"Old installer detected (version 1.0.0 ). Latest version is 1.25.12.2026 Please generate a new installer from the RMM\""
  },
  "apiv3-winupdate-services-189": {
   "status": 400,
@@ -1001,11 +1001,11 @@
  },
  "apiv3-winupdate-services-191": {
   "status": 400,
-  "body_masked": "\"Old installer detected (version abc ). Latest version is 1.23.12.2026 Please generate a new installer from the RMM\""
+  "body_masked": "\"Old installer detected (version abc ). Latest version is 1.25.12.2026 Please generate a new installer from the RMM\""
  },
  "apiv3-winupdate-services-192": {
   "status": 400,
-  "body_masked": "\"Old installer detected (version 0.9.1 ). Latest version is 1.23.12.2026 Please generate a new installer from the RMM\""
+  "body_masked": "\"Old installer detected (version 0.9.1 ). Latest version is 1.25.12.2026 Please generate a new installer from the RMM\""
  },
  "apiv3-winupdate-services-193": {
   "status": 405,
@@ -2326,7 +2326,7 @@
  },
  "apiv3-winupdate-services-454": {
   "status": 400,
-  "body_masked": "\"Old installer detected (version 1.26.10.2026 ). Latest version is 1.23.12.2026 Please generate a new installer from the RMM\""
+  "body_masked": "\"Old installer detected (version 1.26.10.2026 ). Latest version is 1.25.12.2026 Please generate a new installer from the RMM\""
  },
  "apiv3-winupdate-services-455": {
   "status": 400,
@@ -2483,7 +2483,7 @@
  },
  "apiv3-winupdate-services-482": {
   "status": 0,
-  "body_masked": "ulrmm-agent-v1.23.12.2026-linux-amd64 e64b71ea67e1c10782071ed458594ee154fbc3f1907799bffcca09524ad674fa\nulrmm-agent-v1.23.12.2026-linux-arm cc1761c6027f76cf898254cc710aecdca30408bf87f52f103f987b7275b1720c\n200 {\"version\":\"1.23.12.2026\",\"url\":\"https://api.example.com/agentdist/ulrmm-agent-v1.23.12.2026-linux-amd64\",\"sha256\":\"e64b71ea67e1c10782071ed458594ee154fbc3f1907799bffcca09524ad674fa\",\"update_sig\":\"eyJhbGciOiJFZERTQSIsImtpZCI6IjFjNzI0ODg1OTJjZDcyZjAiLCJ0eXAiOiJ1bHJtbS11cGRhdGUifQ.eyJhZ2VudCI6IkVGS0NiR29hUUNydmNRT09GT1p3TkNzakNxaEl1QU5FS2lKTldlVGEiLCJpYXQiOjE3OTIzMDMyMDAsInNoYTI1NiI6ImU2NGI3MWVhNjdlM\n[]\n200 {\"version\":\"1.23.12.2026\",\"url\":\"https://api.example.com/agentdist/ulrmm-agent-v1.23.12.2026-linux-arm\",\"sha256\":\"cc1761c6027f76cf898254cc710aecdca30408bf87f52f103f987b7275b1720c\",\"update_sig\":\"eyJhbGciOiJFZERTQSIsImtpZCI6IjFjNzI0ODg1OTJjZDcyZjAiLCJ0eXAiOiJ1bHJtbS11cGRhdGUifQ.eyJhZ2VudCI6ImRlbW8wOHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eCIsImlhdCI6MTc5MjMwMzIwMCwic2hhMjU2IjoiY2MxNzYxYzYwMjd\n[]\n200 {\"version\":\"1.23.12.2026\",\"url\":\"https://builds.bench.invalid/dist/ulrmm-agent-v1.23.12.2026-linux-amd64\",\"sha256\":\"e64b71ea67e1c10782071ed458594ee154fbc3f1907799bffcca09524ad674fa\",\"update_sig\":\"eyJhbGciOiJFZERTQSIsImtpZCI6IjFjNzI0ODg1OTJjZDcyZjAiLCJ0eXAiOiJ1bHJtbS11cGRhdGUifQ.eyJhZ2VudCI6IkVGS0NiR29hUUNydmNRT09GT1p3TkNzakNxaEl1QU5FS2lKTldlVGEiLCJpYXQiOjE3OTIzMDMyMDAsInNoYTI1NiI6ImU2NGI3MWVhNjdlM\n[]\n"
+  "body_masked": "ulrmm-agent-v1.25.12.2026-linux-amd64 ba52e5ef8009edca184635957b843ec5cb8e3e43394a4c879587cd95bb865d1b\nulrmm-agent-v1.25.12.2026-linux-arm d0030673aa19552d54cf854f223af3a028128370cdfc457e432139469376081f\n200 {\"version\":\"1.25.12.2026\",\"url\":\"https://api.example.com/agentdist/ulrmm-agent-v1.25.12.2026-linux-amd64\",\"sha256\":\"ba52e5ef8009edca184635957b843ec5cb8e3e43394a4c879587cd95bb865d1b\",\"update_sig\":\"eyJhbGciOiJFZERTQSIsImtpZCI6IjFjNzI0ODg1OTJjZDcyZjAiLCJ0eXAiOiJ1bHJtbS11cGRhdGUifQ.eyJhZ2VudCI6IkVGS0NiR29hUUNydmNRT09GT1p3TkNzakNxaEl1QU5FS2lKTldlVGEiLCJpYXQiOjE3OTIzMDMyMDAsInNoYTI1NiI6ImJhNTJlNWVmODAwO\n[]\n200 {\"version\":\"1.25.12.2026\",\"url\":\"https://api.example.com/agentdist/ulrmm-agent-v1.25.12.2026-linux-arm\",\"sha256\":\"d0030673aa19552d54cf854f223af3a028128370cdfc457e432139469376081f\",\"update_sig\":\"eyJhbGciOiJFZERTQSIsImtpZCI6IjFjNzI0ODg1OTJjZDcyZjAiLCJ0eXAiOiJ1bHJtbS11cGRhdGUifQ.eyJhZ2VudCI6ImRlbW8wOHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eCIsImlhdCI6MTc5MjMwMzIwMCwic2hhMjU2IjoiZDAwMzA2NzNhYTE\n[]\n200 {\"version\":\"1.25.12.2026\",\"url\":\"https://builds.bench.invalid/dist/ulrmm-agent-v1.25.12.2026-linux-amd64\",\"sha256\":\"ba52e5ef8009edca184635957b843ec5cb8e3e43394a4c879587cd95bb865d1b\",\"update_sig\":\"eyJhbGciOiJFZERTQSIsImtpZCI6IjFjNzI0ODg1OTJjZDcyZjAiLCJ0eXAiOiJ1bHJtbS11cGRhdGUifQ.eyJhZ2VudCI6IkVGS0NiR29hUUNydmNRT09GT1p3TkNzakNxaEl1QU5FS2lKTldlVGEiLCJpYXQiOjE3OTIzMDMyMDAsInNoYTI1NiI6ImJhNTJlNWVmODAwO\n[]\n"
  },
  "apiv3-winupdate-services-483": {
   "status": 200,

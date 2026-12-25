@@ -1,5 +1,32 @@
 # Server changelog
 
+## 1.25.12.2026 (2026-12-25)
+
+- import: policies, alert templates and a device's own checks, tasks and patch policy arrive switched off and wait for a review; before, they ran as soon as the first agent enrolled. Devices imported earlier whose agent is not here yet wait as well. **Switch on at once what is switched on over there** keeps the old way. See [What waits for a review](README.md#what-waits-for-a-review)
+- import: an alert template that runs a script on the server arrives switched off in any case. The import created it without the two-factor code its own page asks for
+- import: onboarding tasks are created disabled. They ran a second time on every device that was already set up
+- import: clients, sites, scripts, URL actions, templates, policies and roles whose names repeat or differ only in upper and lower case came as one entry, and rights and assignments of one went to the other. Each one now comes with its number over there behind the name
+- import: default value, required and hidden marks of custom fields, hidden scripts, favorites, the block of the dashboard login, the default server and workstation policy, author and date of notes and more than 100 exclusions of a policy or template are taken over
+- import: text that is too long is left out and listed, never cut. Environment variables no script gets here, a permission that is two here and another monitoring type are listed too
+- import: the preview names what is here already, what gets which policy or template, users disabled over there and users with single sign-on
+- import: after a client or site was renamed here, a second import of the devices lost their site or moved them to a new empty copy, and they no longer linked
+- import: renaming something here or on the old server no longer makes a second copy with the next import. The import remembers which entry of the old server is which one here, for everything it takes over, and what refers to a renamed one follows. The preview shows both names. An entry whose name is used here by another one of the same source is left out and listed. What an older release imported is matched by name once more, so something renamed before this update comes one more time
+- import: the import runs in the background and no longer has to fit into one request. The page shows how far it is and finds it again after a reload. Until it ends nothing else changes the source. After a restart of the server in the middle the source is free again within about 2 minutes, before it took up to 6. `POST /importers/sources/<id>/import/` now answers 202 with the id of the run, `GET /importers/sources/<id>/runs/<run>/` has its progress and report
+- import: the last 20 reports of each source are kept, stored encrypted, with every entry that was left out. Before, the page showed the first 200 of a part until it was reloaded. An import that failed or was cut off keeps the report of the parts it finished
+- import: a later import held a released device back again. An agent that enrolled during a release or an import could end up without the checks and tasks of its device
+- import: the preview promised to complete policies that are switched on here, which the import then left alone, and did not name a policy whose alert template is left out
+- import: a device excluded from an alert template over there was also excluded from a template of the same name made here
+- import: two requests at the same time could write back an older state of the source, so that later runs no longer knew their own policies
+- import: a number, date or checkbox field here takes no values of a field of the same name that has another type over there. A text ended up in a number field, and any text switched a checkbox on. Devices imported earlier follow with the next import
+- import: a device excluded from an alert template still used it after it was linked
+- import: uploads, refused files, links, releases and the start of an import are in the audit log
+- `ulrmm_export.py` takes the hidden scripts along and names what is not in the file. Files of the version before are still read
+- old agents that keep calling a reused name cost the server less: 100 of them about a tenth of a processor core, before up to 0.9. nginx keeps the answer for a connection without a client certificate for 10 seconds, so the mTLS mode **required** is in force for new connections of such agents after about 10 seconds
+- nginx: agent connections to `/natsws` are no longer in the access log
+- API: a worker process that starts again no longer loads all URLs first, which took most of the time of its first request
+- docs: moving to ulrmm on the names of the old server, with a check before the switch, the way back and the limits, see [Importing from a file](README.md#importing-from-a-file); renewal of the Let's Encrypt certificate; what changing the names of a Docker installation means for its agents
+- **Agent recovery** > **Mesh Agent** and the repair button in remote control wait up to 4 minutes for the answer. On a slow Windows device they reported a timeout after 60 or 90 seconds although the repair went through
+
 ## 2.23.12.2026 (2026-12-23)
 
 - Updates: the notice at the top of the dashboard stayed after an update from a signed release, because it compared git commits. It now shows the newest signed release and goes away once that is installed. Commits without a release no longer show there
