@@ -199,6 +199,10 @@ update document). At most 3 repairs per 24 hours; each is reported with
 agent config the job removes itself, so an uninstalled agent never comes
 back. Per device off switch: `selfheal.disabled` in the data directory.
 
+On Windows a stopped service is started on every run, without that limit,
+and a disabled one is set back to automatic. The task runs every 15 minutes
+and 2 minutes after a restart of the device.
+
 ## Signing
 
 Off until configured. Values come from the environment or

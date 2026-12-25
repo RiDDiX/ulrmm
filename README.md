@@ -261,7 +261,7 @@ also as PDF in [English](docs/UniversalLocal-RMM-Showcase-EN.pdf) and
 | Assets and licenses | Hardware assets per device and software licenses with what you own and have paid for; a stored Windows or volume-licensed Office key shows the devices that activated it and the free seats. ([screenshot](docs/showcase/settings-licenses.png)) |
 | Network monitoring and discovery | Agentless monitoring from the server (ping, TCP ports, SNMP v2c/v3, HTTP(S) with certificate expiry, DNS; up to 256 devices) with device types, VLANs per site with the types allowed in them and a check that flags devices and agents in the wrong VLAN, printer supplies and status with a daily history and a forecast of the days left, and subnet sweeps matched to agents or monitored devices. ([monitoring](docs/showcase/network-monitoring.png), [discovery](docs/showcase/network-discovery.png)) |
 | Integrations | UniFi and OPNsense sync clients, VLANs, ARP tables, switch ports, access points and SSIDs. ([screenshot](docs/showcase/settings-network.png)) |
-| Import from another RMM | Clients, sites, devices, custom fields, scripts, snippets and key store from a compatible RMM server or NinjaOne, from a compatible RMM server also URL actions, alert templates, policies, roles, users and reports, previewed before anything is written; the installer goes to the devices through the old RMM ([Importing from another RMM](#importing-from-another-rmm)). |
+| Import from another RMM | From a compatible RMM server, live or from an encrypted export file: clients, sites, custom fields, scripts, snippets, key store, URL actions, alert templates, policies, roles, users, reports and a list of the devices. From NinjaOne: clients, sites, custom fields and the list of the devices. Previewed before anything is written; policies, alert templates and users arrive switched off. A device is managed only once the ulrmm agent runs on it; a live source can send the installer ([Importing from another RMM](#importing-from-another-rmm)). |
 | Performance history and timeline | CPU, memory and disk samples from 1 hour to 30 days; the timeline merges history, audit log, debug log, alerts, pending actions, patches, schedules and package installs; every command and script run is kept with its output. ([performance](docs/showcase/device-performance.png), [timeline](docs/showcase/device-timeline.png), [history](docs/showcase/device-history.png)) |
 | Groups, tags and roles | Static and rule-based groups, tags and roles with fine-grained permissions; API keys and user sessions are managed too. ([groups](docs/showcase/device-groups.png), [roles](docs/showcase/roles.png)) |
 | Reporting | Report templates in Markdown or HTML with data queries, on demand or on a schedule, previewed in a sandboxed frame. A ready-made [evidence report](#evidence-report) per client. ([screenshot](docs/showcase/reporting.png)) |
@@ -409,6 +409,10 @@ preserves additional entries, and moves remote-control links that used the old
 generated MeshCentral URL. The init log lists changed settings. If a new name
 falls outside the self-signed certificate, nginx issues a replacement with the
 same key. Import the replacement on admin PCs that trusted the old certificate.
+Change names only before the first agent is installed: agents keep the server
+name they were installed with, so afterwards every one of them is cut off and
+has to be installed again. To take over the names of another RMM server see
+[Importing from a file](#importing-from-a-file).
 
 The repositories `ulrmm-web`, `ulrmm-scripts` and `ulrmm-agent` must be
 reachable from the host for `docker compose build`, the script library clone
@@ -567,11 +571,17 @@ copies disagree. Release procedure: [docs/VERSIONING_AND_RELEASES.md](docs/VERSI
     `install.sh` with certbot's manual DNS challenge. The root domain needs a
     public DNS zone where you can add a TXT record while certbot waits, so this
     only works interactively. After a failed try it asks whether to try again,
-    at most 5 times;
+    at most 5 times. The certificate is valid for 90 days and does not renew
+    itself, because the TXT record is set by hand. Before it expires run
+    `sudo certbot certonly --manual --preferred-challenges dns -d '*.<root domain>'`
+    and then `sudo systemctl restart nginx nats`;
   - your own `fullchain.pem` and `privkey.pem` (`--use-own-cert`, `--cert`, `--key`);
   - a self-signed certificate (`--insecure`). The agents get it with every
     install command and verify the server against it; there is no agent mode
-    without certificate checks.
+    without certificate checks. Deployment links and **Send installer** of the
+    import are refused with it. On names another RMM server had before, import
+    the certificate on every admin PC: a browser that remembers that server may
+    offer no way to accept a self-signed one.
 - Read access to the three repositories: a token if they are private.
 
 For a test VM or a LAN without a public DNS zone there are two ways:
@@ -871,14 +881,40 @@ run adds one entry with the parts, how many were added and how many left out.
      from NinjaOne's public API documentation and has not been run against a
      NinjaOne account yet.
 2. **Read source** fetches everything (**Upload file** for a source read
-   from a file) and shows what the import would add. Nothing is written
-   yet. What it read, the other RMM's secrets included, is
-   kept encrypted like the key store values.
-3. **Import** writes the chosen parts, each part on its own: a part that
-   fails leaves the others in place. Clients and sites are matched by name,
-   custom fields by kind and name, scripts by name and shell, users by user
-   name, everything else by name; what exists keeps its values, and only empty
-   custom field values are filled in. A policy or alert template that exists
+   from a file) and shows per part what is new, what is here already, what is
+   left out and why, and which clients and sites get a policy or alert
+   template. Nothing is written yet. The import checks every entry once more
+   and can leave out a few that the preview shows as new; it lists them. What
+   was read, the other RMM's secrets included, is kept encrypted like the key
+   store values.
+3. **Import** writes the chosen parts in a fixed order, each part as a whole
+   or not at all. A part that fails ends the run: the parts before it stay, the
+   ones after it are not started. Run the import again for the rest; nothing is
+   added twice. The import runs in the background (celery service). The page
+   shows which part it is at; you can leave it, a reload finds the import again.
+   Until it ends nothing else changes the source: no read, upload, edit, link,
+   release or sending of installers. After a restart of the server in the
+   middle, the import shows as cut off within about 2 minutes, with the report
+   of the parts that finished. A link, release, upload or edit that was cut off
+   keeps the source busy for up to 6 minutes, a read from a server or a send of
+   installers for up to 2 hours.
+   An import that did not start within 10 minutes is given up: check that the
+   celery service runs. Tick a part together with the parts it refers
+   to; the page warns when one is missing. The first time, clients and sites
+   are matched by name, custom fields by kind and name, scripts by name and
+   shell, users by user name, everything else by name. From then on each one
+   keeps its counterpart here, whatever either side is renamed to; the preview
+   shows both names, "Acme (here: Acme Ltd)". One whose name is used here by
+   another one of the same source is left out and listed. One that was deleted
+   here is created again. After you delete the source or change its address,
+   names decide again. When the other server was restored from an older backup,
+   add it as a new source before you import: its ids can belong to other
+   objects by then. What exists keeps its name and its values, and only empty
+   custom field values are filled in. Scripts name snippets and key store
+   entries in their text, which the import does not change: after a rename
+   change the scripts as well. A number, date or checkbox field here
+   takes no values of a field of that name that has another type over there; it
+   is listed. A policy or alert template that exists
    here under the same name is left as it is, without the other one's checks,
    tasks or settings. Running it again adds only what is new over there and
    what was left out before because something it needs was missing: a policy
@@ -889,7 +925,15 @@ run adds one entry with the parts, how many were added and how many left out.
    points at something that is neither imported nor here (a script check
    whose script is missing, a role limited to a client that is missing) is
    left out and listed with the reason, in the preview and after the import.
-4. **Devices** lists the imported devices. A device links to an agent of the
+   The reports of the last 20 imports of each source stay on the page under
+   **Last import** and **Import history**, stored encrypted; the audit log keeps
+   the numbers.
+4. Review what arrived switched off, see [What waits for a
+   review](#what-waits-for-a-review).
+5. **Devices** lists the imported devices. They are entries of the import and
+   nothing more: only this page shows them, and nothing is monitored or run on
+   them until the ulrmm agent is installed there. The column **State** says
+   which devices are managed here. A device links to an agent of the
    same host name in its site when that agent enrolls, or with **Link enrolled
    agents** for agents that were already there; linking copies the description,
    the notes and the custom field values, and from a compatible RMM server the
@@ -910,7 +954,7 @@ run adds one entry with the parts, how many were added and how many left out.
    import deletes a device row.
    What the agent has already (notes, checks, tasks of that name) is not added
    again.
-5. **Send installer** runs the ulrmm agent installer on the selected devices
+6. **Send installer** runs the ulrmm agent installer on the selected devices
    through the other RMM. Windows and Linux get a deployment link made for this
    run (valid for 3 days, as many enrollments as devices), macOS an install
    token valid for 3 days; links and tokens nobody received are deleted again.
@@ -925,10 +969,34 @@ run adds one entry with the parts, how many were added and how many left out.
      the Import page shows (PowerShell for Windows, Bash for Linux), enter
      their ids as Windows script id and Linux script id; they get the
      installer link as their parameter. macOS devices: install the agent with
-     a deployment, they link when they enroll.
+     the command of the **Install Agent** dialog, they link when they enroll.
 
 The link or token passes through the other RMM and may end up in its job
 history, which is why both expire and are capped.
+
+### What waits for a review
+
+Nothing the import brings acts on a device before an administrator allows it:
+
+- **Policies** arrive switched off, with their checks, tasks and patch policy.
+  Look them over in the **Automation Manager** and switch each one on there.
+- **Alert templates** arrive switched off; switch them on in the **Alerts
+  Manager**. A template that runs a script on the server arrives switched off
+  in any case, and server scripts have to be allowed in the global settings.
+- **A device's own checks, tasks and patch policy** wait with the imported
+  device ("to review" in the device list). Select the devices and use
+  **Release**; a device whose agent is not here yet gets them when it enrolls.
+  A later import keeps the release of a waiting device, unless the other server
+  has other checks, tasks or patch settings for it by then. A device that is
+  managed here already got its data; what is new for it over there is listed
+  and not added.
+- **Users** arrive inactive. Activate each one and set a password.
+- **Scripts, URL actions and roles** do nothing until something uses them.
+
+The preview keeps listing the policies and templates that are switched on over
+there but not here. **Switch on at once what is switched on over there** skips
+this review for the policies, the templates and the devices' own checks and
+tasks; users arrive inactive all the same.
 
 ### What a compatible RMM server hands over
 
@@ -945,56 +1013,76 @@ and devices:
   one here. A client or site gets the template it had over there only when it
   has none here, and the default template is set only when this installation
   has none; both only with a template the same run created. Excluded clients
-  and sites come along by name; excluded devices are applied when they
+  and sites come along; excluded devices are applied when they
   link. A new template or policy whose excluded client
   or site is not here yet is left out until a run that imports the clients.
-  Scripts (by name and shell), URL actions and alert templates whose name
-  repeats over there cannot be told apart: what points at them is listed as
-  left out, and none of the scripts of that name is taken until they are
-  renamed there and the source is read again.
+- **Names that repeat** over there, also only in other letters ("Acme" and
+  "ACME"), would be one entry here. Clients, sites, scripts (by name and
+  shell), URL actions, alert templates, policies, roles and report templates
+  come with their number over there behind the name, "Acme (id 7)", and what
+  points at them follows. Rename them here as you like, a later import still
+  finds them. Only what release 2.23.12.2026 or older imported is matched by
+  name once more: what was renamed since comes again, and so do names that
+  repeat, of which that release took one without a number. The preview lists
+  them as new.
 - **Policies**: name, description, active and enforced, all their checks and
   tasks (actions, schedules, alert settings), the patch policy and the alert
-  template. An imported policy is active and enforced as it was over there. A
+  template. A
   client or site gets its server or workstation policy only when the same run
-  created that policy and the slot is empty here; the policy then applies to
-  the devices of that client or site at once. The import lists each slot it
-  filled. The default server and workstation policies of the other server
-  are global settings and are not set. A client or site the
+  created that policy and the slot is empty here, and so do the default server
+  and workstation policy of the global settings. Such a policy takes effect on
+  those devices once it is switched on. The import lists each slot it
+  filled. A client or site the
   import creates blocks policy inheritance when it did over there; an existing
   one that does not is listed instead. A run-once task whose
-  start lies more than a day in the past is left out. A task or script whose
+  start lies more than a day in the past is left out. An onboarding task is
+  created disabled, because it would run again on every device; enable it for
+  new devices only. A task or script whose
   arguments, variables, command or body exceed what the import takes is left
-  out, never cut.
+  out, never cut. The same goes for a check or task with an environment variable
+  no script gets here, such as `PATH`; a script comes without it. A policy
+  that is switched on here already gets nothing added by a later run; switch it
+  off first, or import with everything switched on.
 - **Roles** with every permission both sides know (the preview counts the
   others, they are ignored) and the clients and sites they are limited to. A
   role limited to a client or site that is not here is left out, so it never
-  sees more than before; superuser roles are left out as well.
+  sees more than before; superuser roles are left out as well. Where one
+  permission over there is two here (install Windows updates, patch policies)
+  the new one stays off and is listed.
 - **Users**: user name, e-mail, first and last name and role. Every imported
   user is created inactive with no password, whatever their state over there:
   passwords and second factors cannot be taken over. An administrator
   activates each user and sets a password.
   No API keys, no superuser rights. A user whose role was not taken over
   comes without a role, which gives no rights here, and is listed with the
-  reason; assign a role before activating it.
+  reason; assign a role before activating it. Users disabled over there and
+  users with single sign-on are named in the preview. Single sign-on here
+  refuses an e-mail address that belongs to a user already: delete such an
+  imported user before the first sign-in, or do not import the users.
 - **Reports**: report templates, their HTML templates and data queries.
   Templates point at their HTML template through the imported one. Report
   assets (files) are not taken. Move only the content you wrote yourself.
 - **Device-level data**, kept with the imported device and applied when it
   links (also when it enrolls later): the checks and tasks set on the device
-  itself (not the ones a policy manages), its policy, its patch policy and
+  itself (not the ones a policy manages) and its patch policy, all three after
+  their [release](#what-waits-for-a-review), its policy and
   its settings (time zone, check interval, offline and overdue times, the
   overdue alert switches, maintenance mode, blocked policy inheritance). Each
   is applied only where the agent here still has the default or nothing; what
-  an operator set here stays. Its policy, and its exclusion from a policy,
-  are applied only with a policy the same source created; a policy that only
-  has the same name here, or one imported by a release that did not record
-  this, is not assigned and is listed with the device. An alert template set
+  an operator set here stays. Its policy, and its exclusions from policies and
+  alert templates, are applied only with one the same source created; one that
+  only has the same name here, or a policy imported by a release that did not
+  record this, is left alone and listed with the device. An alert template set
   on the device itself over there is not applied; here the device gets the
   one of its policy, site or client.
 
-Not imported: global settings (mail, SMS, Mesh), API keys, sessions, history
-and audit logs, alerts, pending actions, software inventories and
-deployments.
+Not imported: passwords, second factors, API keys and sessions; the keys and
+certificates of the server and of its agents; single sign-on providers; global
+settings (mail, SMS, remote control); schedules, scheduled reports and report
+assets; the default shell of a device; deployments, alerts, pending actions,
+history, audit logs and software inventories. Drivers are a patch category of
+their own here: a patch policy that approves "other" updates over there does not
+approve drivers here.
 
 ### Moving a whole installation
 
@@ -1003,7 +1091,9 @@ deployments.
 2. Check the preview: what each part adds, what exists already, and what is
    left out and why. Fix what you can on either side and read again.
 3. **Import** all parts.
-4. Activate the imported users you still need and set their passwords.
+4. Review the policies and alert templates and switch them on, **Release** the
+   devices' own checks and tasks, activate the imported users you still need
+   and set their passwords.
 5. Select the devices and **Send installer**, with the removal of the old
    agent switched on if you want it. Each device links when its new agent
    enrolls and takes its own checks, tasks and settings along. For devices
@@ -1014,8 +1104,30 @@ deployments.
 
 ### Importing from a file
 
-When the old server will be shut down before ulrmm runs, export it to a file
-first and import that file later.
+For an old server that will be shut down before ulrmm runs, for example because
+ulrmm takes over its names: export it to a file first and import that file
+later. The import from a file makes no connection to the old server.
+
+| Your situation | Supported way |
+|---|---|
+| New ulrmm installation on names of its own, old server still runs | live source, or a file |
+| New ulrmm installation on the three names of the old server | file; export first, shut the old server down, then install |
+| ulrmm runs already on other names and should get the names of the old server | not possible for this installation, see [Limits](#limits-of-the-import-from-a-file) |
+
+Before you start:
+
+- the old server runs and answers on its API name, and you have the API key of a
+  superuser there;
+- another machine for ulrmm, or the old one wiped after the export: the
+  installer refuses a host with an RMM server on it. Copy the export file and
+  the backup of the old server off that machine first;
+- a certificate for the names that belongs to the new server. ulrmm makes its
+  own keys, tokens and agent certificates; nothing of the old server's identity
+  is taken over, and its agents, API keys and sessions are refused;
+- a note of what the file does not hold, see "Not imported" above. The exporter
+  prints the list again.
+
+Steps:
 
 1. Download `riddix/scripts/ulrmm_export.py` from this repository to any
    machine that reaches the old server. It needs Python 3.9 or later and the
@@ -1033,31 +1145,61 @@ first and import that file later.
    every part you want is imported; delete it then. When the export would
    exceed the import's limits (64 MB file, 256 MB of data) it stops without
    writing a file.
-3. Shut the old server down. Keep its backup or data until the import here
-   has been checked: the exporter cannot run every check the import runs.
-   From here on a new ulrmm installation may take the names the old server
-   had; see the limits below.
-4. In ulrmm: Global Settings -> **Import** -> **Add source** -> Compatible RMM
-   server, **Read from an export file**. Then **Upload file** and enter the
-   file key. The first file binds the source to the server it was read
-   from.
-5. **Import**, as with a live source.
-6. Remove the old agent from each device by hand. With its server off it
-   manages nothing any more, but it keeps calling the old names until it is
-   removed.
-7. Install the ulrmm agent on each device with a deployment link or by hand.
+3. Check the file while the old server still runs: upload it to any ulrmm
+   installation, for example a test VM on other names, and read the preview. It
+   writes nothing there. Fix on the old server what is left out and export
+   again.
+4. For Linux and macOS devices copy `agent_linux.sh` and `mac_uninstall.sh`
+   from the `core` folder of the old server's API code: they remove the old
+   agent in step 8, and the devices have no uninstaller of their own.
+   Then shut the old server down, but keep it or its backup until the import has
+   been checked. It is the way back: the names point to it again, and its agents
+   work as before as long as they are installed.
+5. Point the three names to the new server and [install](#installation) ulrmm.
+6. The first login asks for a client and a site: enter one of the old server,
+   spelled the same. The import fills it like the others. Then Global Settings
+   -> **Import** -> **Add source** -> Compatible RMM server, **Read from an
+   export file**. Then **Upload file** and enter the file key. The first file
+   binds the source to the server it was read from.
+7. Read the preview and **Import**, then [review](#what-waits-for-a-review) what
+   arrived switched off, as with a live source.
+8. Remove the old agent from each device by hand. With its server off it manages
+   nothing any more, but it keeps calling the old names until it is removed.
+   - Windows: its own uninstaller
+   - Linux: `bash agent_linux.sh uninstall` as root, over SSH or in a text console
+   - macOS: `sudo bash mac_uninstall.sh`
+9. Install the ulrmm agent on each device: on Windows and Linux with a deployment
+   link or by hand, on macOS with the command of the **Install Agent** dialog.
    A device links by host name and site when its agent enrolls; for agents
-   that were already there use **Link enrolled agents**.
+   that were already there use **Link enrolled agents**. Until then the device
+   is not managed by any server. The first remote desktop session to a Mac asks
+   there for Screen Recording: allow it for `meshagent`, before that only the
+   wallpaper and the menu bar show.
 
-Keep this order: the removal of the old agent also removes the remote-control
-agent. If the ulrmm agent is already installed, the one that gets removed is
-the one of this installation. No repair runs by itself for a source read from
-a file: open **Agent recovery** for each such device and recover the **Mesh
-Agent**. This works on Windows, Linux and macOS; on Linux and macOS the
-agent registers the remote-control service again, which needs the agent of
-this release.
+Keep the order of the last two steps: the removal of the old agent also removes
+the remote-control agent. If the ulrmm agent is already installed, the one that
+gets removed on Windows and Linux is the one of this installation. No repair runs
+by itself for a source read from a file: open **Agent recovery** for each such
+device and recover the **Mesh Agent**. On Linux the agent registers the
+remote-control service again, which needs agent 1.06.12.2026 or newer. On macOS
+the ulrmm installer has removed the old remote-control agent itself, so the new
+one stays. Should `/opt/ulrmm-mesh` be missing on a Mac afterwards, **Agent
+recovery** cannot bring it back: run the install command again, delete the first
+entry of the device and use **Link enrolled agents**.
 
-Limits:
+When something goes wrong:
+
+| Message or state | What to do |
+|---|---|
+| "The file key does not fit, or the file is damaged." | check the key; copy the file again and compare its size; else export again |
+| the file is of another server | one source takes the exports of one server: add another source |
+| "Upload the file again; it was read by an older version." | upload the same file once more after an update of ulrmm |
+| the import failed or was cut off | the page names the finished parts, those are in. Import again for the rest; after a restart of the server that is possible within about 2 minutes |
+| the remote desktop of a Mac is black after the move | the Mac was moved with agent 1.23.12.2026 or older, and the old remote-control agent still has a part in the session of the logged-in user. Update the agent, then **Agent recovery** -> **Mesh Agent**, or restart the Mac |
+| entries are left out | the reason is listed. Import the part they refer to first, or create them by hand |
+| the result is not what you want | restore the VM snapshot or backup of the new server from before the import. An import cannot be undone as a whole |
+
+#### Limits of the import from a file
 
 - A source read from a file has no server behind it: no **Send installer** and
   no automatic removal of the old agent.
@@ -1067,19 +1209,24 @@ Limits:
   snapshot, not the file. Files up to 64 MB.
 - One source takes the exports of one old server. A file from another server
   is refused; add a second source for it.
-- The old names can be reused only with an import from a file and only by a
-  new installation: export, shut the old server down, then install ulrmm on
-  the same three names and import the file there. An installation that
-  already exists cannot be renamed, and its agents are tied to the server
-  name they were installed with. ulrmm beside a running old server therefore
-  always needs its own names.
+- An installation of ulrmm that already exists cannot take over the old names.
+  It has no command to rename it, a backup restores the names it was made with,
+  and every agent is tied to the server name it was installed with. ulrmm beside
+  a running old server therefore always needs its own names. To get the old
+  names later, make a new installation on them: it starts empty, the file can
+  be imported there again, and each device needs its ulrmm agent uninstalled and
+  installed again. To take along what you set up in the first ulrmm, run the
+  exporter against it as well, with an API key of its own superuser, and import
+  that file through a second source: the same parts, with the same limits.
 - On reused names the old agents keep calling these names until they are
-  removed. ulrmm refuses them, and each device tries again every few seconds,
-  so remove them soon. Keep the first file until every part you want is
-  imported: a new export needs the old server running again and reachable
-  under its old address from the machine that runs the exporter. Do not run
-  the exporter against names that lead to ulrmm: it would send the old
-  server's API key there.
+  removed. ulrmm refuses them and stores nothing of them, but each device tries
+  again every few seconds and each try costs the server a TLS connection: 100
+  such devices keep about a tenth of a processor core busy, and up to a third
+  of one with the mTLS mode **required**. Remove them soon.
+- Keep the first file until every part you want is imported: a new export needs
+  the old server running again and reachable under its old address from the
+  machine that runs the exporter. Do not run the exporter against names that
+  lead to ulrmm: it would send the old server's API key there.
 - A file made today stays usable after updates of ulrmm. An update can ask
   for the file again (upload the same file). Without the file, parts not yet
   imported cannot be added later; devices already imported keep linking.
@@ -1125,15 +1272,15 @@ each withdrawal are written to the audit log.
 
 The removal of the old agent also removes the remote-control agent, which by
 then belongs to this installation: on Windows the old uninstaller deletes
-`C:\Program Files\Mesh Agent`, on Linux and macOS the old removal script
-removes the service `meshagent`. ulrmm uses the same folder and the same
-service name. A few minutes after a confirmed removal the server runs the
-remote-control recovery for the linked agent and shows its outcome with the
-device: on Windows it installs the remote-control agent again, on Linux and
-macOS it registers the service again. A device whose agent is older than
-this release needs an agent update first. After a removal by hand nothing
-runs by itself: open **Agent recovery** for the device and recover the
-**Mesh Agent**.
+`C:\Program Files\Mesh Agent`, on Linux the old removal script removes the
+service `meshagent`. ulrmm uses the same folder and the same service name. A few
+minutes after a confirmed removal the server runs the remote-control recovery
+for the linked agent and shows its outcome with the device: on Windows it
+installs the remote-control agent again, on Linux it registers the service
+again. A device whose agent is older than this release needs an agent update
+first. After a removal by hand nothing runs by itself: open **Agent recovery**
+for the device and recover the **Mesh Agent**. On macOS the ulrmm installer has
+removed the old remote-control agent already and the new one stays.
 
 ## Updating
 
