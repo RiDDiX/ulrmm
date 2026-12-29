@@ -553,7 +553,8 @@ func decode(codec string, body []byte, size int) ([]byte, error) {
 		if err != nil {
 			return nil, errCodec
 		}
-		out := bytes.NewBuffer(make([]byte, 0, size+1))
+		// ReadFrom grows a buffer with less than MinRead free
+		out := bytes.NewBuffer(make([]byte, 0, size+1+bytes.MinRead))
 		if _, err := out.ReadFrom(io.LimitReader(zr, int64(size)+1)); err != nil || out.Len() != size {
 			return nil, errCodec
 		}

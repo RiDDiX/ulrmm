@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -192,6 +193,22 @@ func gzipped(t *testing.T, plain []byte) []byte {
 	w.Write(plain)
 	w.Close()
 	return b.Bytes()
+}
+
+// ghsaFrame is the frame of GHSA-fpmh-frq8-7rj8: compress before 1.20.2
+// panics on it with an index out of range.
+func ghsaFrame() []byte {
+	r := func(n int, b ...byte) []byte { return bytes.Repeat(b, n) }
+	return slices.Concat(
+		[]byte("\x28\xb5\x2f\xfd\x00\x38\x74\x06\x00\x42\xb8\x32\x0d\x1a\x00\x00\x00\x90\xaf\xfa\xff\x03\x00\x80\xff\x7f"),
+		r(37, 0xa5, 0x94, 0x52, 0x4a, 0x29),
+		[]byte("\xa5\x94\x12\x00\xad\x56\x03\xee\xff\xdf\xb3\x1a\x1c\x1a\x00\xe0\xff\x1f\x0f\xb1\x9c\x5a\xcf\x4d"+
+			"\xe4\x1d\x7b\xab\x99\x5e\x01\x51\xa4\x73\xd8\xb1\xf3\x39\x4b\x67\xf6\xab\x1a\xab\x1a\xab\x1a"),
+		r(1365, 0x8c, 0x31, 0xc6, 0x18, 0x63), []byte{0x8c, 0x31},
+		r(1365, 0x63, 0x8c, 0x31, 0xc6, 0x18), []byte{0x63, 0x2c},
+		r(1365, 0x31, 0xc6, 0x18, 0x63, 0x8c), []byte{0x31, 0x46},
+		r(1365, 0x31, 0xc6, 0x18, 0x63, 0x8c), []byte{0x31, 0x06, 0x00},
+	)
 }
 
 // blockFiles lists the files below the destination folder.
@@ -392,6 +409,7 @@ func TestIngestAnswers(t *testing.T) {
 		{name: "other store", setup: func(r *rig) { r.store.core.StoreID = "store-2" }, status: 503, answer: `{"reason":"OTHER_STORE"}`},
 		{name: "digest mismatch", url: blockURL(strings.Repeat("0", 64), len(plain), "none"), status: 422},
 		{name: "size mismatch", url: blockURL(digest, len(plain)+1, "none"), status: 422},
+		{name: "crafted zstd frame", url: blockURL(digest, blockSize, "zstd"), body: ghsaFrame(), status: 422},
 		{name: "size zero", url: blockURL(digest, 0, "none"), status: 400},
 		{name: "size above a block", url: blockURL(digest, blockSize+1, "none"), status: 400},
 		{name: "unknown codec", url: blockURL(digest, len(plain), "lz4"), status: 400},
