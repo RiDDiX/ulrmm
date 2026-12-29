@@ -7,7 +7,7 @@
 #
 #   bash ulrmm/restore.sh [options] rmm-backup-xxxx.tar[.age]     (--help lists the options)
 
-SCRIPT_VERSION="81"
+SCRIPT_VERSION="82"
 
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 GREEN='\033[0;32m'
@@ -563,8 +563,7 @@ sudo chown -R "$ME" /meshcentral
 rm -f /meshcentral/package.json /meshcentral/package-lock.json
 pg_create_db meshcentral "$mesh_db_user" "$mesh_db_pw" || lib_die "could not create the meshcentral database."
 load_dump "$mesh_dump" meshcentral "$mesh_db_user" "$mesh_db_pw" || lib_die "loading the MeshCentral database failed."
-printf '{"dependencies": {"archiver": "7.0.1", "meshcentral": "%s", "otplib": "13.4.1", "pg": "8.16.3"}}\n' \
-  "$(settings_ver MESH_VER)" >/meshcentral/package.json
+mesh_package_json "$(settings_ver MESH_VER)" >/meshcentral/package.json
 (cd /meshcentral && npm install) || lib_die "npm install of MeshCentral failed."
 
 lib_info "Restoring the backend"
@@ -638,7 +637,7 @@ fi
 lib_info "Creating the Python environment"
 python3.12 -m venv /rmm/api/env || lib_die "python3.12 -m venv failed."
 venv_pip() { /rmm/api/env/bin/pip install --no-cache-dir "$@"; }
-venv_pip pip==25.1 &&
+venv_pip pip==26.2.2 &&
   venv_pip "setuptools==$(settings_ver SETUPTOOLS_VER)" "wheel==$(settings_ver WHEEL_VER)" &&
   venv_pip -r /rmm/api/ulrmm/requirements.txt ||
   lib_die "pip install into /rmm/api/env failed."

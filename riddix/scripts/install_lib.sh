@@ -35,11 +35,11 @@ FRONTEND_CSP_HEADER='Content-Security-Policy'
 # sha256 pins for downloads that are built or run as-is.
 # nats-server version is NATS_SERVER_VER in settings.py. A new one needs
 # its sums here (from the release SHA256SUMS) or it is not installed.
-PYTHON_VER='3.12.13'
-PYTHON_SHA256='0816c4761c97ecdb3f50a3924de0a93fd78cb63ee8e6c04201ddfaedca500b0b'
-NATS_PINNED_VER='2.14.4'
-NATS_SHA256_amd64='20f9d6a199560f243610908bcccea2e27e9f47213242d1c609ca46d1d73e91ea'
-NATS_SHA256_arm64='2143f4317ac8e1dd42793c912fa09b405c7036ba181b2a3002b74501d13562b0'
+PYTHON_VER='3.12.16'
+PYTHON_SHA256='710c3e75dac8b2f258d9cd0f76e5c4c2e9175fac9e249c98901552f7cf33b7dd'
+NATS_PINNED_VER='2.14.11'
+NATS_SHA256_amd64='8f3a687c2bce0c5fb24755ed8ba2538dce7ac55b8d2076749da2660599abe883'
+NATS_SHA256_arm64='c85b76fab00e8b11471bfed1ad4456ad049977154078ffa7fb6d2c3fb9fe9087'
 # primary key fingerprints of the apt repositories, from gpg --show-keys
 # shellcheck disable=SC2034 # read by install.sh, restore.sh and update.sh
 NGINX_KEY_FPRS='573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62 8540A6F18833A80E9C1653A42FD21310B49F6B46 9E9BE90EACBCDE69FE9B204CBCDCD8A38D88A2B3' \
@@ -1290,6 +1290,14 @@ install_python() {
   cd ~ || return 1
   sudo rm -rf "$src" "${src}.tgz"
   return "$rc"
+}
+
+# package.json of /meshcentral, $1 = MESH_VER from settings.py. install.sh,
+# update.sh, restore.sh, docker/mesh and the dependency audit in CI use it.
+# node-forge: MeshCentral 1.3.3 asks for 1.4.4, GHSA-9qhm-wq3j-j774 and
+# GHSA-q5xr-2c22-5qfr are fixed in 1.5.0.
+mesh_package_json() {
+  printf '{"dependencies": {"meshcentral": "%s", "otplib": "13.4.1", "pg": "8.16.3"}, "overrides": {"node-forge": "1.5.0"}}\n' "$1"
 }
 
 # $1 = NATS_SERVER_VER from settings.py

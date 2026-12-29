@@ -80,9 +80,9 @@ SEC_R1_MIN_AGENT = "2.25.10.2026"
 # UI hints and the coverage text.
 SEC_R2_MIN_AGENT = "3.25.10.2026"
 
-MESH_VER = "1.2.4"
+MESH_VER = "1.3.3"
 
-NATS_SERVER_VER = "2.14.4"
+NATS_SERVER_VER = "2.14.11"
 
 # Optional script runtimes the agent installs next to itself. *_VERSION is
 # fetched from the project's GitHub releases unless *_URL is set. *_URL must be
@@ -108,7 +108,7 @@ INSTALL_DENO_SHA256 = ""
 DENO_DEFAULT_PERMISSIONS = "--allow-all"
 
 # update.sh rebuilds the virtualenv whenever this number changes
-PIP_VER = "49"
+PIP_VER = "50"
 
 SETUPTOOLS_VER = "83.0.0"
 WHEEL_VER = "0.47.0"

@@ -11,7 +11,7 @@
 # .go-install.lock covers the check and the install. The caller holds
 # .go.lock shared until exit, so a replace waits for builds still using it.
 
-GO_VER=1.27.3
+GO_VER=1.27.5
 
 _go_ok() {
   [ -x "$GO" ] && [[ $("$GO" version) == *"go$GO_VER "* ]]
@@ -28,8 +28,8 @@ _go_fail() {
 go_toolchain() {
   local root=${ULRMM_AGENT_ROOT:-/opt/ulrmm-agents} sha tgz tmp q traps lock='' err=''
   case "$(uname -m)" in
-  x86_64 | amd64) GO_HOST=amd64 sha=65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40 ;;
-  aarch64 | arm64) GO_HOST=arm64 sha=a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49 ;;
+  x86_64 | amd64) GO_HOST=amd64 sha=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91 ;;
+  aarch64 | arm64) GO_HOST=arm64 sha=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb ;;
   *)
     echo "ERROR: no pinned Go checksum for $(uname -m)" >&2
     return 1

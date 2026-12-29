@@ -4,7 +4,7 @@
 
 # Renders config.json like install.sh does for the native install, seeds the
 # login token key, admin account and device group on the first start, then
-# runs MeshCentral in the foreground. Checked against meshcentral 1.2.4:
+# runs MeshCentral in the foreground. Checked against meshcentral 1.3.3:
 # --createaccount works on an empty database before the first server start,
 # and meshctrl reaches the tlsOffload instance over ws://127.0.0.1:4430.
 set -euo pipefail
@@ -36,13 +36,15 @@ wait_tcp() { # host port
 
 wait_tcp db 5432
 
+# blocking "ip" instead of the /24 default: clients that arrive as the bridge
+# gateway share that /24 with the api, their wrong passwords would ban it too
 jq -n --arg mesh "$mesh_host" --argjson port "$mesh_port" --arg pw "$MESH_DB_PASSWORD" '{
   settings: {
     cert: $mesh, WANonly: true, minify: 1, port: 4430, portBind: "0.0.0.0", aliasPort: $port,
     redirPort: 800, redirPortBind: "127.0.0.1", mpsPort: 0, allowLoginToken: true, allowFraming: true,
     agentPing: 35, allowHighQualityDesktop: true, tlsOffload: true, agentCoreDump: false,
     compression: false, wsCompression: false, agentWsCompression: false,
-    maxInvalidLogin: {time: 5, count: 5, coolofftime: 30}, autoBackup: false,
+    maxInvalidLogin: {time: 5, count: 5, coolofftime: 30, blocking: "ip"}, autoBackup: false,
     postgres: {user: "meshcentral", password: $pw, port: "5432", host: "db", database: "meshcentral"}
   },
   domains: {

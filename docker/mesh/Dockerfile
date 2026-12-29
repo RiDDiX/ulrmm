@@ -6,12 +6,12 @@
 FROM node:24-bookworm-slim
 LABEL org.opencontainers.image.licenses="FSL-1.1-ALv2" \
       org.opencontainers.image.source="https://github.com/RiDDiX/ulrmm"
-ARG MESH_VER=1.2.4
+ARG MESH_VER=1.3.3
 ENV NODE_ENV=production
 RUN apt-get update && apt-get install -y --no-install-recommends jq && rm -rf /var/lib/apt/lists/*
 WORKDIR /meshcentral
-# same pins as mesh_package_json in install.sh
-RUN printf '{"dependencies": {"archiver": "7.0.1", "meshcentral": "%s", "otplib": "13.4.1", "pg": "8.16.3"}}\n' "$MESH_VER" >package.json \
+RUN --mount=type=bind,source=riddix/scripts/install_lib.sh,target=/tmp/install_lib.sh \
+  bash -c '. /tmp/install_lib.sh && mesh_package_json "$MESH_VER"' >package.json \
   && npm install && npm cache clean --force \
   && mkdir -p meshcentral-data && chown -R node:node /meshcentral
 COPY LICENSE.md NOTICE.md THIRD_PARTY_NOTICES.md /usr/share/doc/ulrmm/

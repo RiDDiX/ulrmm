@@ -13,7 +13,7 @@
 # All code sits in functions and main runs from the last line: the checkout
 # replaces this file while it runs.
 
-SCRIPT_VERSION="194"
+SCRIPT_VERSION="195"
 
 # cron and some sudo setups leave USER unset
 USER=${USER:-$(id -un)}
@@ -374,8 +374,10 @@ mesh_cfg_apply() {
   rm -f "$tmp"
 }
 
-mesh_package_json() {
-  printf '{"dependencies": {"archiver": "7.0.1", "meshcentral": "%s", "otplib": "13.4.1", "pg": "8.16.3"}}\n' "$1"
+# $1 = MESH_VER. True when /meshcentral/package.json holds every entry we write.
+# Not compared as a whole: MeshCentral lets npm add modules to it at run time.
+mesh_package_current() {
+  jq -e --argjson want "$(mesh_package_json "$1")" '. * $want == .' /meshcentral/package.json >/dev/null 2>&1
 }
 
 # fresh node_modules for MeshCentral; the old ones come back when npm fails
@@ -540,7 +542,7 @@ main() {
   trap on_exit EXIT
   trap 'exit 143' TERM
   trap 'exit 130' INT
-  command -v jq >/dev/null || sudo apt install -y jq
+  command -v jq >/dev/null || sudo apt install -y jq || die "could not install jq."
 
   if [ "$RELEASE" = true ]; then
     [ -z "$release_version" ] || [ -n "$(ver_key "$release_version")" ] || die "'${release_version}' is not a release version."
@@ -900,9 +902,6 @@ EOF
   fi
 
   MESH_CHANGED=0
-  if ! command -v jq >/dev/null; then
-    sudo apt install -y jq
-  fi
   ensure_age || warn "WARNING: could not install age, backups cannot be encrypted."
   local ts
   ts=$(date "+%Y%m%dT%H%M%S")
@@ -915,7 +914,7 @@ EOF
 
   local mesh_installed
   mesh_installed=$(cd /meshcentral/node_modules/meshcentral 2>/dev/null && node -p "require('./package.json').version" 2>/dev/null)
-  if [ "$mesh_installed" != "$LATEST_MESH_VER" ] || [ "$force" = true ]; then
+  if [ "$mesh_installed" != "$LATEST_MESH_VER" ] || [ "$force" = true ] || ! mesh_package_current "$LATEST_MESH_VER"; then
     info "MeshCentral ${mesh_installed:-none} -> ${LATEST_MESH_VER}"
     sudo systemctl stop meshcentral
     MESH_STOPPED=true
@@ -984,7 +983,7 @@ EOF
     info "Recreating the Python environment"
     rm -rf "${env}.old"
     [ -d "$env" ] && mv "$env" "${env}.old"
-    if python3.12 -m venv "$env" && venv_pip pip==25.1 &&
+    if python3.12 -m venv "$env" && venv_pip pip==26.2.2 &&
       venv_pip "setuptools==$(settings_ver SETUPTOOLS_VER "$SETTINGS_PY")" "wheel==$(settings_ver WHEEL_VER "$SETTINGS_PY")" &&
       venv_pip -r /rmm/api/ulrmm/requirements.txt; then
       rm -rf "${env}.old"

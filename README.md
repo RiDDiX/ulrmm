@@ -465,8 +465,9 @@ and the other services wait for it. Back up before that: the database with
 `docker compose exec db pg_dump -U ulrmm ulrmm | gzip > ulrmm.psql.gz` and
 `docker compose exec db pg_dump -U meshcentral meshcentral | gzip > mesh.psql.gz`,
 and the volumes `settings` (every key the server has, including the agent
-token peppers and the field encryption keys), `agent-ca`, `mesh-data`,
-`private`, `certs` and `images` (client system images), for example with
+token peppers and the field encryption keys), `agent-ca`, `mesh-data` (its
+`agentbuilds` can be left out, MeshCentral downloads it again), `private`,
+`certs` and `images` (client system images), for example with
 `docker run --rm -v ulrmm_settings:/v:ro -v "$PWD":/b alpine tar czf /b/settings.tgz -C /v .`
 (the volume prefix is the compose project name, `docker volume ls` shows it).
 
@@ -1474,7 +1475,8 @@ As the install user:
 | `--with-large-packages` | added to any of the above: also takes software package files above 1 GiB and the ISO images of the image library |
 
 A backup contains both PostgreSQL databases (RMM and MeshCentral), `/meshcentral`
-(without `node_modules` and session recordings), `/etc/letsencrypt`, your own
+(without `node_modules`, session recordings and the downloaded agent binaries in
+`meshcentral-data/agentbuilds`), `/etc/letsencrypt`, your own
 certificate and key if configured, `/opt/ulrmm-reporting`, the nginx sites,
 `/etc/conf.d`, the systemd units and `local_settings.py`. That makes it a secret:
 it holds the database passwords, the git token, the TLS key, the digests of the
@@ -1698,7 +1700,7 @@ ULRMM_MESH_INSECURE = True  # skips the certificate check for those downloads on
 
 Agents are always built on the server, from the agent repository, with the Go
 toolchain pinned and checksum-verified in `riddix/scripts/go_toolchain.sh`
-(Go 1.27.3, installed under `/opt/ulrmm-agents/go`). `install.sh`, `restore.sh`
+(Go 1.27.5, installed under `/opt/ulrmm-agents/go`). `install.sh`, `restore.sh`
 and every `update.sh` run build them; by hand:
 
 ```bash
@@ -1835,6 +1837,7 @@ hosts for the following purposes:
 | Repositories | the git URL you install from (default GitHub) | `install.sh`, `update.sh`, the script library sync, and the changelog in the Update Center |
 | Installer and build downloads | GitHub releases (NATS, rcodesign), go.dev and the Go module proxy (proxy.golang.org, sum.golang.org), python.org, the npm registry, PyPI, the distribution mirrors, nginx.org, apt.postgresql.org, NodeSource, the Chocolatey install script from community.chocolatey.org | install, restore, update, agent builds |
 | Container images | Docker Hub, gcr.io and ghcr.io | Docker Compose installs |
+| MeshCentral agents | GitHub releases of MeshAgent and MeshCentralAndroidAgent | a MeshCentral start without them (about 106 MB, kept in `meshcentral-data/agentbuilds`), then a daily check that also downloads up to three newer releases |
 | Code signing | the RFC 3161 timestamp service you set in `ULRMM_SIGN_TIMESTAMP_URL` | optional, when agents are signed |
 | Certificates | Let's Encrypt | when the installer requests the wildcard certificate |
 | RustDesk | GitHub releases of RustDesk | update checks and downloads while RustDesk is on |

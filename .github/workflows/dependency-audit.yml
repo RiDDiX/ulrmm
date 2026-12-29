@@ -1,0 +1,52 @@
+name: Dependency audit
+
+# What Dependabot does not see: holes in the Go standard library and in the
+# module code nats-api calls, and the npm packages of MeshCentral, whose
+# package.json is rendered by mesh_package_json in install_lib.sh.
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    name: govulncheck
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # the version that builds nats-api on the servers
+      - name: Go version
+        id: go
+        run: echo "version=$(sed -n 's/^GO_VER=//p' riddix/scripts/go_toolchain.sh)" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  mesh:
+    runs-on: ubuntu-latest
+    name: MeshCentral npm audit
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: npm audit
+        run: |
+          mkdir "$RUNNER_TEMP/mesh"
+          . riddix/scripts/install_lib.sh
+          mesh_package_json "$(sed -n 's/^MESH_VER = "\(.*\)"/\1/p' api/ulrmm/ulrmm/settings.py)" >"$RUNNER_TEMP/mesh/package.json"
+          cd "$RUNNER_TEMP/mesh"
+          cat package.json
+          npm install --package-lock-only --ignore-scripts
+          npm audit --omit=dev --audit-level=high

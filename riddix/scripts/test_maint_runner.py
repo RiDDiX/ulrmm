@@ -83,6 +83,7 @@ class TestUpdateOrder(unittest.TestCase):
         main = text[text.index("\nmain() {") :]
         stop = main.index('    sudo systemctl stop "$s"\n')
         for step in (
+            '|| sudo apt install -y jq || die "could not install jq."',
             "    install_python || die",
             'install_nats_server "$NATS_SERVER_VER"',
             'setup_node || die "could not install NodeJS."',
@@ -162,6 +163,46 @@ class TestUpdateOrder(unittest.TestCase):
             self.assertEqual(head.stdout.decode(), heads["1"])
             self.assertIn("ROLLED BACK", r.stdout)
             self.assertIn("sudo systemctl start rmm", r.stdout)
+
+    def test_meshcentral_is_installed_again_for_new_pins_only(self):
+        text = UPDATE.read_text()
+        body = text[: text.rindex('main "$@"; exit')]
+        lib = f". '{REPO}/riddix/scripts/install_lib.sh'\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp, "package.json")
+            body = body.replace("/meshcentral/", f"{tmp}/")
+
+            def run(cmd):
+                return subprocess.run(
+                    ["bash", "-c", body + lib + cmd],
+                    env=dict(os.environ, MAINT_DIR=os.path.join(tmp, "none")),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+
+            self.assertNotEqual(run("mesh_package_current 1.3.3").returncode, 0)
+            rendered = run("mesh_package_json 1.3.3").stdout
+            pkg.write_text(rendered)
+            self.assertEqual(run("mesh_package_current 1.3.3").returncode, 0)
+            self.assertNotEqual(run("mesh_package_current 1.3.4").returncode, 0)
+
+            # npm sorts and indents the file, MeshCentral adds modules to it
+            data = json.loads(rendered)
+            data["dependencies"]["modern-syslog"] = "1.2.0"
+            pkg.write_text(json.dumps(data, indent=2, sort_keys=True))
+            self.assertEqual(run("mesh_package_current 1.3.3").returncode, 0)
+
+            for key, name in (("dependencies", "pg"), ("overrides", "node-forge")):
+                for value in ("0.0.1", None):
+                    old = json.loads(rendered)
+                    old[key][name] = value
+                    if value is None:
+                        del old[key][name]
+                    pkg.write_text(json.dumps(old))
+                    self.assertNotEqual(
+                        run("mesh_package_current 1.3.3").returncode, 0, old
+                    )
 
 
 if __name__ == "__main__":

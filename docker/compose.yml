@@ -76,7 +76,7 @@ services:
       retries: 20
 
   nats:
-    image: nats:2.14.4-alpine
+    image: nats:2.14.11-alpine
     restart: unless-stopped
     logging: *logging
     command: ["sh", "/reload-watch.sh"]

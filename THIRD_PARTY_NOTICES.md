@@ -11,24 +11,24 @@ LICENSE.md, NOTICE.md and this file under `/usr/share/doc/ulrmm/`.
 ## Installed or downloaded by the installer, contained in the images
 
 - nginx (BSD-2-Clause), from the nginx.org packages; `ulrmm-nginx` image
-  based on `nginx:1.28`
+  based on `nginx:1.30`
 - PostgreSQL 18 (PostgreSQL License), from apt.postgresql.org; `postgres:18`
   image in Compose
 - Redis from the distribution (BSD-3-Clause up to 7.2; RSALv2 OR SSPLv1
   for 7.4; AGPL-3.0 OR RSALv2 OR SSPLv1 from 8.0); `redis:8-alpine` image in
   Compose
-- NATS server 2.14.4 (Apache-2.0), from its GitHub release with a pinned
-  SHA-256; `nats:2.14.4-alpine` image in Compose
+- NATS server 2.14.11 (Apache-2.0), from its GitHub release with a pinned
+  SHA-256; `nats:2.14.11-alpine` image in Compose
 - Node.js 24 (MIT) from NodeSource; `node:24-bookworm-slim` in the
   `ulrmm-mesh` image
-- MeshCentral 1.2.4 (Apache-2.0, https://github.com/Ylianst/MeshCentral) with
-  archiver, otplib and pg (MIT), from npm; in the `ulrmm-mesh` image with their
+- MeshCentral 1.3.3 (Apache-2.0, https://github.com/Ylianst/MeshCentral) with
+  otplib and pg (MIT), from npm; in the `ulrmm-mesh` image with their
   npm dependencies, whose license files stay in `node_modules`. MeshCentral
   itself contains mstsc.js (GPL-3.0), noVNC (MPL-2.0) and DOMPurify
   (Apache-2.0 OR MPL-2.0) as web clients.
 - CPython 3.12 (PSF-2.0), built from the python.org source with a pinned
   SHA-256; `python:3.12-slim-bookworm` in the `ulrmm-api` image
-- Go 1.27.3 toolchain (BSD-3-Clause), from go.dev with a pinned SHA-256
+- Go 1.27.5 toolchain (BSD-3-Clause), from go.dev with a pinned SHA-256
 - RustDesk server hbbs/hbbr 1.1.16 (AGPL-3.0, https://github.com/rustdesk/rustdesk-server),
   optional, from its GitHub release
 - NSIS (zlib/libpng license; its LZMA compression module CPL-1.0,
@@ -45,7 +45,7 @@ LICENSE.md, NOTICE.md and this file under `/usr/share/doc/ulrmm/`.
   Encrypt certificates, and distribution tools such as git, curl, jq and
   openssl under their own licenses
 - base images: `python:3.12-slim-bookworm`, `golang:1.27` (build stage only),
-  `gcr.io/distroless/static-debian12`, `nginx:1.28`, `node:24-bookworm-slim`.
+  `gcr.io/distroless/static-debian12`, `nginx:1.30`, `node:24-bookworm-slim`.
   Their Debian packages, some under GPL and LGPL, keep their copyright files
   in `/usr/share/doc`; the sources are at https://sources.debian.org and
   https://snapshot.debian.org.
@@ -110,7 +110,7 @@ on installed servers and in the `ulrmm-api` image.
 - click-repl 0.4.1: MIT
 - cryptography 50.0.0: Apache-2.0 OR BSD-3-Clause
 - cssselect2 0.10.1: BSD-3-Clause
-- Django 5.2.18: BSD-3-Clause
+- Django 5.2.20: BSD-3-Clause
 - django-allauth 65.21.1: MIT
 - django-cors-headers 4.9.0: MIT
 - django-filter 25.1: BSD-3-Clause
@@ -180,7 +180,7 @@ on installed servers and in the `ulrmm-api` image.
 - setuptools 84.2.1: MIT
 - simplejson 4.2.0: MIT OR AFL-2.1
 - six 1.17.0: MIT
-- sqlparse 0.6.0: BSD-3-Clause
+- sqlparse 0.6.1: BSD-3-Clause
 - tinycss2 1.5.1: BSD-3-Clause
 - tinyhtml5 2.1.0: MIT
 - tldextract 5.3.1: BSD-3-Clause
@@ -218,9 +218,9 @@ PyPI (https://pypi.org/project/uWSGI/).
 ## Go modules compiled into nats-api
 
 - github.com/jmoiron/sqlx v1.4.0: MIT
-- github.com/klauspost/compress v1.18.7: BSD-3-Clause (the linked packages
-  compress, flate, fse, huff0, internal/cpuinfo, internal/le, internal/snapref
-  and zstd) and MIT (zstd/internal/xxhash)
+- github.com/klauspost/compress v1.20.2: BSD-3-Clause (the linked packages
+  compress, flate, fse, huff0, internal/cpuinfo, internal/le, internal/regmask,
+  internal/snapref and zstd) and MIT (zstd/internal/xxhash)
 - github.com/lib/pq v1.10.9: MIT
 - github.com/nats-io/nats.go v1.45.0: Apache-2.0
 - github.com/nats-io/nkeys v0.4.11: Apache-2.0
@@ -229,7 +229,7 @@ PyPI (https://pypi.org/project/uWSGI/).
 - github.com/ugorji/go/codec v1.2.12: MIT
 - golang.org/x/crypto v0.58.0: BSD-3-Clause
 - golang.org/x/sys v0.49.0: BSD-3-Clause
-- Go standard library and runtime go1.27.3: BSD-3-Clause, with the Go patent
+- Go standard library and runtime go1.27.5: BSD-3-Clause, with the Go patent
   grant
 
 ## Services and data sources
@@ -278,7 +278,7 @@ Full texts for the Go code compiled into nats-api:
  OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### github.com/klauspost/compress v1.18.7
+### github.com/klauspost/compress v1.20.2
 
 ```text
 Copyright (c) 2012 The Go Authors. All rights reserved.
@@ -587,7 +587,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### github.com/klauspost/compress v1.18.7, zstd/internal/xxhash
+### github.com/klauspost/compress v1.20.2, zstd/internal/xxhash
 
 ```text
 Copyright (c) 2016 Caleb Spare
@@ -890,7 +890,7 @@ SOFTWARE.
 
 ### golang.org/x/crypto v0.58.0
 
-Same text for: golang.org/x/sys v0.49.0, Go standard library and runtime go1.27.3.
+Same text for: golang.org/x/sys v0.49.0, Go standard library and runtime go1.27.5.
 
 ```text
 Copyright 2009 The Go Authors.
@@ -924,7 +924,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ### golang.org/x/crypto v0.58.0
 
-Same text for: golang.org/x/sys v0.49.0, Go standard library and runtime go1.27.3.
+Same text for: golang.org/x/sys v0.49.0, Go standard library and runtime go1.27.5.
 
 ```text
 Additional IP Rights Grant (Patents)

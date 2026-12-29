@@ -19,7 +19,7 @@ jobs:
     name: Tests
     strategy:
       matrix:
-        python-version: ["3.12.13"]
+        python-version: ["3.12.16"]
 
     services:
       postgres:
@@ -71,7 +71,7 @@ jobs:
           SETTINGS_FILE="ulrmm/settings.py"
           SETUPTOOLS_VER=$(grep "^SETUPTOOLS_VER" "$SETTINGS_FILE" | awk -F'[= "]' '{print $5}')
           WHEEL_VER=$(grep "^WHEEL_VER" "$SETTINGS_FILE" | awk -F'[= "]' '{print $5}')
-          pip install pip==25.1
+          pip install pip==26.2.2
           pip install "setuptools==${SETUPTOOLS_VER}" "wheel==${WHEEL_VER}"
           pip install -r requirements.txt -r requirements-test.txt
 
@@ -153,7 +153,7 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.5"
 
       - name: Vet, build, test
         env:

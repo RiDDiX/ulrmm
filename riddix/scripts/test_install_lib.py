@@ -1296,6 +1296,18 @@ class TestDockerCompose(Base):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("needs KVM_GID in .env", r.stderr)
 
+    def test_mesh_bans_the_address_not_the_network_of_the_api(self):
+        entry = (DOCKER / "mesh" / "entrypoint.sh").read_text()
+        jq = re.search(r"^jq -n --arg mesh .*?^}'", entry, re.S | re.M).group(0)
+        r = self.bash(
+            "mesh_host=mesh.example.com mesh_port=443 MESH_DB_PASSWORD=p\n"
+            + jq
+            + " | jq -c .settings.maxInvalidLogin"
+        )
+        self.assertEqual(
+            r.stdout, '{"time":5,"count":5,"coolofftime":30,"blocking":"ip"}\n', r.stderr
+        )
+
 
 class TestLetsencryptWildcard(Base):
     def run_certbot(self, rc, answers):

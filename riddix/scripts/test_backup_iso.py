@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: 2026 RiDDiX / Maximilian Hammerschmid
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
-"""The ISO image parts of backup.sh and restore.sh, run on their own."""
+"""The ISO image parts of backup.sh and restore.sh and the MeshCentral archive of
+backup.sh, run on their own."""
 
 import os
 import re
@@ -81,6 +82,45 @@ class TestBackupIso(unittest.TestCase):
             str(self.iso),
         )
         self.assertEqual(out, "gone image.iso (7 bytes, sha256 -)\n")
+
+
+class TestBackupMesh(unittest.TestCase):
+    def test_archive_leaves_out_what_is_downloaded_again(self):
+        line = re.search(
+            r'^tar -czf "\$\{STAGING\}/meshcentral/mesh\.tar\.gz" (?:.*\\\n)*.*\n',
+            (REPO / "backup.sh").read_text(),
+            re.M,
+        ).group(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            mesh, staging = Path(tmp, "meshcentral"), Path(tmp, "staging")
+            (staging / "meshcentral").mkdir(parents=True)
+            for name in (
+                "package.json",
+                "node_modules/pg/index.js",
+                "meshcentral-recordings/1.mcrec",
+                "meshcentral-data/config.json",
+                "meshcentral-data/agentbuilds/legacy-1.2.6/meshagent_x86-64",
+                "meshcentral-data/agents/custom",
+            ):
+                (mesh / name).parent.mkdir(parents=True, exist_ok=True)
+                (mesh / name).write_text("x")
+            subprocess.run(
+                ["bash", "-c", re.sub(r"(?<=[= ])/meshcentral\b", str(mesh), line)],
+                env=dict(os.environ, STAGING=str(staging)),
+                check=True,
+                capture_output=True,
+                timeout=30,
+            )
+            with tarfile.open(staging / "meshcentral" / "mesh.tar.gz") as tar:
+                files = [m.name for m in tar.getmembers() if m.isfile()]
+        self.assertEqual(
+            sorted(f.split("/meshcentral/", 1)[1] for f in files),
+            [
+                "meshcentral-data/agents/custom",
+                "meshcentral-data/config.json",
+                "package.json",
+            ],
+        )
 
 
 if __name__ == "__main__":

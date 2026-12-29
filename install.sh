@@ -7,7 +7,7 @@
 #
 #   bash ulrmm/install.sh [options]        (--help lists them)
 
-SCRIPT_VERSION="105"
+SCRIPT_VERSION="106"
 
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 GREEN='\033[0;32m'
@@ -507,9 +507,6 @@ lib_info "Installing MeshCentral"
 MESH_VER=$(settings_ver MESH_VER)
 sudo mkdir -p /meshcentral/meshcentral-data
 sudo chown -R "$ME" /meshcentral
-mesh_package_json() {
-  printf '{"dependencies": {"archiver": "7.0.1", "meshcentral": "%s", "otplib": "13.4.1", "pg": "8.16.3"}}\n' "$1"
-}
 mesh_package_json "$MESH_VER" >/meshcentral/package.json
 jq -n --arg mesh "$mesh_host" --argjson port "$mesh_port" --arg user "$MESHPGUSER" --arg pw "$MESHPGPWD" '{
   settings: {
@@ -591,7 +588,7 @@ sudo chown -R "$ME" /opt/ulrmm-reporting
 lib_info "Creating the Python environment"
 python3.12 -m venv /rmm/api/env || lib_die "python3.12 -m venv failed."
 venv_pip() { /rmm/api/env/bin/pip install --no-cache-dir "$@"; }
-venv_pip pip==25.1 &&
+venv_pip pip==26.2.2 &&
   venv_pip "setuptools==$(settings_ver SETUPTOOLS_VER)" "wheel==$(settings_ver WHEEL_VER)" &&
   venv_pip -r /rmm/api/ulrmm/requirements.txt ||
   lib_die "pip install into /rmm/api/env failed."

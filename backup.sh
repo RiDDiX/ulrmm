@@ -17,7 +17,7 @@
 #
 # Run as the install user. restore.sh reads the archive layout written here.
 
-SCRIPT_VERSION="41"
+SCRIPT_VERSION="42"
 
 # cron and some sudo setups leave USER unset
 USER=${USER:-$(id -un)}
@@ -268,7 +268,9 @@ PGPASSWORD=$mesh_pw pg_dump --no-privileges --no-owner -h localhost -p 5432 -U "
   gzip -9 >"${STAGING}/postgres/mesh-db-${dt_now}.psql.gz" || fail "pg_dump of meshcentral failed."
 
 say "$GREEN" "Backing up files"
-tar -czf "${STAGING}/meshcentral/mesh.tar.gz" --exclude=/meshcentral/node_modules --exclude=/meshcentral/meshcentral-recordings /meshcentral
+# agentbuilds: the agent binaries, MeshCentral downloads them again when they are missing
+tar -czf "${STAGING}/meshcentral/mesh.tar.gz" --exclude=/meshcentral/node_modules --exclude=/meshcentral/meshcentral-recordings \
+  --exclude=/meshcentral/meshcentral-data/agentbuilds /meshcentral
 tar_ok $? /meshcentral
 
 if [ -d /etc/letsencrypt ]; then

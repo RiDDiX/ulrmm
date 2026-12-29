@@ -15,7 +15,7 @@ RUN --mount=type=secret,id=web_token \
 WORKDIR /src
 RUN npm ci && npm run build && test -f dist/index.html
 
-FROM nginx:1.28
+FROM nginx:1.30
 LABEL org.opencontainers.image.licenses="FSL-1.1-ALv2" \
       org.opencontainers.image.source="https://github.com/RiDDiX/ulrmm"
 # a new volume takes the owner of the first image it is created from; the api
