@@ -8,6 +8,7 @@ import os
 import time
 from unittest.mock import patch
 
+import orjson
 import pytest
 import yaml
 from django.test import override_settings
@@ -439,6 +440,15 @@ def test_generate_chart_image_has_no_network():
     assert svg == "<svg>pie</svg>"
     assert kaleido.call_args.kwargs["kopts"] == {"mathjax": False}
     assert generate_chart("bar", "other", {}) is None
+
+
+def test_generate_chart_does_not_use_orjson():
+    rows = [{"x": "a", "y": 1, "note": "Büro"}, {"x": "b", "y": 2, "note": 7}]
+    options = {"data_frame": rows, "x": "x", "y": "y", "text": "note"}
+    with patch("orjson.dumps", wraps=orjson.dumps) as dumps:
+        html = generate_chart("scatter", "html", options, layout={"meta": ["a", 1]})
+    dumps.assert_not_called()
+    assert json.dumps(["Büro", 7], separators=(",", ":")) in html
 
 
 def test_generate_chart_refusals():

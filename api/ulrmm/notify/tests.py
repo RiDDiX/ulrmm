@@ -5,6 +5,7 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+from email.header import decode_header, make_header
 from unittest.mock import MagicMock, patch
 
 import requests
@@ -270,6 +271,23 @@ class TestSenders(ULRMMTestCase):
         self.assertEqual(h["Authorization"], "Bearer tk_abc")
         self.assertTrue(h["Title"].startswith("=?utf-8?"))
         self.assertEqual(req.call_args.kwargs["data"], b"C: 91%")
+
+    def test_ntfy_title_is_one_valid_header(self):
+        german = "Prüfung fehlgeschlagen auf Gerät BUCHHALTUNG-NOTEBOOK-0042, " * 3
+        for title, expected in (
+            (german, german),
+            ("pc\nx", "pc x"),
+            ("Gerät\r\nx", "Gerät x"),
+            ("pc\u2028x", "pc x"),
+        ):
+            with self.subTest(title=title):
+                self.n["title"] = title
+                headers = self.send(channel("ntfy")).call_args.kwargs["headers"]
+                # raises InvalidHeader for a value requests would refuse
+                requests.Request("POST", "https://ntfy.sh", headers=headers).prepare()
+                self.assertEqual(
+                    str(make_header(decode_header(headers["Title"]))), expected
+                )
 
     def test_slack_and_teams_post_to_the_secret_url(self):
         req = self.send(channel("slack", "https://hooks.example.com/abc"))

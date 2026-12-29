@@ -473,6 +473,40 @@ class TestSmsTest(ULRMMTestCase):
             CoreSettings.objects.first().send_sms("Check failed")
 
 
+class TestMailHeaders(ULRMMTestCase):
+    @patch("core.models.smtplib.SMTP")
+    def test_line_breaks_do_not_stop_the_mail(self, smtp):
+        self.setup_coresettings()
+        core = CoreSettings.objects.first()
+        core.smtp_from_email = "rmm@example.com"
+        core.smtp_from_name = "RMM"
+        core.smtp_host = "mail.example.com"
+        core.smtp_port = 25
+        core.smtp_requires_auth = False
+        core.email_alert_recipients = ["ops@example.com"]
+
+        for char in ("\n", "\r\n", "\x0b", "\x85", "\u2028"):
+            with self.subTest(char=char):
+                self.assertEqual(core.send_mail(f"pc{char}x", "body"), ("ok", True))
+                msg = smtp.return_value.send_message.call_args.args[0]
+                self.assertEqual(msg["Subject"], "pc x")
+
+        core.smtp_from_name = "RMM\nalerts"
+        result = core.send_mail(
+            "report",
+            "body",
+            attachment=b"x",
+            attachment_filename="a\nb",
+            attachment_type="pdf",
+        )
+        self.assertEqual(result, ("ok", True))
+        msg = smtp.return_value.send_message.call_args.args[0]
+        self.assertEqual(msg["From"], "RMM alerts <rmm@example.com>")
+        self.assertEqual(
+            [part.get_filename() for part in msg.iter_attachments()], ["a b.pdf"]
+        )
+
+
 class TestURLActionTestRun(ULRMMTestCase):
     def setUp(self):
         self.setup_coresettings()

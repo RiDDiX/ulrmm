@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 RiDDiX / Maximilian Hammerschmid
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
+import re
 import smtplib
 import ssl
 from contextlib import suppress
@@ -72,6 +73,8 @@ def _decrypt(token: str, info: bytes) -> str:
 
 FERNET_PREFIX = "gAAAAA"
 SMS_TIMEOUT = 15
+# header values hold agent data; EmailMessage refuses one with a line break
+HEADER_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 _UNREADABLE_LOGGED = set()
 
 
@@ -479,12 +482,15 @@ class CoreSettings(BaseAuditModel):
         try:
             msg = EmailMessage()
             sender = (
-                Address(display_name=self.smtp_from_name, addr_spec=from_address)
+                Address(
+                    display_name=HEADER_UNSAFE.sub(" ", self.smtp_from_name),
+                    addr_spec=from_address,
+                )
                 if self.smtp_from_name
                 else from_address
             )
             headers = (
-                ("Subject", subject),
+                ("Subject", HEADER_UNSAFE.sub(" ", subject)),
                 ("Date", formatdate(localtime=True)),
                 ("From", sender),
                 ("To", ", ".join(recipients)),
@@ -495,9 +501,8 @@ class CoreSettings(BaseAuditModel):
 
             if attachment and attachment_type in attach_kinds:
                 kind_opts, ext = attach_kinds[attachment_type]
-                msg.add_attachment(
-                    attachment, filename=f"{attachment_filename}.{ext}", **kind_opts
-                )
+                filename = HEADER_UNSAFE.sub(" ", f"{attachment_filename}.{ext}")
+                msg.add_attachment(attachment, filename=filename, **kind_opts)
 
             if implicit_tls:
                 server = smtplib.SMTP_SSL(

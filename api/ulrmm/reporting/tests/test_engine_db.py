@@ -593,6 +593,10 @@ class TestQueries(ULRMMTestCase):
         row = query({"model": "agent", "first": True, "custom_fields": ["custom1"]})
         self.assertEqual(row["custom_fields"], {"custom1": "one"})
         query({"model": "alert", "custom_fields": ["custom1"]})
+        # the name of a custom field is free text, not a lookup path
+        baker.make("core.CustomField", model="agent", type="text", name='5" % free')
+        row = query({"model": "agent", "first": True, "custom_fields": ['5" % free']})
+        self.assertEqual(list(row["custom_fields"]), ['5" % free'])
 
         for model_name in ("client", "site"):
             field = baker.make(

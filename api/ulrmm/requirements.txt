@@ -1,8 +1,8 @@
 # django itself and the rest api layer on top
-Django==5.2.18
+Django==5.2.20
 djangorestframework==3.18.3
 drf-spectacular==0.29.0
-sqlparse==0.6.0
+sqlparse==0.6.1
 # login, token auth, cors and list filtering
 django-allauth[socialaccount]==65.21.1
 django-rest-knox==4.2.0

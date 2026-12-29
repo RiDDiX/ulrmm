@@ -984,6 +984,9 @@ def check_lookup_path(
     """
     if not isinstance(path, str):
         return
+    # a JSON key at the end is no field, but it becomes part of the column alias
+    if "%" in path or '"' in path:
+        raise InvalidDBOperationException(f"Lookup {path} is not allowed")
     unrestricted = user is None or has_superuser_rights(user)
     # a role without client or site limits sees every row, so no relation can
     # leave its scope
@@ -1220,7 +1223,9 @@ def build_queryset(
                 f"DB operation: {key} not allowed. Supported operations: "
                 f"{', '.join(QUERY_OPERATIONS)}"
             )
-        _check_operation_paths(model, value, user)
+        # custom field names are free text and only used as values
+        if key != "custom_fields":
+            _check_operation_paths(model, value, user)
 
     flags = {
         key
@@ -1444,7 +1449,10 @@ def generate_chart(
     )
 
     import plotly.express as px
+    import plotly.io as pio
 
+    # "auto" picks orjson, whose dumps can overflow the heap; no fixed release yet
+    pio.json.config.default_engine = "json"
     figure = getattr(px, type)(**options)
     if traces:
         figure.update_traces(traces)

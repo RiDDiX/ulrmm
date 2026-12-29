@@ -15,6 +15,7 @@ from django.apps import apps
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 from markupsafe import Markup
 from model_bakery import baker
 
@@ -555,6 +556,54 @@ class TestPreview(AssetRootMixin, ULRMMTestCase):
         )
         r = self.client.post(self.url, data, format="json")
         self.assertEqual(r.status_code, 400)
+
+    def test_query_names_with_sql_placeholders(self):
+        baker.make_recipe("agents.agent", wmi_detail={"comp_sys": "Model 5"})
+        user = self.create_user_with_roles(["can_manage_reports"])
+        self.client.force_authenticate(user=user)
+
+        def preview(source):
+            sources = {"data_sources": {"agents": {"model": "agent", **source}}}
+            data = {
+                **self.data,
+                "template_md": "{{ data_sources.agents }}",
+                "template_variables": json.dumps(sources),
+            }
+            with CaptureQueriesContext(connection) as queries:
+                r = self.client.post(self.url, data, format="json")
+            # sql is None when the parameters did not fit the statement
+            return r, [
+                q
+                for q in queries
+                if q["sql"] is None or 'FROM "agents_agent"' in q["sql"]
+            ]
+
+        for name in ("wmi_detail__a%s", 'wmi_detail__a"'):
+            for source in (
+                {"values": ["hostname", name]},
+                {"only": name},
+                {"filter": {name: 1}},
+                {"exclude": {name: 1}},
+                {"get": {name: 1}},
+                {"order_by": [f"-{name}"]},
+            ):
+                with self.subTest(source=source):
+                    r, queries = preview(source)
+                    self.assertEqual(r.status_code, 400)
+                    self.assertIn(f"{name} is not allowed", r.data)
+                    self.assertEqual(queries, [])
+
+        # a range takes two values; more must not reach the database
+        with patch("reporting.utils.logger.error") as log:
+            r, queries = preview({"filter": {"id__range": [1, 2, 3]}})
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(queries, [])
+        log.assert_not_called()
+
+        r, queries = preview({"values": ["wmi_detail__comp_sys"]})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Model 5", r.data)
+        self.assertEqual(len(queries), 1)
 
 
 class TestVariableAnalysis(ULRMMTestCase):

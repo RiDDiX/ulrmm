@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 import requests
 
+from core.models import HEADER_UNSAFE
 from core.utils import _is_internal_url, get_core_settings, url_guard
 
 # connect, read: a dead endpoint must not hold the delivery task long
@@ -68,9 +69,10 @@ def telegram(config: dict, secret: str, n: dict) -> None:
 
 
 def ntfy(config: dict, secret: str, n: dict) -> None:
-    title = n["title"]
+    title = HEADER_UNSAFE.sub(" ", n["title"])
     if not title.isascii():
-        title = Header(title, "utf-8").encode()
+        # unfolded: requests refuses a header with a line break
+        title = Header(title, "utf-8").encode(maxlinelen=0)
     headers = {
         "Title": title,
         "Priority": PRIORITY.get(n["severity"], "5"),

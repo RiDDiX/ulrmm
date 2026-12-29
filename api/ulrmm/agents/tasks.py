@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
 import datetime as dt
-import re
 from typing import Optional
 
 from django.conf import settings
@@ -21,9 +20,6 @@ from ulrmm.constants import MINUTE_LOCK_EXPIRE, QUEUED_COMMANDS_LOCK
 from ulrmm.constants import CheckStatus, DebugLogType
 from ulrmm.logger import logger
 from ulrmm.utils import redis_lock
-
-# header values come from agent data; a line break would end the header
-_HEADER_UNSAFE = re.compile(r"[\x00-\x1f\x7f]+")
 
 # per-agent alert flags reset when old faults are cleared
 _OVERDUE_FLAGS = (
@@ -94,10 +90,7 @@ def agent_outages_task(self) -> str:
 
 
 def _results_mail(agent: Agent, script: Script, result: dict) -> tuple[str, str]:
-    subject = _HEADER_UNSAFE.sub(
-        " ",
-        f"{agent.client.name}, {agent.site.name}, {agent.hostname} {script.name} Results",
-    )
+    subject = f"{agent.client.name}, {agent.site.name}, {agent.hostname} {script.name} Results"
     try:
         seconds = f"{float(result.get('execution_time', 0)):.4f}"
     except (TypeError, ValueError):
