@@ -1,5 +1,18 @@
 # Server changelog
 
+## 1.29.12.2026 (2026-12-29)
+
+- security: Django 5.2.20 closes an SQL injection (CVE-2026-132092). A user whose role may manage reports could read and change any table of the database through the data query of a report. Reports now also refuse a field name with a percent sign or a double quote. Update soon.
+- security: MeshCentral 1.3.3. Up to 1.2.4 it accepted any number of wrong 2FA codes, now it blocks after 10 in 10 minutes. It downloads its agent files from GitHub after the update, about 106 MB; until that is done the install of a new device can fail.
+- security: Go 1.27.5, Python 3.12.16, NATS 2.14.11, pip 26.2.2, sqlparse 0.6.1, klauspost/compress 1.20.2, and nginx 1.30 in the Docker image. The first update takes longer because Python, its packages and MeshCentral are installed again.
+- security: charts in reports no longer use orjson, which has open holes without a fixed version. A chart that shows raw timestamps as labels shows them with nine decimals now.
+- alert mails were not sent when the name of a device, client, site or check held a line break. The same goes for a report mail with such a file name.
+- ntfy: a message with a long title with umlauts or other special characters was not sent.
+- update.sh installs MeshCentral again when only its pinned packages changed. Before, such a change never reached an existing server. It stops at the start when jq cannot be installed.
+- backup.sh leaves out the agent files that MeshCentral downloads itself, about 57 MB per backup.
+- Docker: wrong passwords at the MeshCentral login could block the server's own connection to MeshCentral for 30 minutes.
+- backup uploads that arrive gzip compressed need about a third of the memory.
+
 ## 1.25.12.2026 (2026-12-25)
 
 - import: policies, alert templates and a device's own checks, tasks and patch policy arrive switched off and wait for a review; before, they ran as soon as the first agent enrolled. Devices imported earlier whose agent is not here yet wait as well. **Switch on at once what is switched on over there** keeps the old way. See [What waits for a review](README.md#what-waits-for-a-review)
